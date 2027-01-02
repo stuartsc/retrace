@@ -142,7 +142,9 @@ public actor AudioTranscriptionQueries {
                     audioVariant: item.audioVariant, qualityFlags: flags)
                 inserted.append(id)
             }
-            try deleteTranscription(id: batch.id)
+            guard try deleteTranscription(id: batch.id) else {
+                throw DatabaseError.queryExecutionFailed("Original pending audio row was not deleted")
+            }
             if batch.needsFirstPassRepair {
                 recordPreparationMetric(outcome: "repair_completed", source: batch.source)
             }
@@ -166,7 +168,8 @@ public actor AudioTranscriptionQueries {
                       row.text.utf8.elementsEqual(draft.text.utf8), row.detectedLanguage == draft.language
                 else { throw RetainedRepairConflict.changedRow }
                 try updateBatchOutcome(id: row.id, text: row.text, transcriptStatus: "needs_review",
-                    detectedLanguage: row.detectedLanguage, audioVariant: row.audioVariant ?? "raw", qualityFlags: flags(row))
+                    detectedLanguage: row.detectedLanguage, audioVariant: row.audioVariant ?? "raw",
+                    qualityFlags: flags(row), requireChangedRow: true)
                 recordPreparationMetric(outcome: "repair_completed", source: batch.source)
             }
         } catch RetainedRepairConflict.changedRow { return false }
@@ -198,12 +201,13 @@ public actor AudioTranscriptionQueries {
                 try updateBatchOutcome(id: batch.id, text: excerpt.text,
                     transcriptStatus: retry ? "needs_repair" : "needs_review", detectedLanguage: nil,
                     audioVariant: "raw", qualityFlags: retry ? AudioPreparationMetadata.windowedExcerpt
-                        : AudioPreparationMetadata.reviewedWindowedExcerpt)
+                        : AudioPreparationMetadata.reviewedWindowedExcerpt, requireChangedRow: true)
                 recordPreparationMetric(outcome: retry ? "windowed_excerpt_repair_queued" : "windowed_excerpt_retained", source: batch.source)
                 return
             }
             try updateBatchOutcome(id: batch.id, text: text, transcriptStatus: transcriptStatus,
-                detectedLanguage: detectedLanguage, audioVariant: audioVariant, qualityFlags: qualityFlags)
+                detectedLanguage: detectedLanguage, audioVariant: audioVariant, qualityFlags: qualityFlags,
+                requireChangedRow: true)
             if transcriptStatus == "needs_repair",
                qualityFlags?.split(separator: ",").contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) == true {
                 recordPreparationMetric(outcome: "repair_queued", source: batch.source)
@@ -568,10 +572,16 @@ public actor AudioTranscriptionQueries {
         }
         sqlite3_bind_int(stmt, 14, Int32(pipelineVersion))
 
+        // Changes and the last inserted row ID are connection-wide.
+        let mutex = sqlite3_db_mutex(db)
+        sqlite3_mutex_enter(mutex)
+        defer { sqlite3_mutex_leave(mutex) }
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
         }
-
+        guard sqlite3_changes(db) == 1 else {
+            throw DatabaseError.queryExecutionFailed("Transcription row was not inserted")
+        }
         let transcriptionID = sqlite3_last_insert_rowid(db)
 
         // Raw audio plus sentence boundaries are canonical and can regenerate word
@@ -2901,6 +2911,20 @@ public actor AudioTranscriptionQueries {
         audioVariant: String,
         qualityFlags: String?
     ) throws {
+        try updateBatchOutcome(id: id, text: text, transcriptStatus: transcriptStatus,
+            detectedLanguage: detectedLanguage, audioVariant: audioVariant, qualityFlags: qualityFlags,
+            requireChangedRow: false)
+    }
+
+    private func updateBatchOutcome(
+        id: Int64,
+        text: String,
+        transcriptStatus: String,
+        detectedLanguage: String?,
+        audioVariant: String,
+        qualityFlags: String?,
+        requireChangedRow: Bool
+    ) throws {
         guard !Self.hasProtectedWordingFlag(qualityFlags) else {
             throw DatabaseError.queryExecutionFailed("Wording revision requires guarded publication")
         }
@@ -2939,6 +2963,10 @@ public actor AudioTranscriptionQueries {
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        // Pending mutations already hold the writer transaction's connection mutex.
+        if requireChangedRow, sqlite3_changes(db) != 1 {
+            throw DatabaseError.queryExecutionFailed("Pending audio outcome was not updated")
         }
     }
 

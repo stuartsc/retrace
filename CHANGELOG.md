@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- If the database silently skips a transcript sentence or status change, keep the original recording queued for a retry. Report a successful transcription only after every write succeeds.
+
 - Open Audio Recordings at the selected time, including when several recordings overlap. Use **Jump to selected time** to get back after scrolling. Show a gap if the loaded recordings do not cover the selection.
 - Keep the audio panel open as saved words arrive. Show the original entries while speaker details load, then update the same view. A late update cannot replace a newer explicit selection.
 

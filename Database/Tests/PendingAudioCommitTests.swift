@@ -647,6 +647,111 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { $0.text.isEmpty })
     }
 
+    func testIgnoredPendingSentenceRollsBackTheEarlierSentenceAndKeepsRawPending() async throws {
+        let pending = try await makePending()
+        let sentences = [record(pending), record(pending, text: "A second sentence to save.")]
+        try PipelineSQL.execute(connection, """
+            CREATE TEMP TRIGGER ignore_pending_sentence BEFORE INSERT ON audio_captures
+            WHEN NEW.text = 'A second sentence to save.'
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+
+        do {
+            _ = try await queries.completePendingRawBatch(pending, with: sentences)
+            XCTFail("An ignored sentence must fail the whole replacement")
+        } catch DatabaseError.queryExecutionFailed {}
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT id FROM audio_captures ORDER BY id"), [pending.id])
+        let remaining = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(remaining, 1)
+        let search = try await queries.searchTranscriptions(query: "twelve")
+        XCTAssertTrue(search.isEmpty)
+
+        try PipelineSQL.execute(connection, "DROP TRIGGER ignore_pending_sentence")
+        let retried = try await queries.completePendingRawBatch(pending, with: sentences)
+        XCTAssertTrue(retried)
+    }
+
+    func testIgnoredPendingDeleteRollsBackInsertedSentences() async throws {
+        let pending = try await makePending()
+        try PipelineSQL.execute(connection, """
+            CREATE TEMP TRIGGER ignore_pending_delete BEFORE DELETE ON audio_captures
+            WHEN OLD.id = \(pending.id)
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+
+        do {
+            _ = try await queries.completePendingRawBatch(pending, with: [record(pending)])
+            XCTFail("An ignored raw-row delete must fail the whole replacement")
+        } catch DatabaseError.queryExecutionFailed {}
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT id FROM audio_captures ORDER BY id"), [pending.id])
+        let remaining = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(remaining, 1)
+
+        try PipelineSQL.execute(connection, "DROP TRIGGER ignore_pending_delete")
+        let retried = try await queries.completePendingRawBatch(pending, with: [record(pending)])
+        XCTAssertTrue(retried)
+        let replayedDelete = try await queries.deleteTranscription(id: pending.id)
+        XCTAssertFalse(replayedDelete)
+    }
+
+    func testIgnoredPendingUpdateDoesNotReportAQueuedRepair() async throws {
+        let pending = try await makePending()
+        let metrics = try preparationMetrics()
+        try PipelineSQL.execute(connection, """
+            CREATE TEMP TRIGGER ignore_pending_update BEFORE UPDATE ON audio_captures
+            WHEN OLD.id = \(pending.id)
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+        do {
+            _ = try await queries.updatePendingRawBatchOutcome(pending, text: "A provisional sentence.",
+                transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw",
+                qualityFlags: AudioPreparationMetadata.firstPassRepairPending)
+            XCTFail("An ignored update cannot publish the outcome")
+        } catch DatabaseError.queryExecutionFailed {}
+        let remaining = try await queries.getOldestUntranscribedBatch()
+        XCTAssertEqual(remaining?.id, pending.id)
+        XCTAssertNil(remaining?.retainedFirstPass)
+        XCTAssertEqual(try preparationMetrics(), metrics)
+
+        try PipelineSQL.execute(connection, "DROP TRIGGER ignore_pending_update")
+        let retried = try await queries.updatePendingRawBatchOutcome(pending, text: "A provisional sentence.",
+            transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.firstPassRepairPending)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(try preparationMetrics().count, metrics.count + 1)
+    }
+
+    func testIgnoredPendingRepairUpdateDoesNotReportACompletedRepair() async throws {
+        let pending = try await makePending()
+        let draft = "A provisional sentence."
+        let queued = try await queries.updatePendingRawBatchOutcome(pending, text: draft,
+            transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.firstPassRepairPending)
+        XCTAssertTrue(queued)
+        let selected = try await queries.getOldestUntranscribedBatch()
+        let repair = try XCTUnwrap(selected)
+        let metrics = try preparationMetrics()
+        try PipelineSQL.execute(connection, """
+            CREATE TEMP TRIGGER ignore_pending_repair BEFORE UPDATE ON audio_captures
+            WHEN OLD.id = \(pending.id)
+            BEGIN SELECT RAISE(IGNORE); END
+            """)
+
+        do {
+            _ = try await queries.finishRetainedRepair(repair, cancellation: nil, media: nil) { _ in nil }
+            XCTFail("An ignored update cannot finish the retained repair")
+        } catch DatabaseError.queryExecutionFailed {}
+        let remaining = try await queries.getOldestUntranscribedBatch()
+        XCTAssertEqual(remaining?.id, pending.id)
+        XCTAssertEqual(remaining?.retainedFirstPass?.text, draft)
+        XCTAssertEqual(try preparationMetrics(), metrics)
+
+        try PipelineSQL.execute(connection, "DROP TRIGGER ignore_pending_repair")
+        let retried = try await queries.finishRetainedRepair(repair, cancellation: nil, media: nil) { _ in nil }
+        XCTAssertTrue(retried)
+        XCTAssertEqual(try preparationMetrics().count, metrics.count + 1)
+    }
+
     func testConflictingSourceOrPathCannotReplacePendingRow() async throws {
         let pending = try await makePending()
         let conflicting = UntranscribedBatch(id: pending.id, startTime: pending.startTime,
