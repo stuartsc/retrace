@@ -295,6 +295,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         private var probedFrames = 0
         private(set) var detectedSpeech = false
         private var openingLocated = false
+        private(set) var onsetThreshold = 9_600
         var frames: Int { pcm.count / 2 }
 
         mutating func append(_ packet: CapturedAudio, identity: LiveAudioSampleIdentity, from offset: Int, frames: Int) {
@@ -321,10 +322,11 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         /// The wall clock can reach a full cadence with only the first
         /// syllable present. Start that cadence at the rise, retaining the
         /// microphone or Mac-audio prefix on its own original sample clock.
-        mutating func locateOpening(lookback: inout Window?) -> Int {
+        mutating func locateOpening(lookback: inout Window?, cadence: Int) -> Int {
             guard !openingLocated, frames >= 9_600 else { return 0 }
             let step = 320  // 20 ms at 16 kHz
             var lead = 0
+            var quietRun = 0, longestQuiet = 0
             while lead + step <= frames {
                 let level = power(lead..<(lead + step))
                 // An isolated low tick is neither a reliable onset nor a
@@ -332,17 +334,39 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 if level >= 180 * 180 { break }
                 if level >= 98 * 98, lead + 2 * step <= frames,
                    power((lead + step)..<(lead + 2 * step)) >= 98 * 98 { break }
+                quietRun = level > 40 * 40 ? 0 : quietRun + step
+                longestQuiet = max(longestQuiet, quietRun)
                 lead += step
             }
             guard lead + step <= frames else { return 0 }
+            // A quiet tail can cross the energy floor solely because we
+            // shortened its denominator. Keep it on the original clock
+            // until the full input is active. The normal quiet-voice path
+            // still gets every sample, including the lookback.
+            if lead > 0, !detectedSpeech,
+               AudioSpeechActivityPolicy.evaluate(pcm, sampleRate: 16_000, channels: 1).isProbablySilence {
+                return 0
+            }
             let tail = pcm.subdata(in: (lead * 2)..<pcm.endIndex)
             guard !AudioSpeechActivityPolicy.evaluate(tail, sampleRate: 16_000, channels: 1).isProbablySilence
             else { return 0 }
             openingLocated = true
             guard lead > 0 else { return 0 }
+            // A brief breath is part of the conversation. Wait for enough
+            // speech to preview it, but keep the fixed cadence and sample
+            // ranges of normal reads. With a noisy lead, still wait if a
+            // full block would contain less than 550 ms of the new phrase.
+            let ready = lead + 8_800
+            let keep = Int(LiveDraftLookback.frameLimit)
+            // Retaining an earlier quiet tail is not itself a new pause.
+            // Shifting by every 20 ms of soft onset accumulates over a
+            // conversation and changes later word boundaries.
+            guard (lookback != nil && lead >= keep) || longestQuiet > keep || ready > cadence else {
+                onsetThreshold = max(onsetThreshold, ready)
+                return 0
+            }
             let next = positions[0].sample + Int64(lead)
             guard let index = positions.lastIndex(where: { $0.sample <= next }) else { return 0 }
-            let keep = Int(LiveDraftLookback.frameLimit)
             // Save the entire contiguous prefix when any earlier part may
             // be a faint syllable. Never overwrite an uncertain old tail.
             if lead >= keep, !(lookback.map { Self.hasSignal($0.pcm, frames: $0.frames) } ?? false),
@@ -498,7 +522,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                       !AudioSpeechActivityPolicy.evaluate(pcm.prefix(upper * 2),
                           sampleRate: 16_000, channels: 1).isProbablySilence else { return upper }
             }
-            return energy.isFinite && best < upper - step ? best : upper
+            // A relative minimum within sustained speech is still speech.
+            // Use the full passage when even its softest sample bin meets
+            // the voiced shoulder threshold used by the pause detector.
+            return energy < 640 * 640 && best < upper - step ? best : upper
         }
 
         /// A fading word can extend just beyond 4.8 s. Carry real samples
@@ -699,7 +726,10 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         // activity block for the normal cumulative revision and its saving
         // grant. A speculative read never evicts work or supplies saved text.
         func offerOnset(previousFrames: Int) {
-            guard windowFrames - block.frames >= 6_400, block.detectedSpeech,
+            // A brief lead can put this optional read closer to the next
+            // cadence. Take that turn only when the decoder is idle.
+            let delayed = passage == nil && block.onsetThreshold > 9_600
+            guard windowFrames - block.frames >= (delayed ? 3_200 : 6_400), block.detectedSpeech,
                   assemblyRevision == pressureRevision, !pausedForPressure, !Task.isCancelled,
                   work.windows.isEmpty, !work.failed else { return }
             // A five-second cut can leave almost a full window of speech.
@@ -712,7 +742,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                       !passage.quietOnly, work.selected == nil else { return }
                 threshold = max(probeFrames, windowFrames - passage.frames)
             } else {
-                threshold = 9_600 // 600 ms after the opening
+                threshold = block.onsetThreshold
             }
             guard previousFrames < threshold, block.frames >= threshold,
                   !AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1).isProbablySilence
@@ -731,7 +761,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             } else {
                 onset = block.slice(0..<block.frames)
             }
-            onset.onlyIfIdle = passage != nil
+            onset.onlyIfIdle = passage != nil || delayed
             onset.excerptLane = priorWindowGrant
             metrics.onsetPreviews += 1
             _ = work.put(onset)
@@ -844,7 +874,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 var previousFrames = block.frames - take
                 if alignOpening,
                    (previousFrames < 9_600 && block.frames >= 9_600) || block.frames == windowFrames {
-                    let shifted = block.locateOpening(lookback: &quietTail)
+                    let shifted = block.locateOpening(lookback: &quietTail, cadence: windowFrames)
                     previousFrames = max(0, previousFrames - shifted)
                 }
                 if scheduler != nil, block.detectSpeech(probeFrames: probeFrames) {
