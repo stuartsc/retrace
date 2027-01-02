@@ -13,6 +13,14 @@ import XCTest
 /// query parsing, revision selection and exact result revalidation are real.
 final class SavedDraftSearchLatencyTests: XCTestCase {
     func testBothSavedDraftsReachTimelineSearchWith500WaitingAndNoQualityPermit() async throws {
+        try await checkSearch(runs: 5, delayNativeInput: false)
+    }
+
+    func testDelayedNativeInputIsSearchableWith500WaitingAndNoQualityPermit() async throws {
+        try await checkSearch(runs: 1, delayNativeInput: true)
+    }
+
+    private func checkSearch(runs: Int, delayNativeInput: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Retrace-DraftSearch-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -55,7 +63,7 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
         try trace.install(db)
         // Close the SQLite trace before closing its owning private connection, including on assertion failure.
         do {
-            for run in 0..<5 {
+            for run in 0..<runs {
                 let origin = firstCapture.addingTimeInterval(Double(run) * 60)
                 let order: [AudioSource] = run.isMultiple(of: 2) ? [.microphone, .system] : [.system, .microphone]
                 let identities = Dictionary(uniqueKeysWithValues: order.map { ($0, LiveAudioSampleIdentity(
@@ -67,15 +75,35 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                     audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
                         await receipts.set(receipt)
                     })
-                let registered = await manager.setNativeFirstPassProvider { proof in ledgers[proof.source]?.result(for: proof) }
+                let mic = FirstPassFinalizationFixture(.pendingOnce, text: fixture.expectedText(.microphone))
+                let mac = FirstPassFinalizationFixture(.pendingOnce, text: fixture.expectedText(.system))
+                let live: LiveTranscriptionController? = delayNativeInput
+                    ? LiveTranscriptionController(changed: {}, makeSystemRecognizer: { mac }, makeRecognizer: { mic }) : nil
+                if let live {
+                    await live.setNativeFirstPassEnabled(true)
+                    await live.setSystemAudioEnabled(true)
+                    await live.setEnabled(true)
+                    await live.setRecording(true)
+                }
+                let registered = await manager.setNativeFirstPassProvider { proof in
+                    if let live { return try await live.firstPass(for: proof) }
+                    return ledgers[proof.source]?.result(for: proof)
+                }
                 XCTAssertTrue(registered)
                 let (stream, sink) = AsyncStream<CapturedAudio>.makeStream()
                 let recording = Task { await manager.startProcessing(audioStream: stream) }
                 do {
                     for source in order {
                         let identity = try XCTUnwrap(identities[source])
-                        sink.yield(.init(timestamp: origin, audioData: try XCTUnwrap(fixture.data[source]), duration: 15,
-                            source: source, sampleIdentity: identity, systemAudioAdmission: source == .system ? NativeMutationFence() : nil))
+                        let admission = NativeMutationFence()
+                        let samples = try XCTUnwrap(fixture.data[source])
+                        if let live {
+                            try await feed(live, source: source, id: identity, route: admission, samples: samples,
+                                           recognizer: source == .system ? mac : mic)
+                        }
+                        sink.yield(.init(timestamp: origin, audioData: samples, duration: 15,
+                            source: source, sampleIdentity: identity, systemAudioAdmission: source == .system ? admission : nil,
+                            microphoneRouteAdmission: source == .microphone && delayNativeInput ? admission : nil))
                         let receipt = try await receipts.awaitReceipt(source)
                         let window = try XCTUnwrap(trace.timing(for: receipt.rawBatchID))
                         let text = fixture.expectedText(source)
@@ -113,15 +141,25 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                             try await Task.sleep(for: .milliseconds(5))
                         }
                     }
+                    if live != nil {
+                        for recognizer in [mic, mac] {
+                            let requests = await recognizer.requestedSamples
+                            let acknowledgements = await recognizer.acknowledgedSamples
+                            XCTAssertEqual(requests, [240_000, 240_000])
+                            XCTAssertEqual(acknowledgements, [240_000])
+                        }
+                    }
                 } catch {
                     sink.finish(); await manager.stopProcessing(); await recording.value
+                    await live?.close()
                     throw error
                 }
                 sink.finish(); await recording.value
+                await live?.close()
             }
             let remaining = try await queries.getPendingAudioSummary()
             XCTAssertEqual(remaining.pendingCountLowerBound, 500)
-            XCTAssertEqual(remaining.repairCountLowerBound, 10)
+            XCTAssertEqual(Int(remaining.repairCountLowerBound), 2 * runs)
             let requested = await governor.requested
             XCTAssertGreaterThan(requested, 0)
         } catch {
@@ -133,8 +171,35 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
         sqlite3_trace_v2(db, 0, nil, nil)
         await adapter.shutdown()
         try await database.close()
-        XCTAssertEqual(observations.count, 10)
+        XCTAssertEqual(observations.count, 2 * runs)
         print(observations.joined(separator: "\n"))
+    }
+
+    // The preview and the durable recorder see the same original 15 seconds.
+    // Keep each packet below the inbox limit and advance only after delivery.
+    private func feed(_ live: LiveTranscriptionController, source: AudioSource, id: LiveAudioSampleIdentity,
+                      route: NativeMutationFence, samples: Data, recognizer: FirstPassFinalizationFixture) async throws {
+        let limit = ContinuousClock.now.advanced(by: .seconds(3))
+        while await live.snapshot().sources[source]?.state != .listening {
+            guard ContinuousClock.now < limit else { throw DraftTestError.missingReceipt }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        for second in 0..<15 {
+            let start = second * 16_000
+            let packet = LiveAudioSampleIdentity(recordingGeneration: id.recordingGeneration,
+                continuityID: id.continuityID, startSample: Int64(start), sampleCount: 16_000,
+                sampleRate: 16_000, approximateOrigin: id.approximateOrigin)
+            live.input.offer(.init(timestamp: id.approximateOrigin.addingTimeInterval(Double(second)),
+                audioData: samples.subdata(in: (2 * start)..<(2 * start + 32_000)), duration: 1, source: source,
+                sampleIdentity: packet, systemAudioAdmission: source == .system ? route : nil,
+                microphoneRouteAdmission: source == .microphone ? route : nil))
+            // Initial digital silence can remain in lookback until voice onset.
+            if second < 2 { continue }
+            while await recognizer.queuedInput != packet {
+                guard ContinuousClock.now < limit else { throw DraftTestError.missingReceipt }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+        }
     }
 }
 

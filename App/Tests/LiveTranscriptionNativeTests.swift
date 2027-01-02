@@ -103,19 +103,26 @@ final class LiveTranscriptionNativeTests: XCTestCase {
                     startSample: 0, sampleCount: Int64(sample), sampleRate: 16_000, approximateOrigin: origin)
                 // Packet delivery and finalization are independent native tasks.
                 // Request readiness is not coverage and does not close input.
+                let limit = ContinuousClock.now.advanced(by: .seconds(1))
                 var requested = false
-                for _ in 0..<100 {
+                while ContinuousClock.now < limit {
                     do {
                         try await recognizer.requestFinalization(source: source, throughSample: Int64(sample))
                         requested = true; break
-                    } catch VoiceRecognitionError.invalidInput { try await Task.sleep(for: .milliseconds(10)) }
+                    } catch VoiceRecognitionError.inputPending {
+                        try await Task.sleep(until: min(limit, ContinuousClock.now.advanced(by: .milliseconds(20))), clock: .continuous)
+                    }
                 }
                 XCTAssertTrue(requested, "Native source must accept the exact durable-batch boundary")
-                let limit = ContinuousClock.now.advanced(by: .seconds(1))
-                while ContinuousClock.now < limit, await collector.finalizedThrough < Int64(sample) {
-                    try await Task.sleep(for: .milliseconds(10))
+                var covered: Int64 = -1
+                while requested, ContinuousClock.now < limit {
+                    let through = await collector.finalizedThrough
+                    if through >= Int64(sample), ContinuousClock.now < limit {
+                        covered = through
+                        break
+                    }
+                    try await Task.sleep(until: min(limit, ContinuousClock.now.advanced(by: .milliseconds(20))), clock: .continuous)
                 }
-                let covered = await collector.finalizedThrough
                 XCTAssertGreaterThanOrEqual(covered, Int64(sample),
                     "Native reuse requires ordered full coverage within the worker's bounded wait, before stream end")
             }

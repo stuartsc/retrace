@@ -6,6 +6,26 @@ import XCTest
 @testable import Processing
 
 final class NativeStreamingSpeechServiceTests: XCTestCase {
+    func testInputWaitIsDistinctFromInvalidIdentityAndAcknowledgement() throws {
+        let stream = VoiceStreamIdentity()
+        let source = sampleIdentity(start: 1_600, count: 320)
+        func expect(_ error: VoiceRecognitionError, for id: LiveAudioSampleIdentity, through end: Int64) {
+            XCTAssertThrowsError(try stream.requireInput(id, through: end)) {
+                XCTAssertEqual($0 as? VoiceRecognitionError, error)
+            }
+        }
+        expect(.invalidInput, for: source, through: 1_600)
+        expect(.inputPending, for: source, through: 1_920)
+        stream.set(source)
+        stream.setEnd(1_919)
+        expect(.inputPending, for: source, through: 1_920)
+        expect(.invalidInput, for: sampleIdentity(start: 1_600, count: 320), through: 1_920)
+        stream.setEnd(1_920)
+        try stream.requireInput(source, through: 1_920)
+        XCTAssertNil(stream.completedThrough())
+        expect(.invalidInput, for: sampleIdentity(start: 1_600, count: 320), through: 1_920)
+    }
+
     func testAnalyzerPullsWholeStartupBurstInSampleOrder() async throws {
         guard #available(macOS 26.0, *) else { throw XCTSkip("Requires the macOS 26 speech input type") }
         let burstCount = 32

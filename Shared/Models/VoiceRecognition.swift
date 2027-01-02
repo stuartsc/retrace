@@ -77,7 +77,8 @@ public struct VoiceMarkerStatus: Sendable, Codable, Equatable {
 /// The owner shares existing captured buffers; implementations never open a device.
 public protocol VoiceRecognitionProtocol: Actor {
     /// Schedules a bounded finalization request. Completion is not coverage:
-    /// callers must still observe an ordered `.finalized` event.
+    /// callers must still observe an ordered `.finalized` event. Only inputPending
+    /// permits a retry against the same source within the original deadline.
     func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws
     func run(input: AsyncStream<CapturedAudio>,
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws
@@ -91,4 +92,6 @@ public extension VoiceRecognitionProtocol {
 
 public enum VoiceRecognitionError: Error, Sendable, Equatable {
     case unavailable, missingAssets, invalidInput, discontinuity, droppedInput, alreadyRunning, insufficientResources
+    /// The requested boundary has not reached this stream's input iterator.
+    case inputPending
 }

@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep the microphone or Mac audio draft when speech recognition is still reading the last part of a saved recording. Wait up to one second for the matching result before falling back to background transcription.
+
 - Dashboard refresh starts with recent recordings that still need words. You can stop it, and it yields to new speech or dictation. Earlier recordings keep their own place in background processing.
 - Audio Recordings shows how many loaded recordings have words, how many are awaiting text and how many may be quiet. All originals remain available.
 - Check missed speech and uncertain wording in short turns. When two timed readings agree on a missing word, keep the saved punctuation. Leave the original draft in place when the readings disagree.
