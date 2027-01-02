@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from paced_report import (
     DraftWindow, ExcerptLink, InputError, ObservedGrowth, ONSET_WINDOW_FRAMES, PRESENTATION_TEST, RATE, REPLAY_TEST,
-    ReferenceClip, SavedRow, Span, display_gate, estimate_onset, evaluate, load_reference, main,
+    PacedReference, ReferenceClip, SavedRow, Span, display_gate, estimate_onset, evaluate, load_reference, main,
     first_text_timing, minimum_edit_matches, onset_timing,
     passage_texts, preview_openings, preview_timing,
     reconstruct_live, replay_records, review_report, score_layers,
@@ -988,6 +988,8 @@ class PacedCompletionTests(unittest.TestCase):
 class PacedAutomaticReviewTests(unittest.TestCase):
     def setUp(self):
         self.reference = ["one", "two", "three", "two"]
+        self.reference_set = "vctk-24"
+        self.pcm_sha256 = "a" * 64
         self.draft = "one two three two"
         self.saved = span(2, 20, self.draft)
         self.paced = [f"PACED_PUBLIC {encoded(value)}" for value in (
@@ -1081,7 +1083,8 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                 view_err.write_text("\n".join(test_envelope(PRESENTATION_TEST)) + "\n")
                 kwargs = {"replay_stderr": replay_err, "presentation_stderr": view_err}
             clips = {"adjacent": [ReferenceClip(2, 50, tuple(self.reference))]}
-            with patch("paced_report.load_reference", return_value=(self.reference, {"adjacent": 50}, clips)):
+            corpus = PacedReference(self.reference_set, self.pcm_sha256, self.reference, {"adjacent": 50}, clips)
+            with patch("paced_report.load_reference", return_value=corpus):
                 if cli:
                     options = ["paced_report.py", "--inventory", folder, "--pcm", folder,
                                "--replay-log", str(replay), "--presentation", str(presentation)]
@@ -1093,10 +1096,33 @@ class PacedAutomaticReviewTests(unittest.TestCase):
                     return status, stdout.getvalue(), stderr.getvalue()
                 return evaluate(None, None, replay, presentation, **kwargs)
 
+    def test_additional_replay_requires_pcm_digest_in_linked_handoff(self):
+        self.reference_set = "vctk-23"
+        with self.assertRaisesRegex(InputError, "^replay_pcm_digest$"):
+            self.evaluate(self.receipts)
+        self.input["pcmSHA256"] = "b" * 64
+        with self.assertRaisesRegex(InputError, "^replay_pcm_digest$"):
+            self.evaluate(self.receipts)
+        self.input["pcmSHA256"] = self.pcm_sha256
+        with self.assertRaisesRegex(InputError, "^replay_pcm_linkage_required$"):
+            self.evaluate([], legacy=True, with_envelopes=False)
+        report = self.evaluate(self.receipts)
+        self.assertEqual(report["reference_set"], "vctk-23")
+        self.assertEqual(report["receipt_linkage"], "verified")
+        self.assertIn("quality_gate", report["automatic_quality_replay"])
+
+    def test_primary_replay_rejects_conflicting_reported_pcm_digest(self):
+        self.input["pcmSHA256"] = "b" * 64
+        with self.assertRaisesRegex(InputError, "^replay_pcm_digest$"):
+            self.evaluate(self.receipts)
+        self.input["pcmSHA256"] = self.pcm_sha256
+        self.assertEqual(self.evaluate(self.receipts)["reference_set"], "vctk-24")
+
     def test_linked_replay_scores_actual_displayed_stages_without_leaking_receipts(self):
         report = self.evaluate(self.receipts)
         review = report.pop("automatic_quality_replay")
         self.assertEqual(report, self.evaluate([]))
+        self.assertEqual(report["reference_set"], "vctk-24")
         timing = report["controller_preview_timing"]
         self.assertEqual(timing["reference_clips"], 1)
         self.assertEqual(timing["opening_word_match"]["matched_seconds_p50_nearest_rank"], 28 / RATE)
@@ -1668,7 +1694,10 @@ class PacedScoringTests(unittest.TestCase):
             with patch.multiple("paced_report", REFERENCE_WORDS=6, PCM_SIZE=pcm.stat().st_size,
                                 PCM_SHA256=digest(pcm.read_bytes())), patch.multiple(
                     "speech_accuracy.saved_sentences", CLIPS=2, INVENTORY_SHA256=digest(inventory.read_bytes())):
-                words, totals, clips = load_reference(inventory, pcm)
+                corpus = load_reference(inventory, pcm)
+            self.assertEqual(corpus.identity, "vctk-24")
+            self.assertEqual(corpus.pcm_sha256, digest(pcm.read_bytes()))
+            words, totals, clips = corpus.words, corpus.totals, corpus.clips
             self.assertEqual(words, "amber owls gather birch birds sing".split())
             self.assertEqual([(clip.start, clip.end) for clip in clips["adjacent"]], [(6400, 7680), (7680, 8640)])
             self.assertEqual([(clip.start, clip.end) for clip in clips["room"]], [(6400, 7680), (14080, 15040)])
@@ -1676,6 +1705,67 @@ class PacedScoringTests(unittest.TestCase):
             for first, second in clips.values():
                 self.assertEqual(first.onset.bounds, (320, 640))
                 self.assertEqual(second.onset.status, "unavailable_no_sustained_energy")
+
+    def test_additional_reference_validates_inline_words_pcm_and_both_corpus_pairings(self):
+        def digest(value):
+            return hashlib.sha256(value).hexdigest()
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            primary_pcm, primary_inventory, decoded = (root / name for name in (
+                "primary.bin", "inventory.json", "decoded-original.txt",
+            ))
+            primary_samples = pcm_windows(0, 1000, 1000, 1000)
+            primary_frames = len(primary_samples) // 2
+            primary_pack = struct.pack("<I", primary_frames) + primary_samples
+            primary_text = b"primary corpus"
+            decoded.write_bytes(primary_text)
+            primary_pcm.write_bytes(primary_pack)
+            primary_inventory.write_text(json.dumps([
+                ["original.txt", "", digest(primary_text), "", primary_frames, 2, digest(primary_pack)],
+            ]))
+
+            additional_pcm, additional_inventory = root / "additional.bin", root / "references.json"
+            first = pcm_windows(0, 1000, 1000, 1000)
+            second = pcm_windows(0, 0, 0)
+            first_frames, second_frames = len(first) // 2, len(second) // 2
+            additional_pack = struct.pack("<I", first_frames) + first + struct.pack("<I", second_frames) + second
+            additional_rows = json.dumps([
+                ["../absent/" + "public-id-1" * 12 + ".f32", "Public words.", first_frames],
+                ["public-id-2.f32", "More public words.", second_frames],
+            ]).encode()
+            additional_pcm.write_bytes(additional_pack)
+            additional_inventory.write_bytes(additional_rows)
+            with patch.multiple(
+                "paced_report", PCM_SIZE=len(primary_pack), PCM_SHA256=digest(primary_pack), REFERENCE_WORDS=2,
+                ADDITIONAL_PCM_SIZE=len(additional_pack), ADDITIONAL_PCM_SHA256=digest(additional_pack),
+                ADDITIONAL_REFERENCE_SIZE=len(additional_rows), ADDITIONAL_REFERENCE_SHA256=digest(additional_rows),
+                ADDITIONAL_REFERENCE_CLIPS=2, ADDITIONAL_REFERENCE_WORDS=5,
+            ), patch.multiple(
+                "speech_accuracy.saved_sentences", CLIPS=1, INVENTORY_SHA256=digest(primary_inventory.read_bytes()),
+            ):
+                alternate = load_reference(additional_inventory, additional_pcm)
+                self.assertEqual(alternate.identity, "vctk-23")
+                self.assertEqual(alternate.pcm_sha256, digest(additional_pack))
+                self.assertEqual(alternate.words, "public words more public words".split())
+                self.assertEqual(alternate.totals, {"adjacent": 56640, "room": 63040})
+                for first_clip, second_clip in alternate.clips.values():
+                    self.assertEqual(first_clip.onset.bounds, (320, 640))
+                    self.assertEqual(second_clip.onset.status, "unavailable_no_sustained_energy")
+                self.assertEqual(load_reference(primary_inventory, primary_pcm).identity, "vctk-24")
+                with self.assertRaisesRegex(InputError, "^inventory_digest$"):
+                    load_reference(additional_inventory, primary_pcm)
+                with self.assertRaisesRegex(InputError, "^reference_digest$"):
+                    load_reference(primary_inventory, additional_pcm)
+                for damaged in (additional_rows[:-1], additional_rows.replace(b"Public", b"Edited")):
+                    additional_inventory.write_bytes(damaged)
+                    with self.assertRaisesRegex(InputError, "^reference_digest$"):
+                        load_reference(additional_inventory, additional_pcm)
+                additional_inventory.write_bytes(additional_rows)
+                for damaged in (additional_pack[:-1], additional_pack[:-1] + b"\x01"):
+                    additional_pcm.write_bytes(damaged)
+                    with self.assertRaisesRegex(InputError, "^pcm_digest$"):
+                        load_reference(additional_inventory, additional_pcm)
 
     def test_cli_reports_only_a_category_for_unreadable_input(self):
         script = Path(__file__).with_name("paced_report.py")

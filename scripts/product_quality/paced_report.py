@@ -27,6 +27,12 @@ from speech_accuracy.score import InputError, PrivateArgumentParser, align, requ
 
 RATE = 16_000
 REFERENCE_WORDS = 218
+ADDITIONAL_PCM_SIZE = 3_693_962
+ADDITIONAL_PCM_SHA256 = "75421b9c7b2d7172bd51ceff7d6d3fd483e7fc4d2bf2029f5d742f678eff1176"
+ADDITIONAL_REFERENCE_SIZE = 2_160
+ADDITIONAL_REFERENCE_SHA256 = "693d6eb850959ce24fd936bdb7d3a205db9112a8629c36bd8fb418c9788a49a1"
+ADDITIONAL_REFERENCE_CLIPS = 23
+ADDITIONAL_REFERENCE_WORDS = 283
 LEADING_FRAMES = 6_400
 TRAILING_FRAMES = 48_000
 JOIN_FRAMES = {"adjacent": 0, "room": LEADING_FRAMES}
@@ -96,6 +102,15 @@ class ReferenceClip:
     onset: AcousticOnset | None = None
 
 
+@dataclass(frozen=True)
+class PacedReference:
+    identity: str
+    pcm_sha256: str
+    words: list[str]
+    totals: dict[str, int]
+    clips: dict[str, list[ReferenceClip]]
+
+
 def estimate_onset(pcm):
     require(len(pcm) % 2 == 0, "pcm_record")
     powers = []
@@ -127,32 +142,63 @@ def estimate_onset(pcm):
     return AcousticOnset(starts, "estimated", (first, last + ONSET_WINDOW_FRAMES))
 
 
-def load_reference(inventory, pcm):
-    pack = read_bounded(pcm, PCM_SIZE)
-    require(len(pack) == PCM_SIZE and hashlib.sha256(pack).hexdigest() == PCM_SHA256, "pcm_digest")
-    words = []
-    clips = {spacing: [] for spacing in JOIN_FRAMES}
-    offset = 0
-    samples = 0
-    rows = load_inventory(inventory)
-    for index, (name, _, reference_sha, _, frames, word_count, record_sha) in enumerate(rows):
+def primary_reference_rows(inventory):
+    for name, _, reference_sha, _, frames, word_count, record_sha in load_inventory(inventory):
         reference = read_bounded(inventory.parent / ("decoded-" + Path(name).name), 4096)
         require(hashlib.sha256(reference).hexdigest() == reference_sha, "reference_digest")
         clip_words = tuple(tokens(reference.decode("utf-8")))
         require(len(clip_words) == word_count, "reference_word_count")
+        yield frames, clip_words, record_sha
+
+
+def additional_reference_rows(inventory):
+    data = read_bounded(inventory, ADDITIONAL_REFERENCE_SIZE)
+    require(len(data) == ADDITIONAL_REFERENCE_SIZE
+            and hashlib.sha256(data).hexdigest() == ADDITIONAL_REFERENCE_SHA256, "reference_digest")
+    rows = decode_json(data)
+    require(isinstance(rows, list) and len(rows) == ADDITIONAL_REFERENCE_CLIPS, "inventory_count")
+    seen = set()
+    for row in rows:
+        require(isinstance(row, list) and len(row) == 3, "reference_row")
+        clip_id, transcript, frames = row
+        require(isinstance(clip_id, str) and clip_id and clip_id not in seen
+                and isinstance(transcript, str) and type(frames) is int and 0 < frames < 2**32, "reference_row")
+        seen.add(clip_id)
+        clip_words = tuple(tokens(transcript))
+        require(bool(clip_words), "reference_word_count")
+        yield frames, clip_words, None
+
+
+def load_reference(inventory, pcm):
+    pack = read_bounded(pcm, max(PCM_SIZE, ADDITIONAL_PCM_SIZE))
+    pcm_sha256 = hashlib.sha256(pack).hexdigest()
+    if (len(pack), pcm_sha256) == (ADDITIONAL_PCM_SIZE, ADDITIONAL_PCM_SHA256):
+        identity, expected_words = "vctk-23", ADDITIONAL_REFERENCE_WORDS
+        rows = additional_reference_rows(inventory)
+    else:
+        require((len(pack), pcm_sha256) == (PCM_SIZE, PCM_SHA256), "pcm_digest")
+        identity, expected_words = "vctk-24", REFERENCE_WORDS
+        rows = primary_reference_rows(inventory)
+
+    words = []
+    clips = {spacing: [] for spacing in JOIN_FRAMES}
+    offset = 0
+    samples = 0
+    for index, (frames, clip_words, record_sha) in enumerate(rows):
         words.extend(clip_words)
         end = offset + 4 + 2 * frames
-        require(end <= len(pack) and struct.unpack_from("<I", pack, offset)[0] == frames
-                and hashlib.sha256(pack[offset:end]).hexdigest() == record_sha, "pcm_record")
+        require(end <= len(pack) and struct.unpack_from("<I", pack, offset)[0] == frames, "pcm_record")
+        if record_sha is not None:
+            require(hashlib.sha256(pack[offset:end]).hexdigest() == record_sha, "pcm_record")
         onset = estimate_onset(memoryview(pack)[offset + 4:end])
         for spacing, join in JOIN_FRAMES.items():
             start = LEADING_FRAMES + samples + index * join
             clips[spacing].append(ReferenceClip(start, start + frames, clip_words, onset))
         samples += frames
         offset = end
-    require(offset == len(pack) and len(words) == REFERENCE_WORDS, "reference_coverage")
+    require(offset == len(pack) and len(words) == expected_words, "reference_coverage")
     totals = {spacing: sequence[-1].end + TRAILING_FRAMES for spacing, sequence in clips.items()}
-    return words, totals, clips
+    return PacedReference(identity, pcm_sha256, words, totals, clips)
 
 
 def wire_bytes(payload):
@@ -1597,19 +1643,22 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
 
 
 def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, presentation_stderr=None):
-    reference, totals, clips = load_reference(inventory, pcm)
+    corpus = load_reference(inventory, pcm)
     records = replay_records(read_bounded(replay_log, REPLAY_LIMIT))
     handoff_bytes = wire_bytes(records["PRESENTATION_INPUT"][0])
     handoff = decode_json(handoff_bytes)
     fields(handoff, {"spacing", "storeID", "start", "end", "rows", "preview"},
-           {"sequenceSHA256", "maxFeedDelayNanos"})
+           {"sequenceSHA256", "maxFeedDelayNanos", "pcmSHA256"})
     view = presentation_receipt(read_bounded(presentation, WIRE_LIMIT + 32))
     linkage = verify_linkage(records, handoff, handoff_bytes, view)
+    if corpus.identity == "vctk-23" or "pcmSHA256" in handoff:
+        require(handoff.get("pcmSHA256") == corpus.pcm_sha256, "replay_pcm_digest")
+        require(linkage == "verified", "replay_pcm_linkage_required")
     review = records.get("REVIEW")
     verify_test_receipts(linkage, replay_stderr, presentation_stderr, review=bool(review))
     spacing = handoff["spacing"]
-    require(isinstance(spacing, str) and spacing in totals, "spacing")
-    limit = totals[spacing]
+    require(isinstance(spacing, str) and spacing in corpus.totals, "spacing")
+    limit = corpus.totals[spacing]
     for value in (handoff["start"], handoff["end"]):
         require(type(value) in (int, float) and math.isfinite(value), "replay_interval")
     require(abs(handoff["end"] - handoff["start"] - (limit / RATE + 2)) < 0.001, "replay_interval")
@@ -1656,7 +1705,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         "raw_saved": [span.text for span in saved],
         **{name: reading.texts for name, reading in projected.items()},
     }
-    scores = score_layers(reference, layers)
+    scores = score_layers(corpus.words, layers)
     for name, reading in projected.items():
         scores[name]["visible_earlier_draft_endings"] = reading.earlier_endings
         scores[name]["visible_earlier_draft_fragments"] = reading.disclosed_fragments
@@ -1665,7 +1714,8 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
     report = {
         "spacing": spacing,
         "receipt_linkage": linkage,
-        "reference_words": len(reference),
+        "reference_set": corpus.identity,
+        "reference_words": len(corpus.words),
         "layers": scores,
     }
     if linkage == "verified":
@@ -1676,14 +1726,14 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
             "reason": timing_exclusion,
         }
     if observations is not None:
-        openings = preview_openings(clips[spacing], observations)
+        openings = preview_openings(corpus.clips[spacing], observations)
         report["controller_preview_timing"] = preview_timing(openings)
         report["acoustic_onset_preview_timing"] = onset_timing(openings)
         report["acoustic_onset_first_text_timing"] = first_text_timing(openings, observations)
     if review:
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
-            indexed=indexed, originals=originals, view=view, reference=reference, live=layers["live"],
+            indexed=indexed, originals=originals, view=view, reference=corpus.words, live=layers["live"],
             combined=layers["live_and_history"], draft_saved=saved_rows,
         )
     return report

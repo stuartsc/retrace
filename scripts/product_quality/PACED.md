@@ -3,7 +3,7 @@
 Both cases now live in the UI test target, so the worker can compare the
 updated and reopened Conversation projections on the same private database.
 Run `RetraceTests.PublicStreamReplayTests/testPublicContinuousStream` with
-the pinned public VCTK pack. Keep its full output in a private file.
+one of the two pinned public VCTK packs. Keep its full output in a private file.
 Set the following environment for the replay.
 
 ```sh
@@ -13,6 +13,16 @@ export RETRACE_RECORDED_PASS_DIR="$PUBLIC_REFERENCE_DIR"
 export RETRACE_SUSTAINED_PREVIEW_MODEL="$PINNED_TINY_MODEL"
 export RETRACE_PACED_EXPORT_PRESENTATION=1 RETRACE_PACED_SPACING=adjacent
 export PUBLIC_PACK="$PUBLIC_REFERENCE_DIR/holdout.bin"
+export RETRACE_PACED_CORPUS=primary
+export PUBLIC_INVENTORY="$PUBLIC_REFERENCE_DIR/holdout.json"
+```
+
+For the second set, point the reference directory at the 23-clip pack
+before setting the environment above. Then select its reference explicitly.
+
+```sh
+export RETRACE_PACED_CORPUS=additional
+export PUBLIC_INVENTORY="$PUBLIC_REFERENCE_DIR/references.json"
 ```
 
 Use `room` for the comparison with 400 ms gaps. The quality service is
@@ -32,7 +42,7 @@ From the checkout, run:
 
 ```sh
 python3 -B scripts/product_quality/paced_report.py \
-  --inventory "$PUBLIC_REFERENCE_DIR/holdout.json" \
+  --inventory "$PUBLIC_INVENTORY" \
   --pcm "$PUBLIC_PACK" \
   --replay-log "$REPLAY_LOG" \
   --presentation "$PRESENTATION_RECEIPT" \
@@ -40,18 +50,33 @@ python3 -B scripts/product_quality/paced_report.py \
   --presentation-stderr "$PRESENTATION_STDERR"
 ```
 
-The inventory and decoded text files must be together. The report checks the
-pinned inventory, each original text file and the exact PCM pack, then checks
+Keep the sets separate when comparing a change. Both are development data.
+
+| Report reference | Clips | Reference words | Required inventory |
+| --- | ---: | ---: | --- |
+| `vctk-24` | 24 | 218 | Pinned manifest with the decoded text files beside it |
+| `vctk-23` | 23 | 283 | Pinned JSON triples of clip ID, reference text and sample count |
+
+Both packs use a four-byte little-endian frame count before each clip of
+signed 16-bit mono PCM at 16 kHz. The second inventory contains p326 and
+p374 in that order, clips 001 through 007, 010, 019, 025 and 035 for each,
+then p374 clip 102. Its IDs are labels. The loader opens no path from that
+inventory. Each new handoff includes the SHA-256 of the verified PCM pack,
+covered by the presentation receipt. Older handoffs without that field can
+only be used for the original 24 clips. A crossed reference, wrong file or
+unverified second handoff fails the check.
+
+The report verifies the reference and exact PCM bytes, then checks
 that the saved excerpts and final Live snapshot agree with the presentation
 handoff. Adjacent sentences and sentences with 400 ms gaps are separate runs.
 A missing or invalid receipt exits with status 2 and emits a fixed error category.
 
-The report aligns the complete 218-word reference against four readings.
+The report aligns the complete selected reference against four readings.
 Live keeps earlier spans after they fall entirely before the next snapshot's
 first span, then uses the new snapshot for the rest. Raw saved uses database
 excerpt text in recording order. History and Live plus History use the
 dashboard's primary projected text in spoken order. Alternatives are excluded.
-Word error rate divides substitutions, deletions and insertions by 218.
+Word error rate divides total substitutions, deletions and insertions by the selected reference word count.
 Repeated extra words count as insertions. The loss count compares the reference
 positions matched by one selected alignment of each reading.
 

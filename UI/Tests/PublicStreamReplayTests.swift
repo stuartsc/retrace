@@ -14,7 +14,7 @@ struct PublicStreamExcerptLink: Codable {
     let extendsInput: Int?
 }
 
-/// Diagnostic replay of 24 public VCTK sentences as one continuous conversation.
+/// Diagnostic replay of one pinned set of public VCTK sentences as a continuous conversation.
 /// Never opens a capture device or publishes results to the recording database.
 final class PublicStreamReplayTests: XCTestCase {
     private struct Span: Codable, Equatable {
@@ -60,6 +60,7 @@ final class PublicStreamReplayTests: XCTestCase {
 
         let spacing: String
         let sequenceSHA256: String
+        let pcmSHA256: String
         let maxFeedDelayNanos: UInt64
         let storeID: UUID
         let start, end: Date
@@ -67,7 +68,8 @@ final class PublicStreamReplayTests: XCTestCase {
         let preview: [Preview]
     }
 
-    private func exportPresentation(spacing: String, sequenceSHA256: String, maxFeedDelayNanos: UInt64,
+    private func exportPresentation(spacing: String, pcmSHA256: String, sequenceSHA256: String,
+                                    maxFeedDelayNanos: UInt64,
                                     rows: [AudioTranscription], within interval: DateInterval,
                                     storeID: UUID, lineage: ConversationAudioLineage,
                                     originals: [Int64: LiveAudioSampleIdentity],
@@ -124,7 +126,7 @@ final class PublicStreamReplayTests: XCTestCase {
                 source: update.source, trace: update.previewTraceID, tap: update.timing?.tapContinuousNanos,
                 final: update.isFinal, grant: update.excerptGrant.map(grantID))
         }
-        let payload = PresentationInput(spacing: spacing, sequenceSHA256: sequenceSHA256,
+        let payload = PresentationInput(spacing: spacing, sequenceSHA256: sequenceSHA256, pcmSHA256: pcmSHA256,
                                         maxFeedDelayNanos: maxFeedDelayNanos, storeID: storeID,
                                         start: interval.start, end: interval.end, rows: saved, preview: preview)
         let encoder = JSONEncoder()
@@ -154,12 +156,23 @@ final class PublicStreamReplayTests: XCTestCase {
         }
         guard env["RETRACE_TEST_DISABLE_FILE_LOGGING"] == "1",
               env["RETRACE_TEST_NONINTERACTIVE"] == "1" else { throw VoiceRecognitionError.invalidInput }
+        // The path is only a location. No caller can supply their own digest,
+        // length or clip count to this opt-in public replay.
+        let corpus: (count: Int, bytes: Int, digest: String)
+        switch env["RETRACE_PACED_CORPUS"] ?? "primary" {
+        case "primary":
+            corpus = (24, 3_235_934, "eeb03b89b2e9cf708135d98e12d0f0295005ea644403a86670ca74bfca0774eb")
+        case "additional":
+            corpus = (23, 3_693_962, "75421b9c7b2d7172bd51ceff7d6d3fd483e7fc4d2bf2029f5d742f678eff1176")
+        default:
+            throw VoiceRecognitionError.invalidInput
+        }
         let pack = try checked(URL(fileURLWithPath: path).appendingPathComponent("holdout.bin"),
-            bytes: 3_235_934, sha: "eeb03b89b2e9cf708135d98e12d0f0295005ea644403a86670ca74bfca0774eb")
+                               bytes: corpus.bytes, sha: corpus.digest)
         var offset = 0, stream = Data()
         let join = env["RETRACE_PACED_SPACING"] ?? "room"
         guard ["room", "adjacent"].contains(join) else { throw VoiceRecognitionError.invalidInput }
-        for index in 0..<24 {
+        for index in 0..<corpus.count {
             guard offset + 4 <= pack.count else { throw VoiceRecognitionError.invalidInput }
             let length = pack.withUnsafeBytes {
                 Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) * 2
@@ -277,7 +290,8 @@ final class PublicStreamReplayTests: XCTestCase {
                 XCTAssertFalse(page.scanIncomplete)
                 XCTAssertNil(page.nextCursor)
                 XCTAssertEqual(Set(page.entries.map(\.id)), Set(rows.map(\.id)))
-                try exportPresentation(spacing: join, sequenceSHA256: sequenceSHA256, maxFeedDelayNanos: maxFeedDelayNanos,
+                try exportPresentation(spacing: join, pcmSHA256: corpus.digest,
+                    sequenceSHA256: sequenceSHA256, maxFeedDelayNanos: maxFeedDelayNanos,
                     rows: page.entries, within: interval, storeID: storeID, lineage: lineage,
                     originals: originalSamples, snapshot: finalSnapshot)
             }
