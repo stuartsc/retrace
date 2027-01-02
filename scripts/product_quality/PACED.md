@@ -116,6 +116,44 @@ preserves the scoring of the primary displayed words.
 This reports what the test diagnostics delivered. It does not exercise the
 installed app or measure pixels drawn on screen.
 
+## Comparing two releases
+
+Run both releases on the same public pack with the same spacing and automatic
+review enabled. Pass the original replay and presentation receipts and their
+matching XCTest stderr files for each run.
+
+```sh
+python3 -B scripts/product_quality/compare_paced.py \
+  --inventory "$PUBLIC_INVENTORY" --pcm "$PUBLIC_PACK" \
+  --baseline-replay-log "$BASELINE_REPLAY_LOG" \
+  --baseline-presentation "$BASELINE_PRESENTATION" \
+  --baseline-replay-stderr "$BASELINE_REPLAY_STDERR" \
+  --baseline-presentation-stderr "$BASELINE_PRESENTATION_STDERR" \
+  --candidate-replay-log "$CANDIDATE_REPLAY_LOG" \
+  --candidate-presentation "$CANDIDATE_PRESENTATION" \
+  --candidate-replay-stderr "$CANDIDATE_REPLAY_STDERR" \
+  --candidate-presentation-stderr "$CANDIDATE_PRESENTATION_STDERR"
+```
+
+The comparison requires digest-linked PCM, XCTest and overlap-verification
+receipts. It reports edit counts for Live, Live plus History, the displayed
+saved draft, processed and reviewed readings, and overlap-checked versions
+of all three saved readings. Each delta is candidate minus baseline.
+The matched gate blocks a rise in edits, a definite reference word loss,
+or a drop in indexed rows, checked anchors or recovered recordings.
+
+A loss is definite when a reference position matches every minimum-edit
+baseline alignment and no candidate alignment. The check also counts a
+definite occurrence loss when the baseline always matches more occurrences
+of a word than the candidate contains, even when the missing positions
+are ambiguous. If both checks identify losses for the same word, the
+report uses the larger count. The command emits counts and categories.
+
+Both original within-run gates are shown. Exit status 0 requires the
+candidate's within-run gate and the matched gate to pass. Status 3 indicates
+a gate blocked the candidate. Status 2 indicates invalid or incompatible
+receipts.
+
 ## Timing of the Live preview
 
 For verified, digest-linked replays, `controller_preview_timing_eligibility`

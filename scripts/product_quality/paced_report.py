@@ -1211,6 +1211,13 @@ def projection(view, *, spacing, recordings, saved_rows, preview, limit, legacy_
     }
 
 
+@dataclass(frozen=True)
+class AlignmentEvidence:
+    reference: tuple[str, ...]
+    positions: dict[str, tuple[set[int], set[int]]]
+    literal_counts: dict[str, Counter[str]]
+
+
 def minimum_edit_matches(reference, candidate):
     """Find reference positions matched in every or any minimum-edit path."""
     positions = [(word, 1 << index) for index, word in enumerate(reference)]
@@ -1242,10 +1249,11 @@ def minimum_edit_matches(reference, candidate):
     )
 
 
-def score_layers(reference, layers, comparisons=None, *, loss_unit="words"):
+def score_layers(reference, layers, comparisons=None, *, loss_unit="words", match_observer=None):
     scores = {}
     matches = {}
     optimal_matches = {}
+    literal_counts = {}
     for key, texts in layers.items():
         candidate = [word for text in texts for word in tokens(text)]
         counts, alignment = align(reference, candidate)
@@ -1260,6 +1268,8 @@ def score_layers(reference, layers, comparisons=None, *, loss_unit="words"):
         matches[key] = set(alignment)
         # The ordinary alignment above already enforces the input size limit.
         optimal_matches[key] = minimum_edit_matches(reference, candidate)
+        if match_observer is not None:
+            literal_counts[key] = Counter(candidate)
     if comparisons is None:
         comparisons = {"live": ("raw_saved", "history", "live_and_history")}
     # Each layer is aligned independently. Ties can assign repeated words
@@ -1279,6 +1289,8 @@ def score_layers(reference, layers, comparisons=None, *, loss_unit="words"):
                 "alignment_dependent_gains": gains - definite_gains,
                 "alignment_dependent_losses": losses - definite_losses,
             }
+    if match_observer is not None:
+        match_observer(AlignmentEvidence(tuple(reference), optimal_matches, literal_counts))
     return scores
 
 
@@ -1711,7 +1723,7 @@ def word_error_reduction(before, after):
 
 
 def review_report(lines, *, linkage, sequence, recording_count, indexed, originals, view, reference, live, combined,
-                  draft_saved=None):
+                  draft_saved=None, match_observer=None):
     require(linkage == "verified", "review_linkage_required")
     lines, proof_receipts = separate_verified_readings(lines)
     require(len(lines) >= 7, "review_receipt_count")
@@ -1767,7 +1779,7 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
         comparisons["draft_verified"] = ("processed_verified", "reviewed_verified")
         comparisons["processed_verified"] = ("reviewed_verified",)
     scores = score_layers(reference, {"live": live, "live_and_history": combined, **layers},
-                          comparisons, loss_unit="reference_positions")
+                          comparisons, loss_unit="reference_positions", match_observer=match_observer)
     for stage, result in stages.items():
         result["word_accuracy"] = scores[stage]
         if proof_receipts:
@@ -1797,7 +1809,8 @@ def review_report(lines, *, linkage, sequence, recording_count, indexed, origina
     }
 
 
-def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, presentation_stderr=None):
+def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, presentation_stderr=None,
+             match_observer=None, require_bound_pcm=False):
     corpus = load_reference(inventory, pcm)
     records = replay_records(read_bounded(replay_log, REPLAY_LIMIT))
     handoff_bytes = wire_bytes(records["PRESENTATION_INPUT"][0])
@@ -1806,7 +1819,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
            {"sequenceSHA256", "maxFeedDelayNanos", "pcmSHA256"})
     view = presentation_receipt(read_bounded(presentation, WIRE_LIMIT + 32))
     linkage = verify_linkage(records, handoff, handoff_bytes, view)
-    if corpus.identity == "vctk-23" or "pcmSHA256" in handoff:
+    if require_bound_pcm or corpus.identity == "vctk-23" or "pcmSHA256" in handoff:
         require(handoff.get("pcmSHA256") == corpus.pcm_sha256, "replay_pcm_digest")
         require(linkage == "verified", "replay_pcm_linkage_required")
     review = records.get("REVIEW")
@@ -1889,7 +1902,7 @@ def evaluate(inventory, pcm, replay_log, presentation, *, replay_stderr=None, pr
         report["automatic_quality_replay"] = review_report(
             review, linkage=linkage, sequence=handoff.get("sequenceSHA256"), recording_count=rows,
             indexed=indexed, originals=originals, view=view, reference=corpus.words, live=layers["live"],
-            combined=layers["live_and_history"], draft_saved=saved_rows,
+            combined=layers["live_and_history"], draft_saved=saved_rows, match_observer=match_observer,
         )
     return report
 
