@@ -36,6 +36,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         fileprivate let scores: [Double?]
         fileprivate let spellingOnly: Bool
         fileprivate var finalSentenceOnly = false
+        fileprivate var completeReading: HashedAuthenticationCode<SHA256>? = nil
     }
 
     struct Completion: Sendable {
@@ -319,7 +320,42 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         }
         guard i >= span.upperBound, sum / Double(span.count) >= 0.90 else { return nil }
         return PartialTiming(evidenceID: prior.id, rowID: rowID, words: positions, scores: scores,
-                             spellingOnly: true, finalSentenceOnly: true)
+                             spellingOnly: true, finalSentenceOnly: true,
+                             completeReading: missing == 0 ? HMAC<SHA256>.authenticationCode(
+                                 for: Data(reading.text.utf8), using: key) : nil)
+    }
+
+    /// Timestamps for adjacent short words sometimes move inside a single
+    /// phrase. They are not playback anchors. Permit only a spelling repair
+    /// of the last word, when both complete readings are byte-identical and
+    /// the independent first model already picked this unique sentence.
+    private static func agreesOnEnding(_ first: PartialTiming, _ second: PartialTiming,
+                                       window: Range<Int64>, rate: Double) -> Bool {
+        let last = first.words.count - 1
+        guard first.finalSentenceOnly, second.finalSentenceOnly, last >= 3,
+              let identity = first.completeReading, identity == second.completeReading,
+              first.words.count == second.words.count, let a = first.words[last], let b = second.words[last],
+              let openingA = first.words[last - 3], let openingB = second.words[last - 3] else { return false }
+        for reading in [first, second] {
+            var end: Double?
+            for index in (last - 3)...last {
+                guard let word = reading.words[index], (reading.scores[index] ?? 0) >= 0.95,
+                      word.lowerBound >= Double(window.lowerBound) / rate,
+                      word.upperBound <= Double(window.upperBound) / rate else { return false }
+                if let end, word.lowerBound - end > 0.20 { return false }
+                end = word.upperBound
+            }
+        }
+        // Both analyses must still locate the centre of the word within
+        // 40 ms. Rule out a different occurrence or a clipped sliver.
+        let centreA = (a.lowerBound + a.upperBound) / 2
+        let centreB = (b.lowerBound + b.upperBound) / 2
+        let end = min(a.upperBound, b.upperBound)
+        let sharedWord = end - max(a.lowerBound, b.lowerBound)
+        let sharedPhrase = end - max(openingA.lowerBound, openingB.lowerBound)
+        return abs(centreA - centreB) <= 0.04 &&
+            sharedWord >= 0.5 * max(a.upperBound - a.lowerBound, b.upperBound - b.lowerBound) &&
+            sharedPhrase >= 0.8 * max(a.upperBound - openingA.lowerBound, b.upperBound - openingB.lowerBound)
     }
 
     private func matchedSentence(saved: String, reading: DetailedTranscriptionResult,
@@ -374,7 +410,9 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         guard !prompt.lowercased().split(whereSeparator: { !$0.isLetter }).contains(where: { $0 == replacement })
         else { return nil }
         let rate = Double(manifest.sampleRate)
-        for index in (change.index - 2)...min(change.index + 1, prior.windows.count - 1) {
+        let phrase = timing.finalSentenceOnly && change.index == prior.windows.count - 1 &&
+            Self.agreesOnEnding(timing, next, window: prior.windows[change.index], rate: rate)
+        for index in (change.index - 2)...min(change.index + 1, prior.windows.count - 1) where !phrase {
             let window = prior.windows[index]
             guard let a = timing.words[index], let b = next.words[index],
                   (timing.scores[index] ?? 0) >= 0.90, (next.scores[index] ?? 0) >= 0.90,

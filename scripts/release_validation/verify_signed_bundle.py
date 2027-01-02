@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2701.2.8"
+VERIFIED_TRANSCRIPTION_BUILD = "2701.2.9"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "6805f04f5b69447d18564173652cab65768651fe4912c612ef483f3406998683"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "6ea9adf8b465215aefe6982928710e38d5541bc79adb59cf3d71d3b2eda886d8"
 VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY = "libwhisper.1.dylib"
 _REVIEWED_WHISPER_DYLIB_SHA256 = "ad9745629c9063c89af1320b2cf45cbf73df739aabcaba775b75b2d6cf8fadc6"
 # Each entry pins the change status, Git mode and bytes independently of Swift.

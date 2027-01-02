@@ -6,6 +6,12 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Check the phrase as well as individual word times before restoring a missing letter at the end of a sentence. Require both full reviews to agree on every word and on where the repaired ending was spoken. Keep the original recording and its playback link.
+
+- Keep the saved words if no complete word of a repeated line can be placed clear of the neighbouring recordings. Two windows meeting in the middle of a word no longer make it look like a new utterance.
+
+- Recheck which recording owns a repeated line before using its word times for playback. When the next recording changes during that check, retry the saved audio without counting it as a failed transcription.
+
 - Keep a later reading from repeating words already covered by an adjacent recording. Use the original preview’s sample ranges to check additions at each end independently, and check again when saving. Preserve both original recordings, genuine repetition and the saved wording when an addition cannot be located.
 
 - Keep Whisper’s built-in repetition check. A setting above its maximum score forced good readings of longer speech through repeated, less predictable retries. The rule for checking faint speech is unchanged.

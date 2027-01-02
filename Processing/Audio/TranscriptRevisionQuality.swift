@@ -283,10 +283,10 @@ public struct TranscriptRevisionQuality: Sendable {
     /// reuse a neighbour's speech. The two unshared ends are independent.
     /// Never cut a string on approximate wording or infer a word position
     /// from the enclosing decoder window.
-    func checkingSharedAudio(_ edges: @autoclosure () -> NeighbouringSpeech?,
+    func checkingSharedAudio(_ edges: NeighbouringSpeech?,
                              stage: Stage, saved: String, candidate: String,
                              reading: DetailedTranscriptionResult, timed: Bool) -> Self {
-        guard accept, let span = retainedSpan, let edges = edges() else { return self }
+        guard accept, let span = retainedSpan, let edges else { return self }
         let new = Self.tokens(candidate)
         let leading = span.lowerBound > 0 && !edges.opening.isEmpty
         let trailing = span.upperBound < new.count && !edges.ending.isEmpty
@@ -294,12 +294,17 @@ public struct TranscriptRevisionQuality: Sendable {
             Self.measured(false, .sharedAudio, stage: stage, confidence: nil,
                           oldCount: Self.tokens(saved).count, newCount: new.count, matched: span.count)
         }
-        guard leading || trailing else { return self }
-        guard timed, edges.sampleRate > 0, reading.wordTimingCoverage == .complete,
+        guard timed, reading.wordTimingCoverage == .complete,
               TranscriptionWordTimingCoverage.comparing(candidate, with: reading.words) == .complete else {
-            return hold()
+            return leading || trailing ? hold() : self
         }
+        guard edges.sampleRate > 0 else { return hold() }
+        // A repeated phrase can occur entirely in the other recording. A
+        // lexical suffix may still be at the *opening* of this file. Check
+        // actual word placement regardless of which end was extended.
+        let shared = edges.opening + edges.ending
         let rate = Double(edges.sampleRate)
+        var hasLocalAnchor = false
         var index = 0
         var end = 0.0
         for word in reading.words {
@@ -310,16 +315,20 @@ public struct TranscriptRevisionQuality: Sendable {
             let range = lower..<upper
             for token in Self.tokens(word.word) {
                 guard index < new.count, new[index].value == token.value else { return hold() }
-                if leading && index < span.lowerBound && edges.opening.contains(where: { $0.overlaps(range) }) {
-                    return hold()
-                }
-                if trailing && index >= span.upperBound && edges.ending.contains(where: { $0.overlaps(range) }) {
+                if span.contains(index) {
+                    // Allow edge jitter elsewhere, but require one whole
+                    // retained word clear of all neighbours. A seam between
+                    // decoder windows cannot identify a new utterance.
+                    if !hasLocalAnchor && !shared.contains(where: { $0.overlaps(range) }) {
+                        hasLocalAnchor = true
+                    }
+                } else if shared.contains(where: { $0.overlaps(range) }) {
                     return hold()
                 }
                 index += 1
             }
         }
-        return index == new.count ? self : hold()
+        return index == new.count && hasLocalAnchor ? self : hold()
     }
 
     /// The full recording starts before this continuation. Publishing an
@@ -1016,7 +1025,7 @@ public struct TranscriptRevisionQuality: Sendable {
         }
         let pairs = excerptStart.map { start in old.indices.map { ($0, start + $0) } } ?? alignment(old, new)
         matched = pairs.count
-        if newCount > oldCount, let first = pairs.first, let last = pairs.last {
+        if newCount >= oldCount, let first = pairs.first, let last = pairs.last {
             let lower = max(0, first.1 - first.0)
             let upper = min(newCount, last.1 + oldCount - last.0)
             savedSpan = lower..<upper
