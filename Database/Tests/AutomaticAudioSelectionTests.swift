@@ -18,6 +18,29 @@ final class AutomaticAudioSelectionTests: XCTestCase {
 
     override func tearDown() async throws { try await database.close() }
 
+    func testRecentManualRetryUsesExactIDsBeyondSQLParameterPage() async throws {
+        _ = try await seed(at: now.addingTimeInterval(-86_401))
+        let oldest = try await seed(at: now.addingTimeInterval(-700))
+        var failed = Set<Int64>()
+        for index in 1...300 {
+            failed.insert(try await seed(at: now.addingTimeInterval(-Double(index))))
+        }
+        // A late insert with a tied timestamp must be eligible on the next
+        // refresh, despite hundreds of adjacent failures on both sides.
+        let arrival = try await seed(at: now.addingTimeInterval(-150))
+        let next = try await queries.getNewestSpeechPendingBatchWithoutText(now: now,
+            excluding: [], deferring: failed)
+        XCTAssertEqual(next?.id, arrival)
+        let last = try await queries.getNewestSpeechPendingBatchWithoutText(now: now,
+            excluding: [arrival], deferring: failed)
+        XCTAssertEqual(last?.id, oldest)
+        let end = try await queries.getNewestSpeechPendingBatchWithoutText(now: now,
+            excluding: [arrival, oldest], deferring: failed)
+        XCTAssertNil(end)
+        let normal = try await queries.getNewestSpeechPendingBatchWithoutText(now: now, excluding: [])
+        XCTAssertEqual(normal?.id, failed.min())
+    }
+
     func testSelectedPendingAACRequiresTheExactUnmodifiedRowAndARegisteredProof() async throws {
         let start = Schema.dateToTimestamp(now)
         let path = "audio/2027/01/15/batch_\(start)_microphone_1_FIXTURE.m4a"

@@ -714,6 +714,189 @@ final class WindowedExcerptAudioTests: XCTestCase {
         try await store.close()
     }
 
+    func testRecentRefreshMovesPastUnavailableRecordingsAndRetriesThemAfterRegistration() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let store = try await Store(root, origin: now.addingTimeInterval(-120))
+        let oldest = try await store.rawRecording(start: 0, expectsManifest: true)
+        let older = try await store.rawRecording(start: 160_000, expectsManifest: true)
+        let previous = try await store.rawRecording(start: 320_000, expectsManifest: true)
+        var waiting: [PersistedAudioBatchReceipt] = []
+        for start in [480_000, 640_000, 800_000] as [Int64] {
+            let picked = try await store.write(source: .microphone, startSample: start, expectsManifest: true)
+            guard RegisteredAACPath.requiresManifest(picked.receipt.relativePath) else {
+                try await store.close()
+                throw XCTSkip("AAC encoding unavailable for registration test")
+            }
+            try await store.queries.updateBatchOutcome(id: picked.selection.rowID, text: "", transcriptStatus: "pending",
+                detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)
+            waiting.append(picked.receipt)
+        }
+        let model = QualityFixtureModel(response: .timed) {}
+        let manager = store.manualReader(model)
+
+        let initial = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(initial.attemptedCount, 3)
+        XCTAssertEqual(initial.failedCount, 3)
+        let initialInputs = await model.inputs
+        XCTAssertTrue(initialInputs.isEmpty)
+
+        let incoming = try await store.rawRecording(start: 960_000, expectsManifest: true)
+        let next = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(next.attemptedCount, 3)
+        XCTAssertEqual(next.processedCount, 3)
+        XCTAssertEqual(next.failedCount, 0)
+        let secondSearch = try await store.queries.searchTranscriptions(query: "approved")
+        XCTAssertEqual(Set(secondSearch.compactMap(\.batchAudioPath)),
+                       Set([incoming, previous, older].compactMap(\.audioPath)))
+        let stillPending = try await store.queries.getContextEntry(id: oldest.id)
+        XCTAssertEqual(stillPending, oldest)
+
+        for receipt in waiting { try await store.media.registerAuthoredBatch(receipt) }
+        let recovered = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(recovered.attemptedCount, 3)
+        XCTAssertEqual(recovered.processedCount, 3)
+        XCTAssertEqual(recovered.failedCount, 0)
+        let finalSearch = try await store.queries.searchTranscriptions(query: "approved")
+        XCTAssertEqual(Set(finalSearch.compactMap(\.batchAudioPath)),
+                       Set(secondSearch.compactMap(\.batchAudioPath)).union(waiting.map(\.relativePath)))
+        try await store.close()
+    }
+
+    func testRecentRefreshDoesNotSkipAnUntriedArrivalBetweenBlockedPages() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let store = try await Store(root, origin: now.addingTimeInterval(-180))
+        for i in 0..<3 {
+            _ = try await store.rawRecording(start: Int64(i) * 160_000, expectsManifest: true)
+        }
+        let manager = store.manualReader(QualityFixtureModel(response: .timed) {})
+        var incoming: AudioTranscription?
+        for group in [3, 7] {
+            if group == 7 {
+                incoming = try await store.rawRecording(start: 6 * 160_000, expectsManifest: true)
+            }
+            for i in group..<(group + 3) {
+                let row = try await store.rawRecording(start: Int64(i) * 160_000,
+                    register: false, expectsManifest: true)
+                guard let path = row.audioPath, RegisteredAACPath.requiresManifest(path) else {
+                    try await store.close()
+                    throw XCTSkip("AAC encoding unavailable for registration test")
+                }
+            }
+            let full = await manager.processRecentSpeechBatches(now: now)
+            XCTAssertEqual(full.failedCount, 3)
+        }
+        let progress = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(progress.processedCount, 3)
+        let saved = try await store.queries.searchTranscriptions(query: "approved")
+        let path = try XCTUnwrap(incoming?.audioPath)
+        XCTAssertTrue(saved.contains { $0.batchAudioPath == path })
+        try await store.close()
+    }
+
+    func testRecentRefreshAdvancesPastBlockedPairWhileNewSpeechKeepsArriving() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let store = try await Store(root, origin: now.addingTimeInterval(-120))
+        for index in 0..<4 {
+            let row = try await store.rawRecording(start: Int64(index) * 160_000,
+                register: index < 2, expectsManifest: true)
+            guard let path = row.audioPath, RegisteredAACPath.requiresManifest(path) else {
+                try await store.close()
+                throw XCTSkip("AAC encoding unavailable for registration test")
+            }
+        }
+        let manager = store.manualReader(QualityFixtureModel(response: .timed) {})
+        _ = try await store.rawRecording(start: 640_000, expectsManifest: true)
+        let first = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(first.processedCount, 1)
+        XCTAssertEqual(first.failedCount, 2)
+        _ = try await store.rawRecording(start: 800_000, expectsManifest: true)
+        let next = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(next.processedCount, 3)
+        XCTAssertEqual(next.failedCount, 0)
+        try await store.close()
+    }
+
+    func testRecentRefreshPassesMixedAccessAndRecognitionFailures() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let store = try await Store(root, origin: now.addingTimeInterval(-120))
+        for index in 0..<6 {
+            let row = try await store.rawRecording(start: Int64(index) * 160_000,
+                register: index < 4, expectsManifest: true)
+            guard let path = row.audioPath, RegisteredAACPath.requiresManifest(path) else {
+                try await store.close()
+                throw XCTSkip("AAC encoding unavailable for registration test")
+            }
+        }
+        let model = QualityFixtureModel(response: .failed) {}
+        let manager = store.manualReader(model)
+        let first = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(first.failedCount, 3)
+        let count = await model.inputs.count
+        XCTAssertGreaterThan(count, 0)
+        let next = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(next.failedCount, 3)
+        // One readable recording in the failed page, three in the next.
+        let attempted = await model.inputs.count
+        XCTAssertEqual(attempted, 4 * count)
+        try await store.close()
+    }
+
+    func testRecentRefreshMovesThroughLongUnreadableRunAndWrapsOnlyOnce() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        let store = try await Store(root, origin: now.addingTimeInterval(-360))
+        let older = try await store.rawRecording(start: 0, expectsManifest: true)
+        var blocked: [AudioTranscription] = []
+        // A bounded FIFO of the last 24 failures loops back to the head at
+        // this point. The next still-recent recording must remain reachable.
+        for offset in 1...27 {
+            let row = try await store.rawRecording(start: Int64(offset) * 160_000,
+                register: false, expectsManifest: true)
+            guard let path = row.audioPath, RegisteredAACPath.requiresManifest(path) else {
+                try await store.close()
+                throw XCTSkip("AAC encoding unavailable for registration test")
+            }
+            blocked.append(row)
+        }
+        let model = QualityFixtureModel(response: .timed) {}
+        let manager = store.manualReader(model)
+
+        for _ in 0..<9 {
+            let full = await manager.processRecentSpeechBatches(now: now)
+            XCTAssertEqual(full.attemptedCount, 3)
+            XCTAssertEqual(full.failedCount, 3)
+        }
+        let progress = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(progress.attemptedCount, 3)
+        XCTAssertEqual(progress.processedCount, 1)
+        XCTAssertEqual(progress.failedCount, 2)
+        let saved = try await store.queries.searchTranscriptions(query: "approved")
+        XCTAssertEqual(saved.map(\.batchAudioPath), [older.audioPath])
+
+        let blockedAgain = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(blockedAgain.attemptedCount, 3)
+        XCTAssertEqual(blockedAgain.failedCount, 3)
+        for row in blocked.dropLast() {
+            try await store.queries.updateBatchOutcome(id: row.id, text: "A draft is already available",
+                transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)
+        }
+        let wrapped = await manager.processRecentSpeechBatches(now: now)
+        XCTAssertEqual(wrapped.attemptedCount, 1)
+        XCTAssertEqual(wrapped.failedCount, 1)
+        let inputs = await model.inputs
+        XCTAssertEqual(inputs.count, 1)
+        try await store.close()
+    }
+
     func testRawFirstPassReadsOnlyTheRegisteredAACAndKeepsFailedReadsPending() async throws {
         for route in Route.allCases {
             for change in [Change.none, .beforeRead, .duringInference, .atCommit, .blankAtCommit, .hold] {
