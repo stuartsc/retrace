@@ -175,6 +175,170 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         await governor.close()
     }
 
+    func testSustainedSpeechAtTheEndOfTheFirstCadenceWaitsForContext() async throws {
+        try await assertOnsetContext(speechStart: 16_000, speechFrames: 28_800, source: .system)
+    }
+
+    func testSustainedSpeechAfterAQuietCadenceWaitsForContext() async throws {
+        try await assertOnsetContext(speechStart: 25_600, speechFrames: 28_800, source: .microphone)
+    }
+
+    func testEOFDecodesAShortInterjectionOnItsOriginalClock() async throws {
+        try await assertOnsetContext(speechStart: 16_000, speechFrames: 3_200, source: .system)
+    }
+
+    func testQuietCadenceLookbackKeepsFaintSpeechBeforeTheStrongOpening() async throws {
+        // The first cadence ends with 200 ms at RMS 80. A second of
+        // silence follows, so the new opening must extend the old lookback.
+        try await assertOnsetContext(speechStart: 35_200, speechFrames: 28_800, source: .system,
+            allowedStarts: 12_800...16_000, quietSample: { (16_000..<19_200).contains($0) ? 80 : 0 })
+    }
+
+    func testIsolatedTickDoesNotClaimTheSpeechOpening() async throws {
+        try await assertOnsetContext(speechStart: 16_000, speechFrames: 28_800, source: .system,
+            allowedStarts: 0...9_600, quietSample: { (8_000..<8_320).contains($0) ? 140 : 0 })
+    }
+
+    func testOneSecondCallbacksStillOpenBeforeTheThirdPacket() async throws {
+        try await assertOnsetContext(speechStart: 16_000, speechFrames: 32_000, source: .system,
+            packetFrames: 16_000, firstReadBy: 32_000, quietSample: { _ in 0 })
+    }
+
+    func testQuarterSecondLeadDoesNotDelayTheFirstPreview() async throws {
+        try await assertOnsetContext(speechStart: 4_000, speechFrames: 28_800, source: .system,
+            allowedStarts: 0...0, quietSample: { _ in 0 })
+    }
+
+    private func assertOnsetContext(speechStart: Int64, speechFrames: Int64, source: AudioSource,
+                                    allowedStarts: ClosedRange<Int64>? = nil, packetFrames: Int64 = 800,
+                                    firstReadBy: Int64? = nil, quietSample: ((Int64) -> Int16)? = nil) async throws {
+        let shortEnd = speechStart + 3_200
+        let minimumOpeningEnd = speechStart + 8_800 // 550 ms of the spoken input
+        let liveDeadline = firstReadBy ?? (speechStart + 14_400) // 900 ms on ordinary callbacks
+        let expectedStart = max(0, speechStart - 6_400)
+        let expectedStarts = allowedStarts ?? (expectedStart...expectedStart)
+        let end = speechStart + speechFrames
+        let shortInterjection = end == shortEnd
+        let generation = UUID(), continuity = UUID(), origin = Date()
+        let firstClock: UInt64 = 10_000_000_000
+        // Vary the signal bytes so an omitted or replayed packet changes the model input.
+        let samples = (0..<end).map { index -> Int16 in
+            let value: Int16
+            if index < speechStart {
+                value = quietSample?(index) ?? Int16(index % 113 - 56)
+            } else {
+                value = Int16(5_000 + index % 173)
+            }
+            return value.littleEndian
+        }
+        let original = samples.withUnsafeBytes { Data($0) }
+        let admission = source == .system ? fixtureAdmission : nil
+        var packets: [CapturedAudio] = []
+        for index in stride(from: 0, to: Int(end), by: Int(packetFrames)) {
+            let offset = Int64(index)
+            let count = min(packetFrames, end - offset)
+            let id = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity,
+                startSample: offset, sampleCount: count, sampleRate: 16_000, approximateOrigin: origin)
+            let position = firstClock + UInt64(index) * 62_500
+            let anchor = AudioCaptureClockAnchor(sampleContinuousNanos: position,
+                callbackContinuousNanos: position + UInt64(count) * 62_500,
+                uncertaintyNanos: 19, nativePresentationValue: offset, nativePresentationTimescale: 16_000,
+                nativeSampleRate: 16_000, nativeFrameCount: Int(count))
+            let data = original.subdata(in: index * 2..<(index + Int(count)) * 2)
+            packets.append(.init(timestamp: origin.addingTimeInterval(Double(offset) / 16_000),
+                audioData: data, duration: Double(count) / 16_000, source: source,
+                sampleIdentity: id, clockAnchor: anchor, systemAudioAdmission: admission))
+        }
+
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        let firstInference = expectation(description: "The first model read receives the spoken input")
+        let model = RecordingWindowModel { firstInference.fulfill() }
+        let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: source)
+        let saves = AsyncStream<Range<Int64>>.makeStream()
+        let events = AsyncStream<VoiceRecognitionUpdate>.makeStream()
+        await recognizer.observeWindows { _, range, pcm, _ in
+            XCTAssertEqual(pcm, original.subdata(in: Int(range.lowerBound * 2)..<Int(range.upperBound * 2)))
+            saves.continuation.yield(range)
+            return nil
+        }
+
+        let feed = OnsetPacketFeed(packets)
+        let resumeFeed = AsyncStream<Void>.makeStream()
+        let input = AsyncStream(unfolding: {
+            let packet = await feed.next()
+            let nextSample = packet?.sampleIdentity?.startSample ?? end
+            if nextSample == shortEnd {
+                // The recognizer is asking for more audio, so it has assembled all
+                // 200 ms. Check admission before it sees later speech or EOF.
+                let metrics = await recognizer.metrics
+                XCTAssertEqual(metrics.onsetPreviews, 0, "200 ms has too little context for speculative decoding")
+                XCTAssertEqual(metrics.speechLikeWindows, 0, "A cadence boundary alone cannot make a clipped opening saveable")
+            }
+            if nextSample == liveDeadline {
+                for await _ in resumeFeed.stream {}
+            }
+            return packet
+        })
+        let run = Task {
+            try await recognizer.run(input: input) { event in
+                if case .update(let update) = event { events.continuation.yield(update) }
+            }
+        }
+        await fulfillment(of: [firstInference], timeout: 2)
+        resumeFeed.continuation.finish()
+        do {
+            try await run.value
+        } catch {
+            await governor.close()
+            throw error
+        }
+        events.continuation.finish()
+        saves.continuation.finish()
+        let inputs = await model.windows.map(\.pcm)
+        await governor.close()
+
+        var updates = [VoiceRecognitionUpdate]()
+        for await update in events.stream { updates.append(update) }
+        let opening = try XCTUnwrap(updates.first)
+        let final = try XCTUnwrap(updates.last)
+        let start = opening.startSample
+        XCTAssertTrue(expectedStarts.contains(start), "Opening at \(start) must retain the original lead in \(expectedStarts)")
+        guard 0 <= start, start <= opening.endSample, opening.endSample <= end else {
+            XCTFail("Opening range must lie inside the original audio")
+            return
+        }
+        if shortInterjection {
+            XCTAssertEqual(opening.endSample, end)
+        } else {
+            XCTAssertGreaterThanOrEqual(opening.endSample, minimumOpeningEnd)
+            XCTAssertLessThanOrEqual(opening.endSample, liveDeadline)
+        }
+        XCTAssertEqual(final.startSample, start)
+        XCTAssertEqual(final.endSample, end)
+        let callbackEnd = min(end, (start / packetFrames + 1) * packetFrames)
+        for update in updates {
+            XCTAssertEqual(update.startSample, start)
+            XCTAssertEqual(update.source.recordingGeneration, generation)
+            XCTAssertEqual(update.source.continuityID, continuity)
+            XCTAssertEqual(update.source.approximateOrigin, origin)
+            XCTAssertEqual(update.timing?.tapContinuousNanos, firstClock + UInt64(start) * 62_500)
+            XCTAssertEqual(update.timing?.callbackContinuousNanos, firstClock + UInt64(callbackEnd) * 62_500)
+            XCTAssertEqual(update.timing?.uncertaintyNanos, 19)
+            XCTAssertFalse(update.isFinal)
+        }
+        let openingPCM = original.subdata(in: Int(start * 2)..<Int(opening.endSample * 2))
+        let completePCM = original.subdata(in: Int(start * 2)..<Int(end * 2))
+        XCTAssertEqual(inputs.first, openingPCM)
+        XCTAssertEqual(inputs.last, completePCM)
+        XCTAssertEqual(inputs.filter { $0 == completePCM }.count, 1)
+
+        var saved = [Range<Int64>]()
+        for await range in saves.stream { saved.append(range) }
+        XCTAssertEqual(saved.last, start..<end)
+        XCTAssertTrue(saved.allSatisfy { $0.lowerBound == start && $0.upperBound >= (shortInterjection ? end : minimumOpeningEnd) })
+    }
+
     func testPostCutSpeechProducesALiveOnlyOpeningBeforeTheNextFullBlock() async throws {
         for source in [AudioSource.microphone, .system] {
             let governor = BackgroundProcessingGovernor(observeSystem: false)
@@ -1544,6 +1708,14 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
                                   sampleCount: Int64(frames), sampleRate: 16_000, approximateOrigin: ids.2),
             systemAudioAdmission: source == .system ? fixtureAdmission : nil)
     }
+}
+
+private actor OnsetPacketFeed {
+    private var packets: Array<CapturedAudio>.Iterator
+
+    init(_ packets: [CapturedAudio]) { self.packets = packets.makeIterator() }
+
+    func next() -> CapturedAudio? { packets.next() }
 }
 
 private actor RecordingWindowModel: TranscriptionProtocol {

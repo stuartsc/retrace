@@ -294,6 +294,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         var positions: [Position] = []
         private var probedFrames = 0
         private(set) var detectedSpeech = false
+        private var openingLocated = false
         var frames: Int { pcm.count / 2 }
 
         mutating func append(_ packet: CapturedAudio, identity: LiveAudioSampleIdentity, from offset: Int, frames: Int) {
@@ -317,6 +318,59 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             return false
         }
 
+        /// The wall clock can reach a full cadence with only the first
+        /// syllable present. Start that cadence at the rise, retaining the
+        /// microphone or Mac-audio prefix on its own original sample clock.
+        mutating func locateOpening(lookback: inout Window?) -> Int {
+            guard !openingLocated, frames >= 9_600 else { return 0 }
+            let step = 320  // 20 ms at 16 kHz
+            var lead = 0
+            while lead + step <= frames {
+                let level = power(lead..<(lead + step))
+                // An isolated low tick is neither a reliable onset nor a
+                // reason to throw away the earlier quiet audio.
+                if level >= 180 * 180 { break }
+                if level >= 98 * 98, lead + 2 * step <= frames,
+                   power((lead + step)..<(lead + 2 * step)) >= 98 * 98 { break }
+                lead += step
+            }
+            guard lead + step <= frames else { return 0 }
+            let tail = pcm.subdata(in: (lead * 2)..<pcm.endIndex)
+            guard !AudioSpeechActivityPolicy.evaluate(tail, sampleRate: 16_000, channels: 1).isProbablySilence
+            else { return 0 }
+            openingLocated = true
+            guard lead > 0 else { return 0 }
+            let next = positions[0].sample + Int64(lead)
+            guard let index = positions.lastIndex(where: { $0.sample <= next }) else { return 0 }
+            let keep = Int(LiveDraftLookback.frameLimit)
+            // Save the entire contiguous prefix when any earlier part may
+            // be a faint syllable. Never overwrite an uncertain old tail.
+            if lead >= keep, !(lookback.map { Self.hasSignal($0.pcm, frames: $0.frames) } ?? false),
+               !Self.hasSignal(pcm, frames: lead - keep) {
+                lookback = slice((lead - keep)..<lead)
+            } else if lookback != nil {
+                lookback?.pcm.append(pcm.prefix(lead * 2))
+            } else {
+                lookback = slice(0..<lead)
+            }
+            let first = positions[index]
+            positions.removeFirst(index)
+            positions[0] = Position(packet: first.packet, identity: first.identity,
+                                    offset: Int(next - first.identity.startSample))
+            pcm = tail
+            probedFrames = 0
+            return lead
+        }
+
+        private static func hasSignal(_ data: Data, frames: Int) -> Bool {
+            // Same per-frame floor as the quiet-voice detector. Test every
+            // short region separately so a long pause cannot dilute a word.
+            for start in stride(from: 0, to: frames, by: 320) {
+                if power(data, start..<min(start + 320, frames)) > 40 * 40 { return true }
+            }
+            return false
+        }
+
         func slice(_ range: Range<Int>) -> Window {
             let first = positions[0]
             let sample = first.sample + Int64(range.lowerBound)
@@ -329,7 +383,9 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
         // cadence. There is no right shoulder in this block to prove a
         // pause. Publish through the fade now, holding just its last 50 ms
         // until we can distinguish an ending from the next word.
-        private func power(_ range: Range<Int>) -> Double {
+        private func power(_ range: Range<Int>) -> Double { Self.power(pcm, range) }
+
+        private static func power(_ pcm: Data, _ range: Range<Int>) -> Double {
             pcm.withUnsafeBytes { bytes in
                 let samples = bytes.bindMemory(to: Int16.self)
                 var sum = 0.0
@@ -656,7 +712,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                       !passage.quietOnly, work.selected == nil else { return }
                 threshold = max(probeFrames, windowFrames - passage.frames)
             } else {
-                threshold = 9_600 // 600 ms on a fresh converted clock
+                threshold = 9_600 // 600 ms after the opening
             }
             guard previousFrames < threshold, block.frames >= threshold,
                   !AudioSpeechActivityPolicy.evaluate(block.pcm, sampleRate: 16_000, channels: 1).isProbablySilence
@@ -778,9 +834,19 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             }
             var frame = 0
             while frame < source.sampleCount, assemblyRevision == pressureRevision, !pausedForPressure {
-                let take = min(windowFrames - block.frames, Int(source.sampleCount) - frame)
+                // A large producer callback can span the entire speculative
+                // turn. Visit the threshold before appending the remainder.
+                let alignOpening = passage == nil && windowFrames >= 16_000 && scheduler != nil
+                let limit = alignOpening && quietTail != nil && block.frames < 9_600 ? 9_600 : windowFrames
+                let take = min(limit - block.frames, Int(source.sampleCount) - frame)
                 block.append(packet, identity: source, from: frame, frames: take)
                 frame += take
+                var previousFrames = block.frames - take
+                if alignOpening,
+                   (previousFrames < 9_600 && block.frames >= 9_600) || block.frames == windowFrames {
+                    let shifted = block.locateOpening(lookback: &quietTail)
+                    previousFrames = max(0, previousFrames - shifted)
+                }
                 if scheduler != nil, block.detectSpeech(probeFrames: probeFrames) {
                     await notifyScheduler(block)
                 }
@@ -796,8 +862,8 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                         }
                     }
                 }
-                await offerCompleteEnding(previousFrames: block.frames - take)
-                offerOnset(previousFrames: block.frames - take)
+                await offerCompleteEnding(previousFrames: previousFrames)
+                offerOnset(previousFrames: previousFrames)
                 if block.frames == windowFrames {
                     await consume(block)
                     block = Block()
