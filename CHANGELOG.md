@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- When the Mac recognises new speech on either permitted audio track, give Live priority over a Dashboard refresh and interruptible saved recordings. Corrections to the same words leave background work alone.
+
 - Keep the microphone or Mac audio draft when speech recognition is still reading the last part of a saved recording. Wait up to one second for the matching result before falling back to background transcription.
 
 - Dashboard refresh starts with recent recordings that still need words. You can stop it, and it yields to new speech or dictation. Earlier recordings keep their own place in background processing.

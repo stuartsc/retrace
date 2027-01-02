@@ -115,7 +115,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("Database/Context/CompanionCandidatePersistence.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Database/Tests/CompanionEligibilityTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("UI/Tests/LiveContextRecordingFixture.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2701.2.2")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2701.2.3")
         self.assertIn("Shared/Models/VoiceRecognition.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Processing/Tests/NativeStreamingSpeechServiceTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         for path in ("UI/Views/Dashboard/DashboardView.swift", "UI/Views/Audio/TranscriptRecordingLoader.swift",

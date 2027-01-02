@@ -16,6 +16,7 @@ public actor LiveTranscriptionController {
     private var decoderReload: Task<Void, Never>?
     private var pendingFallback: [AudioSource: (revision: UUID, reason: VoiceRecognitionError)] = [:]
     private let nativeSpeechAssetsInstalled: @Sendable () async -> Bool
+    private let speechScheduler: (any LivePreviewSpeechScheduling)?
     private let underPressure: @Sendable () async -> Bool
     private let cpuUsage: @Sendable () async -> ResourceUsageSnapshot
     private var pressure = LivePreviewPressure()
@@ -41,6 +42,7 @@ public actor LiveTranscriptionController {
         var snapshot: LiveTranscriptionSourceSnapshot
         var permitted: Bool
         var revision = UUID()
+        var announcedSpeechThrough: Int64 = 0
         var task: Task<Void, Never>?
         var retiring: [UUID: (task: Task<Void, Never>, native: Bool)] = [:]
         var recognizer: (any VoiceRecognitionProtocol)?
@@ -116,6 +118,7 @@ public actor LiveTranscriptionController {
                 }) {
         self.spellingHints = spellingHints
         self.savedWindows = savedWindows
+        self.speechScheduler = previewGovernor as? any LivePreviewSpeechScheduling
         self.underPressure = underPressure
         self.cpuUsage = cpuUsage
         self.changed = changed
@@ -459,6 +462,7 @@ public actor LiveTranscriptionController {
         lane.pendingTraces.removeAll()
         lane.painted.removeAll()
         lane.seenUtterance = false
+        lane.announcedSpeechThrough = 0
         lane.snapshot = .init(source: lane.source, state: .stopped)
         return lane.revision
     }
@@ -539,6 +543,8 @@ public actor LiveTranscriptionController {
             setState(lane, .preparing)
             // Untimed short-window guesses must never settle or trigger a spoken action.
             let markerSink = lane === mic && !lane.windowed ? microphoneEvent : nil
+            // The windowed recogniser already notifies the scheduler on its own.
+            let scheduler = lane.windowed ? nil : speechScheduler
             let source = lane.source
             lane.task = Task { [weak self] in
                 let relay = markerSink.map { LiveMarkerEventRelay(consume: $0) }
@@ -549,8 +555,10 @@ public actor LiveTranscriptionController {
                     }
                     try await recognizer.run(input: stream) { [weak self] event in
                         guard let self else { throw CancellationError() }
-                        try await self.receive(event, source: source, version: version)
+                        let newSpeech = try await self.receive(event, source: source, version: version)
                         relay?.offer(event)
+                        // Publish and relay the words first. The governor needs only a signal.
+                        if let newSpeech { await scheduler?.livePreviewSpeechWindowArrived(requiring: newSpeech) }
                     }
                 } catch { failure = error }
                 await relay?.close(discardPending: failure != nil || Task.isCancelled)
@@ -563,17 +571,17 @@ public actor LiveTranscriptionController {
         }
     }
 
-    private func receive(_ event: VoiceRecognitionEvent, source: AudioSource, version: UUID) async throws {
+    private func receive(_ event: VoiceRecognitionEvent, source: AudioSource, version: UUID) async throws -> NativeMutationFence? {
         let lane = source == .system ? mac : mic
         try Task.checkCancellation()
         guard !terminal, lane.revision == version, lane.task != nil, !lane.packets.didDrop else { throw CancellationError() }
         switch event {
         case .update(let value) where !lane.packets.mayPublish(generation: value.source.recordingGeneration, continuity: value.source.continuityID):
             if lane === mic { throw VoiceRecognitionError.discontinuity }
-            return
+            return nil
         case .finalized(let generation, let continuity, _) where !lane.packets.mayPublish(generation: generation, continuity: continuity):
             if lane === mic { throw VoiceRecognitionError.discontinuity }
-            return
+            return nil
         default: break
         }
         if nativeFirstPassEnabled && !lane.windowed {
@@ -581,13 +589,13 @@ public actor LiveTranscriptionController {
         }
         switch event {
         case .ready:
-            guard lane.snapshot.state != .resourcePressure else { return }
+            guard lane.snapshot.state != .resourcePressure else { return nil }
             setState(lane, lane.windowed ? .windowedPreview : .listening)
             if lane === mic { await startMacWhenReady() }
         case .discontinuity: throw VoiceRecognitionError.discontinuity
-        case .finalized: return
+        case .finalized: return nil
         case .update(var update):
-            guard lane.snapshot.state != .resourcePressure else { return }
+            guard lane.snapshot.state != .resourcePressure else { return nil }
             guard update.source.isValid, update.startSample >= update.source.startSample,
                   update.endSample > update.startSample, update.text.utf8.count <= 8_192 else {
                 throw VoiceRecognitionError.invalidInput
@@ -599,7 +607,15 @@ public actor LiveTranscriptionController {
             let overlaps: (VoiceRecognitionUpdate) -> Bool = {
                 $0.startSample < update.endSample && update.startSample < $0.endSample
             }
+            var newSpeech: NativeMutationFence?
             if TranscriptDisplayText.spokenWords(update.text) != nil {
+                // A word revision or a second final for the same samples must
+                // not keep cancelling the next turn of saved-audio work.
+                if !lane.windowed, update.endSample > lane.announcedSpeechThrough,
+                   let admission = lane.packets.firstPassAdmission(for: update.source) {
+                    lane.announcedSpeechThrough = update.endSample
+                    newSpeech = admission
+                }
                 let prior = lane.snapshot.spans.first(where: overlaps)
                 lane.snapshot.spans.removeAll(where: overlaps)
                 let id = prior?.previewTraceID ?? UUID()
@@ -625,14 +641,16 @@ public actor LiveTranscriptionController {
             } else {
                 guard let index = lane.snapshot.spans.firstIndex(where: {
                     update.cueWithdraws($0, windowed: lane.windowed)
-                }) else { return }
+                }) else { return nil }
                 lane.snapshot.spans.remove(at: index)
             }
             let retained = Set(lane.snapshot.traceIDs)
             lane.painted.formIntersection(retained)
             lane.pendingTraces = lane.pendingTraces.filter { retained.contains($0.key) }
             publish()
+            return newSpeech
         }
+        return nil
     }
 
     private func receiveFirstPassCoverage(_ event: VoiceRecognitionEvent, lane: Lane) throws {
@@ -698,6 +716,7 @@ public actor LiveTranscriptionController {
         lane.pendingTraces.removeAll()
         lane.painted.removeAll()
         lane.seenUtterance = false
+        lane.announcedSpeechThrough = 0
         lane.failure = error.map(Self.failureKind)
         lane.retryAfter = .now.advanced(by: retryInterval)
         let reason = error as? VoiceRecognitionError
