@@ -236,9 +236,8 @@ public class TranscriptWindowController: NSObject {
                 let references = try await search.transcriptReferences(Array(page.transcriptions.prefix(500)))
                 page.speakers = enrichment.items
                 page.references = references.compactMap { if case .transcript(let value) = $0 { return value }; return nil }
-                if enrichment.nextCursor != nil || enrichment.incomplete {
-                    page.enrichmentNotice = "Some speaker and quality results are outside this bounded page. Original recordings remain available."
-                }
+                page.enrichmentNotice = TranscriptPresentationPolicy.enrichmentNotice(
+                    hasCursor: enrichment.nextCursor != nil, isIncomplete: enrichment.incomplete)
             } catch is CancellationError { throw CancellationError() }
             catch { page.enrichmentNotice = "Improved text and speaker labels are unavailable. Original recordings remain available." }
             publication.narrow(recordings: page.transcriptions, speakers: page.speakers)
@@ -327,12 +326,12 @@ public class TranscriptWindowController: NSObject {
     private func publish(_ page: TranscriptRecordingPage, timestamp: Date, exact: Bool = false, bringToFront: Bool = true) throws {
         guard let publication = page.publication else {
             guard page.speakers.isEmpty else { throw CompanionError.staleEvidence }
-            render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated,
+            render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated, recordingSummary: page.recordingSummary,
                  enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront)
             return
         }
         try publication.withAdmission {
-            render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated,
+            render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated, recordingSummary: page.recordingSummary,
                  speakers: page.speakers, recordingReferences: page.references,
                  enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront)
             enrichmentPublication = publication
@@ -423,7 +422,7 @@ public class TranscriptWindowController: NSObject {
     }
 
     private func render(transcriptions: [AudioTranscription], timestamp: Date,
-                     isTruncated: Bool = false, speakers: [CompanionSpeakerPresentation] = [], recordingReferences: [V23TranscriptReference] = [], enrichmentNotice: String? = nil, bringToFront: Bool = true) {
+                     isTruncated: Bool = false, recordingSummary: String? = nil, speakers: [CompanionSpeakerPresentation] = [], recordingReferences: [V23TranscriptReference] = [], enrichmentNotice: String? = nil, bringToFront: Bool = true) {
         if exactCommandGeneration != nil { cancelOpen() }
         Log.info("[TranscriptWindowController] show requested timestamp=\(Log.timestamp(from: timestamp)) count=\(transcriptions.count) existingWindow=\(window != nil) visible=\(isVisible)", category: .ui)
         let wasVisible = isVisible
@@ -440,7 +439,8 @@ public class TranscriptWindowController: NSObject {
             onClose: { [weak self] in
                 self?.hide()
             },
-            speakers: speakers, recordingReferences: recordingReferences, enrichmentNotice: enrichmentNotice
+            speakers: speakers, recordingReferences: recordingReferences, enrichmentNotice: enrichmentNotice,
+            recordingSummary: recordingSummary
         )
 
         lastRefreshedTimestamp = timestamp

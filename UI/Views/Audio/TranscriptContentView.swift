@@ -15,6 +15,7 @@ struct TranscriptContentView: View {
     var speakers: [CompanionSpeakerPresentation] = []
     var recordingReferences: [V23TranscriptReference] = []
     var enrichmentNotice: String? = nil
+    let recordingSummary: String?
 
     /// Strip whisper.cpp control tokens for display (handles legacy DB records)
     static func stripControlTokens(_ text: String) -> String {
@@ -49,6 +50,11 @@ struct TranscriptContentView: View {
                     Text(Self.headerFormatter.string(from: timestamp))
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.6))
+                    if let recordingSummary {
+                        Text(recordingSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
@@ -184,6 +190,22 @@ struct TranscriptPresentationRow: Identifiable {
 }
 
 enum TranscriptPresentationPolicy {
+    static func enrichmentNotice(hasCursor: Bool, isIncomplete: Bool) -> String? {
+        if hasCursor { return "More speaker and quality entries are available to check." }
+        if isIncomplete { return "Speaker and quality coverage is unconfirmed." }
+        return nil
+    }
+
+    static func recordingSummary(_ counts: RecordingCounts) -> String? {
+        var parts = ["\(counts.withWords.formatted()) with words"]
+        if counts.awaiting > 0 { parts.append("\(counts.awaiting.formatted()) awaiting first text") }
+        if counts.likelyQuiet > 0 { parts.append("\(counts.likelyQuiet.formatted()) likely quiet") }
+        if counts.noWords > 0 { parts.append("\(counts.noWords.formatted()) with no words saved") }
+        if counts.blank > 0 { parts.append("\(counts.blank.formatted()) verified blank") }
+        guard parts.count > 1 || counts.withWords > 0 else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
     private static let captionTerms: Set<String> = [
         "alarm",
         "applause",
