@@ -3308,6 +3308,22 @@ public actor AudioTranscriptionQueries {
                 // months. The independent oldest turn remains unrestricted.
                 if let quiet = try selectAutomaticBatch(status: "pending", newestFirst: true,
                     timeRange: day, excluding: ids) { return quiet }
+                // A weekend away must not send the last low-energy recording
+                // straight to the back of a months-long queue. Only an owed
+                // quiet check gets this lookback, after the speech checks
+                // and today's queue miss. Use one indexed page so bad paths
+                // cannot turn a recheck into a week-long scan.
+                if case .recentQuietCheck = order, day.lower > Int64.min,
+                   let lower = Int64(exactly: (now.addingTimeInterval(-Self.missedReviewWindow)
+                       .timeIntervalSince1970 * 1_000).rounded(.towardZero)),
+                   lower < day.lower {
+                    let (candidate, next) = try speechSweepPage(from: previousQuietSweep,
+                        in: (lower, day.lower - 1), excluding: ids, newestFirst: true, lowEnergyOnly: true)
+                    // A full page of withheld or missing files advances once.
+                    // A match keeps its place for revalidation after admission.
+                    previousQuietSweep = next
+                    if let candidate { return candidate }
+                }
             } else {
                 if let reserved = try reservedSpeech(order, now: now, dayStart: day.lower, excluding: ids) {
                     return reserved
@@ -3325,6 +3341,7 @@ public actor AudioTranscriptionQueries {
     // progress so newly visible or newly aged work need not wait for a wrap.
     // A call still examines only one page. A hit retains its position until
     // the worker can revalidate it or the recording leaves the queue.
+    private var previousQuietSweep: PendingSpeechSweep?
     private var newerMissedSpeechSweep: PendingSpeechSweep?
     private var newerMissedRecheck: PendingSpeechSweep?
     private var newerMissedPages = 0
@@ -3410,14 +3427,15 @@ public actor AudioTranscriptionQueries {
     /// that bound drops the cursor so the next sweep checks earlier keys again.
     /// A returned match still needs admission, so keep its preceding page position.
     private func speechSweepPage(from sweep: PendingSpeechSweep?, in range: (lower: Int64, upper: Int64),
-                                 excluding ids: [Int64], newestFirst: Bool = false) throws -> (UntranscribedBatch?, PendingSpeechSweep?) {
+                                 excluding ids: [Int64], newestFirst: Bool = false,
+                                 lowEnergyOnly: Bool = false) throws -> (UntranscribedBatch?, PendingSpeechSweep?) {
         // A clock reset or an aged-out cursor starts a new sweep immediately.
         // Do not reuse its former end date with a newly opened time range.
         let current = sweep.flatMap { $0.upper <= range.upper && $0.after.start >= range.lower ? $0 : nil }
         let upper = current?.upper ?? range.upper
         let after = current?.after
         let (row, next) = try speechPage(after: after, in: (lower: range.lower, upper: upper),
-                                          excluding: ids, newestFirst: newestFirst)
+                                          excluding: ids, newestFirst: newestFirst, lowEnergyOnly: lowEnergyOnly)
         let position = row == nil ? next : after
         return (row, position.map { (after: $0, upper: upper) })
     }
@@ -3427,7 +3445,8 @@ public actor AudioTranscriptionQueries {
     /// Page by indexed raw keys first, then look up visible batch rows. Separate
     /// same-time and adjacent-time seeks keep even a long run of tied timestamps bounded.
     private func speechPage(after: PendingAudioKey?, in range: (lower: Int64, upper: Int64),
-                            excluding ids: [Int64], newestFirst: Bool) throws -> (UntranscribedBatch?, PendingAudioKey?) {
+                            excluding ids: [Int64], newestFirst: Bool,
+                            lowEnergyOnly: Bool = false) throws -> (UntranscribedBatch?, PendingAudioKey?) {
         try BackgroundProcessingContext.checkCancellation()
         guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
         let rawKeys = """
@@ -3453,7 +3472,7 @@ public actor AudioTranscriptionQueries {
             SELECT \(Self.automaticBatchColumns), page_start, page_id
             FROM (\(page) ORDER BY \(keyOrder) LIMIT \(Self.speechPageLimit)) AS page
             LEFT JOIN audio_captures ON id = page_id
-                AND COALESCE(quality_flags, '') != :lowEnergy
+                AND COALESCE(quality_flags, '') \(lowEnergyOnly ? "=" : "!=") :lowEnergy
                 AND \(try pendingBatchPathPredicate())
                 \(ids.isEmpty ? "" : "AND id NOT IN (\(placeholders))")
             WHERE id IS NOT NULL OR page_id = (
