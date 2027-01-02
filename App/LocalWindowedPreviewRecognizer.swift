@@ -568,6 +568,21 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                       !AudioSpeechActivityPolicy.evaluate(pcm.prefix(upper * 2),
                           sampleRate: 16_000, channels: 1).isProbablySilence else { return upper }
             }
+            // A new phrase can rise immediately past the last submitted
+            // boundary. If the softest voiced hop is in the opening 40 ms
+            // and the final 120 ms sustain a 3 dB rise, keep that whole
+            // rise together. Do not decode the previous passage again for
+            // a few extra samples or move a single dropout between words.
+            let shoulder = 4 * step
+            if lower == 0, upper > Self.maximumSoftEndingFrames,
+               energy >= 640 * 640, best < shoulder,
+               power((upper - 3 * shoulder)..<upper) >= 2 * power(0..<shoulder),
+               (1...3).allSatisfy({ band in
+                   let start = upper - band * shoulder
+                   return power(start..<(start + shoulder)) >= 2 * energy
+               }) {
+                return 0
+            }
             // A relative minimum within sustained speech is still speech.
             // Use the full passage when even its softest sample bin meets
             // the voiced shoulder threshold used by the pause detector.

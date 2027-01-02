@@ -1327,8 +1327,16 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 19_200, faintContext: true)
     }
 
+    func testRiseJustAfterACadenceStaysWithTheNextWordsWithoutADuplicateShortRead() async throws {
+        try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 6_400, rising: true)
+    }
+
+    func testSingleVoicedDipOnTheCadenceDoesNotMoveTheFollowingWords() async throws {
+        try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 6_400, rising: false)
+    }
+
     private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0, lead: Int = 0,
-                                     faintContext: Bool = false) async throws {
+                                     faintContext: Bool = false, rising: Bool? = nil) async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let model = RecordingWindowModel()
@@ -1338,9 +1346,17 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let firstClock: UInt64 = 10_000_000_000
         let origin = Date(), generation = UUID(), continuity = UUID()
         let start = faintContext ? 9_920 : max(0, lead - 6_400)
-        let quiet = (start + 72_000)..<(start + 75_200), length = 112_370, packetFrames = 517
+        let quiet = (start + 72_000)..<(start + 75_200), length = rising == nil ? 112_370 : 185_130, packetFrames = 517
         let samples = (0..<length).map { index -> Int16 in
             if index < lead { return faintContext ? Self.faintSyllable(Int64(index)) : 0 }
+            if let rising, (153_600..<160_000).contains(index) {
+                let offset = index - 153_600
+                // A single soft hop can be 3 dB down from the plateau
+                // without a sustained change in the rest of the signal.
+                if !rising { return (160..<320).contains(offset) ? 800 : 1_150 }
+                if offset < 640 { return offset < 160 ? 900 : 800 }
+                return Int16(min(1_500, 800 + (offset - 640) / 3))
+            }
             if dropout?.contains(index) == true { return 0 }
             if (quiet.lowerBound - ramp..<quiet.lowerBound).contains(index)
                 || (quiet.upperBound..<(quiet.upperBound + ramp)).contains(index) {
@@ -1397,6 +1413,17 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             XCTAssertEqual(Array(saved.prefix(5)), [0..<19_200, 0..<38_400, 0..<57_600, 0..<76_800, 0..<80_000])
         }
         let passages = newest.values.sorted { $0.startSample < $1.startSample }
+        if let rising {
+            // The second hard limit falls 400 ms after a full read.
+            // Count the exact samples admitted by history as well as Live.
+            let seam: Int64 = rising ? 153_600 : 160_000
+            XCTAssertTrue(saved.contains(80_000..<seam))
+            XCTAssertEqual(saved.filter { $0.lowerBound == 80_000 }.last?.upperBound, seam)
+            XCTAssertEqual(passages.map(\.startSample), [0, 80_000, seam])
+            XCTAssertEqual(passages.map(\.endSample), [80_000, seam, Int64(length)])
+            await governor.close()
+            return
+        }
         XCTAssertEqual(passages.count, 2)
         let opening = try XCTUnwrap(passages.first), ending = try XCTUnwrap(passages.last)
         XCTAssertEqual(opening.startSample, Int64(start))
