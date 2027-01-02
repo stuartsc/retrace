@@ -3185,6 +3185,8 @@ public actor AudioTranscriptionQueries {
     /// when it begins. Repeated reads for a revoked permit cost no turn.
     public enum BacklogSpeechOrder: Sendable {
         case oldest, oldestInPastDay, newestBeforePastDay
+        /// Ordinary turns only. Look for recent quiet audio after current speech.
+        case recentQuietCheck
     }
 
     public enum PendingAudioSelection: Sendable {
@@ -3280,10 +3282,18 @@ public actor AudioTranscriptionQueries {
         if preferRecent {
             if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
             let range = try firstPassDay(at: now)
-            if let recent = try selectAutomaticBatch(status: "pending", newestFirst: true,
-                timeRange: range, excludeLowEnergy: true, excluding: ids) {
-                return recent
+            let recent = try selectAutomaticBatch(status: "pending", newestFirst: true,
+                timeRange: range, excludeLowEnergy: true, excluding: ids)
+            if preferSpeech, case .recentQuietCheck = order {
+                // The newest speech-like row over the day, if within the last
+                // 15 minutes, wins even on a quiet check. Otherwise all eligible
+                // rows in this smaller range were passed over as low energy.
+                let start = Int64(now.addingTimeInterval(-15 * 60).timeIntervalSince1970 * 1_000)
+                if let recent, recent.startTimeMilliseconds >= start { return recent }
+                if let quiet = try selectAutomaticBatch(status: "pending", newestFirst: true,
+                    timeRange: (start, range.upper), excluding: ids) { return quiet }
             }
+            if let recent { return recent }
         }
         if preferSpeech {
             let day = try firstPassDay(at: now)
@@ -3293,6 +3303,11 @@ public actor AudioTranscriptionQueries {
                 // the oldest-first sweep reserved by the queue owner.
                 if day.lower > Int64.min,
                    let missed = try newerMissedSpeech(before: day.lower, excluding: ids) { return missed }
+                // All ordinary speech checks missed. Use the same paced
+                // admission for a recent quiet file before reaching back
+                // months. The independent oldest turn remains unrestricted.
+                if let quiet = try selectAutomaticBatch(status: "pending", newestFirst: true,
+                    timeRange: day, excluding: ids) { return quiet }
             } else {
                 if let reserved = try reservedSpeech(order, now: now, dayStart: day.lower, excluding: ids) {
                     return reserved

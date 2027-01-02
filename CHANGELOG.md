@@ -1,11 +1,19 @@
 # Updates and changelog
 
-Last updated 2 January 2027.
+Last updated 3 January 2027.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
 
+## Unreleased · 3 January 2027
+
+- A quiet recording that slipped through Live can get a background check after eight first readings. Current speech and the reserved turn for older work keep priority. Cancelling a check during model start leaves the turn available.
+
+- When a voice picks up near the end of a quiet stretch, Live keeps the start of the phrase with the next words. A momentary dip no longer cuts a rising word in two.
+- When exactly the same short draft grows into a longer reading, Conversation can show the expanded phrase once. Compare earlier draft keeps the original wording available. Each recording still has its own playback. The check requires the same source samples and compatible wording.
+
 ## Unreleased · 2 January 2027
 
+- Keep a very soft syllable just before stronger speech as context, even when it begins on the edge of a quiet window. The microphone and permitted Mac audio use the same check. A click or steady background alone does not start recognition.
 - Live now allows more of the first word to arrive after a long quiet lead. A short pause leaves the timing of later phrases alone, and the first read keeps a continuous run of speech together when there is no clear break.
 - A first reading that detected a faint voice but returned no words can now share a reserved retry with unfinished drafts, even during continuous recording. The retry uses the existing processing allowance. Ordinary quiet recordings stay out of this priority slot.
 - On reopening a conversation, recheck a previously verified repeated ending immediately. Both recordings remain playable until their current words, audio and privacy state agree. Fresh recognition still gives way to scrolling and dictation.
