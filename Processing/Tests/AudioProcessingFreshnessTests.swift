@@ -484,7 +484,20 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         }
         let raised = samples.withUnsafeBytes { Data($0) }
         XCTAssertNotEqual(raised, decoded.data)
-        let repairService = FreshnessTestTranscriber(recognize: { audio in audio == raised ? sentence : "" })
+        let lossless = AudioRecoveryPath.isRecording(original.audioPath)
+        let repairService = FreshnessTestTranscriber(recognize: { audio in
+            // Independent AVAudioConverter reads may round an AAC sample
+            // differently. Require the exact frame count and 4x gain, and
+            // compare against the same three-step decode bound as windowed
+            // excerpts. A lossless recovery recording must match byte for byte.
+            let matches = audio.count == raised.count && (lossless ? audio == raised : audio.withUnsafeBytes { bytes in
+                zip(bytes.bindMemory(to: Int16.self), samples).allSatisfy { actual, expected in
+                    actual.isMultiple(of: 4) && abs(Int(actual) - Int(expected)) <= 3 * 4
+                }
+            })
+            XCTAssertTrue(matches, "Repair must lift the whole faint recording by 4x")
+            return matches ? sentence : ""
+        })
         let repairGovernor = FreshnessTestGovernor()
         let repair = start(service: repairService, governor: repairGovernor)
         let repairRequested = await eventually { await repairGovernor.requestedKinds.last == .recentTranscription }

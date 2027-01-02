@@ -31,7 +31,14 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         while !Task.isCancelled, let session, session.id == id, let through = requestedThrough {
             requestedThrough = nil
             do { try await session.analyzer.finalize(through: CMTime(value: through, timescale: 16_000)) }
-            catch { break } // No acknowledgement: the durable worker retains CPU fallback.
+            catch {
+                // A failed analyser request is distinct from a successful one
+                // whose ordered result has not yet reached the saved window.
+                if !Task.isCancelled, !(error is CancellationError) {
+                    NativeDraftReceipt.finalisationFailed(source: audioSource)
+                }
+                break
+            }
         }
         if session?.id == id { finalizationTask = nil; requestedThrough = nil }
     }

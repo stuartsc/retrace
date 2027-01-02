@@ -888,6 +888,27 @@ LIVE_STATE = re.compile(
     rb"(?: reason=[^\r\n]*)?"
 )
 LIVE_OVERFLOW = re.compile(rb"\[LiveDraft\] Preview overflow phase=recogniser packetFrames=\d{1,9}")
+NATIVE_DRAFT = re.compile(
+    rb"\[NativeDraft\] source=(microphone|system) stage=(proof|lookup|save|analyser|queue) outcome=([a-z_]{1,24})"
+)
+NATIVE_DRAFT_OUTCOMES = {
+    b"proof": {
+        b"disabled", b"provider_missing", b"save_missing", b"audio_missing", b"mapping_missing",
+        b"mapping_split", b"mapping_incomplete", b"ineligible", b"eligible",
+    },
+    b"lookup": {
+        b"disabled", b"no_admission", b"windowed", b"unavailable", b"pressure", b"interrupted",
+        b"cancelled", b"request_failed", b"input_timeout", b"ack_timeout", b"interval_gap",
+        b"unsliceable", b"empty", b"covered",
+    },
+    b"queue": {b"full"},
+    b"save": {
+        b"windowed", b"proof_expired", b"media_changed", b"reader_missing", b"decode_failed",
+        b"provider_failed", b"no_result", b"empty", b"invalid", b"stale_row", b"cancelled",
+        b"write_failed", b"committed",
+    },
+    b"analyser": {b"finalise_failed"},
+}
 GOVERNOR_DENIED = re.compile(
     rb"\[Governor\] Work denied: reason=(audioPacing|measurementsUnavailable|cpuBudget|"
     rb"systemBusy|resourcePressure|activeUse|systemDeferral|closed) waiting=\d{1,5} kinds=([a-zA-Z,]{1,1024})"
@@ -978,6 +999,15 @@ def _record_log_event(line: bytes, prefix: re.Match[bytes], counts: dict, age: f
     start = prefix.end()
     if line.startswith(AUDIO_MANAGER_MESSAGE, start) and prefix["emitter"] == AUDIO_MANAGER_ERROR:
         return _record_audio_manager_error(line, start + len(AUDIO_MANAGER_MESSAGE), counts["audio_persistence"])
+    if line.startswith(b"[NativeDraft]", start) and prefix["emitter"].startswith(b"[INFO] [Processing] "):
+        draft = NATIVE_DRAFT.fullmatch(line, start)
+        if not draft or draft[3] not in NATIVE_DRAFT_OUTCOMES[draft[2]]:
+            return False
+        source, stage, outcome = (value.decode("ascii") for value in draft.groups())
+        # An acknowledged lookup may have words or be empty. Only save records a commit.
+        outcomes = counts.setdefault("native_draft", {}).setdefault(source, {}).setdefault(stage, {})
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        return True
     if line.startswith(b"[Governor] Automatic audio review ", start):
         return _record_review_permit(line, start, counts)
     if line.startswith(b"[AudioRevision] stage=", start):

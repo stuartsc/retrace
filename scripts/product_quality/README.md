@@ -173,6 +173,27 @@ recognition accuracy or distinct recordings. Run one queue profile at a time.
 The repair profile returns `sqlite_upgrade_required` on SQLite older than 3.43,
 which lacks the required byte-size check.
 
+When a recorder sends recognised native draft events, `logs.native_draft`
+shows counts by microphone or system audio. Older logs omit the field. Only
+fixed categories are accepted. No words, file details or recording IDs are
+needed. The stages answer different questions.
+
+- `proof` shows whether the saved file has a complete, single source range.
+- `lookup` reports what the recogniser could supply. A wait for the final
+  packet is separate from a request that was accepted without an ordered
+  acknowledgement. A complete response may contain no spoken words. A
+  recognised word crossing the cut can prevent a safe split.
+- `analyser` counts failures while requesting finalisation. A failure can
+  coincide with an acknowledgement timeout.
+- `queue` counts native queue pressure. A later fallback can still save words.
+- `save` reports whether the native write committed. The windowed outcome
+  means the separate excerpt path handled the request. It does not prove
+  that path saved anything.
+
+A single attempt can appear in several stages. Do not add them together
+or use them to infer speech, silence or deletion eligibility. Check the
+saved rows and revision receipts for coverage and subsequent reviews.
+
 The last hour of `initial_readings` counts first readings without existing
 words to compare. The app can flag a reading before it saves it. The
 `revision_checks` counters separate updates to a preview, first-save

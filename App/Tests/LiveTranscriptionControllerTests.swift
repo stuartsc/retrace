@@ -547,9 +547,10 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         let recognizer = FirstPassFinalizationFixture(.invalidInput)
         let owner = await startFirstPassOwner(microphone: recognizer)
         let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
-        let result = try await owner.firstPass(for: batch)
+        let result = try await owner.firstPassLookup(for: batch)
         let requested = await recognizer.requestedSamples
-        XCTAssertNil(result)
+        XCTAssertNil(result.text)
+        XCTAssertEqual(result.outcome, .requestFailed)
         XCTAssertEqual(requested, [160])
     }
 
@@ -565,6 +566,43 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         XCTAssertEqual(requested, [160])
     }
 
+    func testAcceptedFinalisationWithoutOrderedAcknowledgementIsSeparateFromNoInput() async throws {
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let first = packet()
+        let batch = try await queueFirstPassPacket(first, rowID: 1, on: owner, recognizer: recognizer)
+        let identity = try XCTUnwrap(first.sampleIdentity)
+        try await recognizer.emitUpdate("Live words are still provisional")
+        let pending = Task { try await owner.firstPassLookup(for: batch) }
+        try await wait { await recognizer.requestedSamples == [160] }
+        for i in 1...4 {
+            try await Task.sleep(for: .milliseconds(80))
+            owner.input.offer(packet(start: Int64(160 * i), continuing: identity))
+        }
+        let lookup = try await pending.value
+        let requested = await recognizer.requestedSamples
+        XCTAssertEqual(requested, [160])
+        XCTAssertNil(lookup.text)
+        XCTAssertEqual(lookup.outcome, .ackTimeout)
+        let snapshot = await owner.snapshot()
+        XCTAssertEqual(snapshot.state, .listening)
+    }
+
+    func testLookupDistinguishesEmptyWordsFromCoveredSpeechAndDisabledReuse() async throws {
+        for text in ["Approved tomorrow", "[music]"] {
+            let recognizer = FirstPassFinalizationFixture(.pendingOnce, text: text)
+            let owner = await startFirstPassOwner(microphone: recognizer)
+            let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+            let lookup = try await owner.firstPassLookup(for: batch)
+            XCTAssertEqual(lookup.outcome, text == "[music]" ? .empty : .covered)
+            XCTAssertEqual(lookup.text?.text, text == "[music]" ? "" : text)
+            await owner.setNativeFirstPassEnabled(false)
+            let disabled = try await owner.firstPassLookup(for: batch)
+            XCTAssertNil(disabled.text)
+            XCTAssertEqual(disabled.outcome, .disabled)
+        }
+    }
+
     func testFirstPassNeverReadyInputExhaustsTheOneSecondBudget() async throws {
         let recognizer = FirstPassFinalizationFixture(.alwaysPending)
         let owner = await startFirstPassOwner(microphone: recognizer)
@@ -573,8 +611,9 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         let start = ContinuousClock.now
         let request = Task {
             defer { completed.fulfill() }
-            let result = try await owner.firstPass(for: batch)
-            return (result, ContinuousClock.now - start)
+            let result = try await owner.firstPassLookup(for: batch)
+            XCTAssertEqual(result.outcome, .inputTimeout)
+            return (result.text, ContinuousClock.now - start)
         }
         await fulfillment(of: [completed], timeout: 3)
         request.cancel()
@@ -1292,7 +1331,7 @@ private actor DraftFixtureRecognizer: VoiceRecognitionProtocol {
 
 actor FirstPassFinalizationFixture: VoiceRecognitionProtocol {
     enum Response: Equatable {
-        case pendingOnce, alwaysPending, invalidInput, lateRefusal
+        case pendingOnce, alwaysPending, invalidInput, lateRefusal, acceptWithoutAcknowledging
     }
 
     private let response: Response
@@ -1320,6 +1359,7 @@ actor FirstPassFinalizationFixture: VoiceRecognitionProtocol {
     func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws {
         try Task.checkCancellation()
         requestedSamples.append(throughSample)
+        if response == .acceptWithoutAcknowledging { return }
         guard response != .invalidInput, let receive, let queuedInput,
               source.recordingGeneration == queuedInput.recordingGeneration,
               source.continuityID == queuedInput.continuityID, source.approximateOrigin == queuedInput.approximateOrigin,

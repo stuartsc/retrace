@@ -1,5 +1,66 @@
 import Foundation
 
+/// One content-free outcome at each reached boundary. A matching lookup
+/// is not evidence of a durable write. Only the completed save records one.
+package enum NativeDraftReceipt {
+    package enum Proof: String, Sendable {
+        case disabled, ineligible, eligible
+        case providerMissing = "provider_missing"
+        case saveMissing = "save_missing"
+        case audioMissing = "audio_missing"
+        case mappingMissing = "mapping_missing"
+        case mappingSplit = "mapping_split"
+        case mappingIncomplete = "mapping_incomplete"
+    }
+
+    package enum Lookup: String, Sendable {
+        case disabled, windowed, unavailable, pressure, interrupted, cancelled, unsliceable, empty, covered
+        case noAdmission = "no_admission"
+        case requestFailed = "request_failed"
+        case inputTimeout = "input_timeout"
+        case ackTimeout = "ack_timeout"
+        case intervalGap = "interval_gap"
+    }
+
+    package enum Save: String, Sendable {
+        case windowed
+        case proofExpired = "proof_expired"
+        case mediaChanged = "media_changed"
+        case readerMissing = "reader_missing"
+        case decodeFailed = "decode_failed"
+        case providerFailed = "provider_failed"
+        case noResult = "no_result"
+        case staleRow = "stale_row"
+        case writeFailed = "write_failed"
+        case empty, invalid, cancelled, committed
+    }
+
+    package static func proof(_ outcome: Proof, source: AudioSource) {
+        record("proof", outcome.rawValue, source)
+    }
+
+    package static func lookup(_ outcome: Lookup, source: AudioSource) {
+        record("lookup", outcome.rawValue, source)
+    }
+
+    package static func save(_ outcome: Save, source: AudioSource) {
+        record("save", outcome.rawValue, source)
+    }
+
+    package static func queueFull(source: AudioSource) {
+        record("queue", "full", source)
+    }
+
+    package static func finalisationFailed(source: AudioSource) {
+        record("analyser", "finalise_failed", source)
+    }
+
+    private static func record(_ stage: String, _ outcome: String, _ source: AudioSource) {
+        guard source.isNativeCaptureTrack else { return }
+        Log.info("[NativeDraft] source=\(source.rawValue) stage=\(stage) outcome=\(outcome)", category: .processing)
+    }
+}
+
 /// Ephemeral proof created only after the canonical AAC file and pending row
 /// commit. Restart loses this optimisation, never the pending recording.
 public struct NativeFirstPassBatch: Sendable, Equatable {

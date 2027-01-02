@@ -45,6 +45,16 @@ struct NativeFirstPassCoverage {
         }
     }
 
+    /// Diagnose a missed lookup only. This never grants permission, advances
+    /// a boundary, or converts a late acknowledgement into a published draft.
+    func unavailableReason(for batch: NativeFirstPassBatch) -> NativeDraftReceipt.Lookup? {
+        let request = batch.range.source
+        guard let source else { return nil }
+        guard sameSource(source, request), request.startSample >= lowerBound else { return .intervalGap }
+        guard request.startSample + request.sampleCount <= finalizedThrough else { return nil }
+        return result(for: batch) == nil ? .unsliceable : nil
+    }
+
     func result(for batch: NativeFirstPassBatch) -> NativeFirstPassText? {
         let request = batch.range.source, start = request.startSample, end = start + request.sampleCount
         guard let source, sameSource(source, request), start >= lowerBound, end <= finalizedThrough else { return nil }

@@ -228,13 +228,34 @@ public actor LiveTranscriptionController {
     }
 
     public func firstPass(for batch: NativeFirstPassBatch) async throws -> NativeFirstPassText? {
+        do {
+            let result = try await firstPassLookup(for: batch)
+            NativeDraftReceipt.lookup(result.outcome, source: batch.source)
+            return result.text
+        } catch {
+            NativeDraftReceipt.lookup(error is CancellationError ? .cancelled : .interrupted, source: batch.source)
+            throw error
+        }
+    }
+
+    /// This reports recognition only. The independent file and SQLite
+    /// checks still have to pass before the words are saved or searchable.
+    func firstPassLookup(for batch: NativeFirstPassBatch) async throws
+        -> (text: NativeFirstPassText?, outcome: NativeDraftReceipt.Lookup) {
         try Task.checkCancellation()
         let lane = batch.source == .system ? mac : mic
+        guard nativeFirstPassEnabled, enabled, recording, !terminal else { return (nil, .disabled) }
         guard let fence = lane.packets.firstPassAdmission(for: batch.range.source),
-              admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
-        if let text = firstPassText(for: batch, lane: lane, fence: fence) { return text }
+              admitsFirstPass(batch, lane: lane, fence: fence) else {
+            return (nil, lookupUnavailable(lane, otherwise: .noAdmission))
+        }
+        if let text = firstPassText(for: batch, lane: lane, fence: fence) {
+            return (text, text.text.isEmpty ? .empty : .covered)
+        }
         guard lane.snapshot.state == .listening, !pressure.stopNative,
-              let recognizer = lane.recognizer else { return nil }
+              let recognizer = lane.recognizer else {
+            return (nil, lookupUnavailable(lane, otherwise: .unavailable))
+        }
         let version = lane.revision
         // Capturing and pulling the last packet are independent. Wait only for
         // that exact boundary. A successful request is not an acknowledgement.
@@ -254,12 +275,14 @@ public actor LiveTranscriptionController {
         while ContinuousClock.now < until {
             try Task.checkCancellation()
             guard stillOwnsFirstPass(lane, version: version, fence: fence),
-                  admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
+                  admitsFirstPass(batch, lane: lane, fence: fence) else { return (nil, .interrupted) }
             if let text = firstPassText(for: batch, lane: lane, fence: fence) {
                 outcome = text.text.isEmpty ? "empty" : "covered"
-                return text
+                return (text, text.text.isEmpty ? .empty : .covered)
             }
-            guard version == lane.revision, lane.snapshot.state == .listening, !pressure.stopNative else { return nil }
+            guard version == lane.revision, lane.snapshot.state == .listening, !pressure.stopNative else {
+                return (nil, lookupUnavailable(lane, otherwise: .interrupted))
+            }
             if !requested {
                 do {
                     try await recognizer.requestFinalization(source: batch.range.source,
@@ -272,8 +295,12 @@ public actor LiveTranscriptionController {
                 } catch {
                     try Task.checkCancellation()
                     guard ContinuousClock.now < until, stillOwnsFirstPass(lane, version: version, fence: fence),
-                          admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
-                    return firstPassText(for: batch, lane: lane, fence: fence)
+                          admitsFirstPass(batch, lane: lane, fence: fence) else { return (nil, .interrupted) }
+                    guard let text = firstPassText(for: batch, lane: lane, fence: fence) else {
+                        return (nil, .requestFailed)
+                    }
+                    outcome = text.text.isEmpty ? "empty" : "covered"
+                    return (text, text.text.isEmpty ? .empty : .covered)
                 }
             }
             let nextCheck = ContinuousClock.now.advanced(by: .milliseconds(20))
@@ -281,7 +308,20 @@ public actor LiveTranscriptionController {
         }
         try Task.checkCancellation()
         outcome = requested ? "ack_timeout" : "input_timeout"
-        return nil
+        guard requested else { return (nil, .inputTimeout) }
+        guard stillOwnsFirstPass(lane, version: version, fence: fence),
+              admitsFirstPass(batch, lane: lane, fence: fence) else { return (nil, .interrupted) }
+        if lane.coverageFence === fence, let reason = lane.coverage.unavailableReason(for: batch) {
+            outcome = reason.rawValue
+            return (nil, reason)
+        }
+        return (nil, .ackTimeout)
+    }
+
+    private func lookupUnavailable(_ lane: Lane, otherwise: NativeDraftReceipt.Lookup) -> NativeDraftReceipt.Lookup {
+        if lane.snapshot.state == .resourcePressure || pressure.stopNative { return .pressure }
+        if lane.snapshot.state == .windowedPreview { return .windowed }
+        return otherwise
     }
 
     private func stillOwnsFirstPass(_ lane: Lane, version: UUID, fence: NativeMutationFence) -> Bool {

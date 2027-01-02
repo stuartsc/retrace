@@ -6,6 +6,59 @@ import Shared
 @testable import Storage
 @testable import Processing
 
+final class NativeDraftProofReceiptTests: XCTestCase {
+    func testCheckedProofDistinguishesAbsentSplitAndIncompleteSampleMapping() {
+        let origin = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 8_000, sampleRate: 16_000, approximateOrigin: origin)
+        let second = LiveAudioSampleIdentity(recordingGeneration: first.recordingGeneration, continuityID: UUID(),
+            startSample: 0, sampleCount: 8_000, sampleRate: 16_000, approximateOrigin: origin)
+        let full = LiveAudioSampleIdentity(recordingGeneration: first.recordingGeneration, continuityID: first.continuityID,
+            startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: origin)
+        let leading = AudioBatchSourceRange(source: first, batchStartSample: 0)
+        let trailing = AudioBatchSourceRange(source: second, batchStartSample: 8_000)
+        let continuous = AudioBatchSourceRange(source: full, batchStartSample: 0)
+
+        let cases: [([AudioBatchSourceRange], Bool, NativeDraftReceipt.Proof)] = [
+            ([], false, .mappingMissing),
+            ([], true, .mappingIncomplete),
+            ([leading], false, .mappingIncomplete),
+            ([leading, trailing], false, .mappingSplit),
+            ([continuous], false, .eligible)
+        ]
+        for source in [AudioSource.microphone, .system] {
+            for (ranges, incomplete, expected) in cases {
+                let batch = AudioBatch(audioData: Data(count: 32_000), source: source,
+                    startTimestamp: origin, endTimestamp: origin.addingTimeInterval(1), duration: 1,
+                    sampleRate: 16_000, channels: 1, sourceRanges: ranges, sourceMappingIncomplete: incomplete)
+                let (outcome, proof) = AudioProcessingManager.nativeDraftProof(for: batch,
+                    providerAvailable: true, enabled: { true }, rawBatchID: 1, savedPath: "fixture.m4a",
+                    audioDigest: { String(repeating: "0", count: 64) })
+                XCTAssertEqual(outcome, expected)
+                XCTAssertEqual(proof?.source, expected == .eligible ? source : nil)
+            }
+        }
+    }
+
+    func testProofDistinguishesInaccessibleAudioFromAnUncommittedRecording() {
+        let now = Date()
+        let batch = AudioBatch(audioData: Data(), source: .microphone, startTimestamp: now,
+            endTimestamp: now, duration: 0, sampleRate: 16_000, channels: 1)
+        let unsaved = AudioProcessingManager.nativeDraftProof(for: batch, providerAvailable: true,
+            enabled: { true }, rawBatchID: nil, savedPath: nil, audioDigest: {
+                XCTFail("An unsaved recording cannot reach the media read")
+                return nil
+            })
+        XCTAssertEqual(unsaved.0, .saveMissing)
+        XCTAssertNil(unsaved.1)
+
+        let missingAudio = AudioProcessingManager.nativeDraftProof(for: batch, providerAvailable: true,
+            enabled: { true }, rawBatchID: 1, savedPath: "fixture.m4a", audioDigest: { nil })
+        XCTAssertEqual(missingAudio.0, .audioMissing)
+        XCTAssertNil(missingAudio.1)
+    }
+}
+
 /// Controlled recognizer output, the real audio writer/decoder and private SQLite.
 /// These validate publication/durability, not Apple model quality or speed.
 final class NativeFirstPassPersistenceTests: XCTestCase {

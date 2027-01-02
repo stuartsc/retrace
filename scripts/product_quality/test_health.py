@@ -1343,6 +1343,80 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(logs["read_budget_exceeded"], 1)
         self.assertNotIn("do not output me", json.dumps(logs))
 
+    def test_native_draft_counts_proof_lookup_and_save_separately_across_rotation(self):
+        ack_timeout = "[NativeDraft] source=microphone stage=lookup outcome=ack_timeout"
+        commit = "[NativeDraft] source=system stage=save outcome=committed"
+        self.write_logs("retrace.old.log", (3601, commit), (3600, ack_timeout),
+                        (1700, "[NativeDraft] source=microphone stage=proof outcome=eligible"),
+                        emitter="[INFO] [Processing] AudioProcessingManager.swift:100")
+        self.write_logs("retrace.log", (1400, ack_timeout), (1300, commit),
+                        (1200, "[NativeDraft] source=microphone stage=lookup outcome=empty"),
+                        (1100, "[NativeDraft] source=microphone stage=lookup outcome=covered"),
+                        (1000, "[NativeDraft] source=system stage=analyser outcome=finalise_failed"),
+                        (1, "[NativeDraft] source=system stage=save outcome=write_failed"),
+                        (-1, commit))
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["gaps"], [])
+        self.assertEqual(logs["native_draft"], {
+            "microphone": {"proof": {"eligible": 1}, "lookup": {"ack_timeout": 2, "empty": 1, "covered": 1}},
+            "system": {"save": {"committed": 1, "write_failed": 1}, "analyser": {"finalise_failed": 1}},
+        })
+
+    def test_native_draft_accepts_every_allowed_outcome_at_its_stage(self):
+        outcomes = {
+            "proof": ("disabled provider_missing save_missing audio_missing mapping_missing "
+                      "mapping_split mapping_incomplete ineligible eligible"),
+            "lookup": ("disabled no_admission windowed unavailable pressure interrupted cancelled "
+                       "request_failed input_timeout ack_timeout interval_gap unsliceable empty covered"),
+            "queue": "full",
+            "save": ("windowed proof_expired media_changed reader_missing decode_failed provider_failed "
+                     "no_result empty invalid stale_row cancelled write_failed committed"),
+            "analyser": "finalise_failed",
+        }
+        events = [(100, f"[NativeDraft] source=system stage={stage} outcome={outcome}")
+                  for stage, items in outcomes.items() for outcome in items.split()]
+        self.write_logs("retrace.log", (3600, "boundary"), *events)
+        logs = self.collect()["logs"]
+        self.assertEqual(logs["gaps"], [])
+        self.assertEqual(logs["native_draft"], {
+            "system": {stage: dict.fromkeys(items.split(), 1) for stage, items in outcomes.items()},
+        })
+
+    def test_native_draft_rejects_malformed_and_private_payloads(self):
+        event = "[NativeDraft] source=microphone stage=lookup outcome=covered"
+        for rejected in (
+            event.replace("microphone", "private_source"),
+            event.replace("lookup", "private_stage"),
+            event.replace("covered", "private_outcome"),
+            event.replace("lookup", "save"),
+            event.replace("covered", "committed"),
+            event.replace("source=", "source_id="),
+            event.replace(" stage=", "\tstage="),
+            event + " ",
+            event + "_suffix",
+            event + " details=private-path.aac",
+            "[NativeDraft] " + event,
+        ):
+            with self.subTest(rejected=rejected):
+                self.write_logs("retrace.log", (3600, "boundary"), (100, rejected))
+                logs = self.collect()["logs"]
+                self.assertEqual(logs["gaps"], ["malformed_event"])
+                self.assertNotIn("native_draft", logs)
+                self.assertNotIn("private", json.dumps(logs))
+
+    def test_native_draft_ignores_embedded_messages_and_other_emitters(self):
+        event = "[NativeDraft] source=system stage=save outcome=committed"
+        for emitter, message in (
+            ("[INFO] [Processing] Fixture.swift:10", "quoted private words " + event),
+            ("[INFO] [Storage] Fixture.swift:10", event),
+            ("[DEBUG] [Processing] Fixture.swift:10", event),
+        ):
+            with self.subTest(emitter=emitter, message=message):
+                self.write_logs("retrace.log", (3600, "boundary"), (100, message), emitter=emitter)
+                logs = self.collect()["logs"]
+                self.assertEqual(logs["gaps"], [])
+                self.assertNotIn("native_draft", logs)
+
     def test_preview_uses_newest_summary_per_track_and_path_only_once(self):
         def sample(source, run, p95):
             return (f"[PERF] audio.live.{source}.{run}.sample_to_draw_ms "

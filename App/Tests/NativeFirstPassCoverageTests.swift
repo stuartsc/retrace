@@ -213,6 +213,27 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertTrue(result.tokens.isEmpty)
     }
 
+    func testMissedNativeBoundaryDistinguishesCoverageHolesFromUnknownWordEdges() throws {
+        let source = identity()
+        let batch = try proof(source)
+        let half = try proof(.init(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, startSample: 8_000, sampleCount: 8_000,
+            sampleRate: source.sampleRate, approximateOrigin: source.approximateOrigin))
+        var coverage = NativeFirstPassCoverage()
+        try coverage.receive(.update(update(source, text: "Please confirm", final: true)))
+        XCTAssertNil(coverage.unavailableReason(for: half))
+        try coverage.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        XCTAssertEqual(coverage.unavailableReason(for: half), .unsliceable)
+        XCTAssertNil(coverage.unavailableReason(for: batch))
+        XCTAssertEqual(coverage.result(for: batch)?.text, "Please confirm")
+        XCTAssertNil(coverage.result(for: half))
+        try coverage.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000 * 62))
+        XCTAssertEqual(coverage.unavailableReason(for: batch), .intervalGap)
+        XCTAssertNil(coverage.result(for: batch))
+    }
+
     func testCrossingBatchEdgesRequireCompleteExactTokens() throws {
         let source = identity()
         let request = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration,
