@@ -194,7 +194,7 @@ final class PublicStreamReplayTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
-        let db = DatabaseManager(databasePath: root.appendingPathComponent("test.db").path)
+        let db = try await makePrivateDatabase(at: root.appendingPathComponent("test.db"))
         try await db.initialize()
         let pointer = await db.getConnection()
         let lineage = ConversationAudioLineage()

@@ -405,6 +405,30 @@ enum PublicRecordingReviewRun {
                 let result = try await read(audio, wordLevel: wordLevel, initialPrompt: initialPrompt,
                     languageHint: languageHint)
                 if result.whisperArchitecture != architecture { counts.wrongModel += 1 }
+                #if DEBUG
+                // Opt-in diagnostics for the two byte-pinned public speech packs only.
+                if ProcessInfo.processInfo.environment["RETRACE_PUBLIC_MEASURE_READINGS"] == "1" {
+                    let pcm = SHA256.hash(data: audio)
+                    var input = ParityDigest()
+                    input.append(pcm)
+                    input.append(String(describing: architecture))
+                    input.append(UInt64(wordLevel ? 1 : 0))
+                    input.append(initialPrompt)
+                    input.append(languageHint)
+                    let sample: [String: Any] = [
+                        "model": String(describing: architecture),
+                        "samples": audio.count / 2, "pcm": ParityDigest.hex(pcm), "prompted": initialPrompt != nil,
+                        "request": input.hex, "has_language_hint": languageHint != nil,
+                        "language": result.language ?? "", "duration": result.duration ?? 0,
+                        "word_level": wordLevel, "coverage": result.wordTimingCoverage.rawValue,
+                        "text": result.text, "output": ParityDigest.output(result),
+                        "words": result.words.map { [$0.word, $0.start, $0.end, $0.confidence ?? -1] as [Any] }
+                    ]
+                    let receipt = try JSONSerialization.data(withJSONObject: sample, options: [.sortedKeys])
+                    print("PUBLIC_READING_SAMPLE " + receipt.base64EncodedString())
+                    fflush(stdout)
+                }
+                #endif
                 if initialPrompt == nil {
                     counts.unprompted += 1
                     let input = Read(samples: SHA256.hash(data: audio), language: languageHint, wordLevel: wordLevel)
