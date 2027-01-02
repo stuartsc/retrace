@@ -639,7 +639,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private func refresh(now: Date, continuation: Continuation?, forceAfterJoin: Bool = false) async {
         guard active, !Task.isCancelled else { return }
         if conversationReading.needsEndingRefresh {
-            clearPageEndings()
+            clearPageEndings(onlyExpired: true)
             projectConversation()
         }
         let loadOlder = continuation != nil
@@ -1283,7 +1283,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     func comparingNewEnding(in rows: ConversationPassages) -> UUID? {
         guard let id = initialEndingCheck, let check = overlapVerification,
               id == check.id, !check.task.isCancelled, active, presentationReady, followingLive,
-              !overlapAwaitingHead, rows.count >= 2 else { return nil }
+              !overlapAwaitingHead, check.candidate.allowsCurrentComparison, rows.count >= 2 else { return nil }
         let later = rows[0], earlier = rows[1], match = check.candidate
         guard !later.isLive, !earlier.isLive, later.speaker == nil, earlier.speaker == nil,
               later.item?.recording?.id == match.laterRowID,
@@ -1294,8 +1294,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
         return id
     }
 
-    private func clearPageEndings() {
-        for id in Array(conversationAnchors.keys) where conversationAnchors[id]?.checkedEnding != nil {
+    private func clearPageEndings(onlyExpired: Bool = false) {
+        for id in Array(conversationAnchors.keys) {
+            guard let receipt = conversationAnchors[id]?.checkedEnding,
+                  !onlyExpired || receipt.candidate == nil else { continue }
             conversationAnchors[id]?.checkedEnding = nil
         }
     }
@@ -1389,6 +1391,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
                 let result: OverlapResult
                 do {
                     try Task.checkCancellation()
+                    guard candidate.allowsCurrentComparison else { throw CancellationError() }
                     if let proof = try await verifyConversationOverlap(candidate), proof.candidate == candidate {
                         result = .verified(proof)
                     } else { result = .rejected }

@@ -10,7 +10,7 @@ enum ConversationRecordingOverlap {
         private(set) var index: Int
         fileprivate var unchanged = false
         fileprivate let row: AudioTranscription
-        fileprivate let anchor: ConversationAudioAnchor
+        fileprivate var anchor: ConversationAudioAnchor
         fileprivate let file: Range<Int64>
         private let isExcerpt: Bool
         fileprivate let words: [String]
@@ -22,6 +22,7 @@ enum ConversationRecordingOverlap {
             if let cached = previous?.recordings[row.id], cached.row == row, cached.anchor == anchor {
                 self = cached
                 self.index = index
+                self.anchor = anchor
                 unchanged = true
                 return
             }
@@ -629,7 +630,7 @@ enum ConversationRecordingOverlap {
     }
 
     fileprivate struct Neighbour: Hashable {
-        enum ComparisonKind { case recording, sentence, boundarySentence, sentenceToExcerpt }
+        enum ComparisonKind { case recording, sentence, boundarySentence, sentenceToExcerpt, shortReading }
         let pair: Pair
         let kind: ComparisonKind
 
@@ -663,6 +664,7 @@ enum ConversationRecordingOverlap {
 
     struct Projection {
         let candidates: [ConversationOverlapCandidate]
+        let appliedShortEndings: [ConversationOverlapCandidate]
         let continuations: [Int: Continuation]
         let cache: Cache
     }
@@ -682,11 +684,20 @@ enum ConversationRecordingOverlap {
         var folded = Set(growth.alternatives.values.flatMap { $0.map(\.index) })
         var printedFrom = [Int: Int]()
         var candidates = [ConversationOverlapCandidate]()
+        var appliedShortEndings = [ConversationOverlapCandidate]()
         var continuations = [Int: Continuation]()
         for neighbour in cache.neighbours {
             let pair = neighbour.pair
             guard let earlier = cache.recordings[pair.earlier], let later = cache.recordings[pair.later] else { continue }
             if growth.tails[earlier.index]?.next == later.index { continue }
+            let endingGrant: ConversationExcerptGrant?
+            if neighbour.kind == .shortReading {
+                guard let grant = earlier.anchor.excerptGrant, grant.allowsEndingCheck,
+                      later.anchor.excerptGrant.map({ $0 == grant }) ?? true else { continue }
+                endingGrant = grant
+            } else {
+                endingGrant = nil
+            }
             let comparison: Comparison
             if let cached = cache.comparisons[neighbour] {
                 comparison = cached
@@ -701,16 +712,23 @@ enum ConversationRecordingOverlap {
                     match = compareSentences(earlier, later, atBoundary: neighbour.kind == .boundarySentence)
                 case .sentenceToExcerpt:
                     match = compareSentenceToExcerpt(earlier, later)
+                case .shortReading:
+                    match = compareShortReading(earlier, later, shared: later.file.lowerBound..<earlier.file.upperBound)
                 }
                 comparison = Comparison(match: match)
                 cache.comparisons[neighbour] = comparison
             }
             guard let match = comparison.match else { continue }
+            var appliedEnding: ConversationOverlapCandidate?
             if let candidate = match.candidate {
-                if candidate.shortReading == nil || later.anchor.checkedEnding?.candidate != candidate {
+                let candidate = endingGrant.map { candidate.bindingEndingGrant($0) } ?? candidate
+                guard candidate.allowsCurrentComparison else { continue }
+                if candidate.shortReading == nil ||
+                    later.anchor.checkedEnding.flatMap(\.candidate).map(candidate.matchesPageEnding) != true {
                     candidates.append(candidate)
                     guard verified[pair]?.contains(where: { $0.candidate == candidate }) == true else { continue }
                 }
+                if candidate.shortReading != nil { appliedEnding = candidate }
             }
             guard !folded.contains(earlier.index), !folded.contains(later.index),
                   match.earlierWords.lowerBound >= (printedFrom[earlier.index] ?? 0) else { continue }
@@ -719,16 +737,20 @@ enum ConversationRecordingOverlap {
                 continuations[later.index] = Continuation(text: String(later.text[start...]))
                 printedFrom[later.index] = match.laterCount
             } else if growth.alternatives[later.index] == nil {
-                if match.candidate?.shortReading != nil,
-                   let spoken = spokenEnding(earlier, later, shared: match.earlierWords,
-                                             printedFrom: printedFrom[earlier.index] ?? 0) {
-                    continuations[earlier.index] = Continuation(text: spoken)
+                if let appliedEnding {
+                    guard appliedEnding.allowsCurrentComparison else { continue }
+                    appliedShortEndings.append(appliedEnding)
+                    if let spoken = spokenEnding(earlier, later, shared: match.earlierWords,
+                                                 printedFrom: printedFrom[earlier.index] ?? 0) {
+                        continuations[earlier.index] = Continuation(text: spoken)
+                    }
                 }
                 growth.alternatives[earlier.index, default: []].append(.init(index: later.index, otherEnding: match.alternateEnding))
                 folded.insert(later.index)
             }
         }
-        return Projection(candidates: candidates, continuations: continuations, cache: cache)
+        return Projection(candidates: candidates, appliedShortEndings: appliedShortEndings,
+                          continuations: continuations, cache: cache)
     }
 
     /// Only a checked, fully folded closing recording can supply the speaker's
@@ -777,8 +799,8 @@ enum ConversationRecordingOverlap {
             guard earlier.file.count >= 14 * earlier.anchor.identity.sampleRate else { continue }
             if later.file.count < 14 * later.anchor.identity.sampleRate {
                 if earlyRows.count == 1, laterRows.count == 1, earlier.anchor.requiresExactPreviewRange,
-                   earlier.row.transcriptionPass == 1, earlier.anchor.excerptGrant != nil {
-                    neighbours.append(Neighbour(earlier, later, kind: .recording))
+                   earlier.row.transcriptionPass == 1 {
+                    neighbours.append(Neighbour(earlier, later, kind: .shortReading))
                 }
                 continue
             }
@@ -925,9 +947,6 @@ enum ConversationRecordingOverlap {
     private static func compareEdges(_ earlier: Recording, _ later: Recording) -> Match? {
         if let a = earlier.anchor.excerptGrant, let b = later.anchor.excerptGrant, a != b { return nil }
         let shared = later.file.lowerBound..<earlier.file.upperBound
-        if later.file.count < 14 * later.anchor.identity.sampleRate {
-            return compareShortReading(earlier, later, shared: shared)
-        }
         let tailInput = earlier.edgeInput(leading: false), headInput = later.edgeInput(leading: true)
         // Known decoder runs outside the shared audio cannot read the same moment.
         if let tailInput, !tailInput.samples.overlaps(shared) { return nil }

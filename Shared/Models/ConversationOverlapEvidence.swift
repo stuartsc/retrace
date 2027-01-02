@@ -23,6 +23,7 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     /// All of a short follow-on reading, in its own word coordinates.
     /// This may differ in length from the other file's terminal phrase.
     package let shortReading: [String]?
+    private var endingGrant: EndingGrant?
     private let earlierLiteral: String?
     private let laterLiteral: String?
     public let earlierWords: Range<Int>
@@ -30,6 +31,35 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
 
     public var earlierExclusive: Range<Int64> { earlierFile.startSample..<(verificationWindow ?? samples).lowerBound }
     public var laterExclusive: Range<Int64> { (verificationWindow ?? samples).upperBound..<(laterFile.startSample + laterFile.sampleCount) }
+
+    private struct EndingGrant: Equatable, Sendable {
+        let grant: ConversationExcerptGrant
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.grant == rhs.grant && lhs.grant.savedComparison === rhs.grant.savedComparison
+        }
+    }
+
+    /// Only the reader binds its acoustic request to the current saved grant.
+    /// An older verdict cannot apply to an otherwise identical replacement.
+    package func bindingEndingGrant(_ grant: ConversationExcerptGrant) -> Self {
+        var bound = self
+        bound.endingGrant = EndingGrant(grant: grant)
+        return bound
+    }
+
+    package var allowsCurrentComparison: Bool {
+        shortReading == nil || endingGrant?.grant.allowsEndingCheck == true
+    }
+
+    package func sharesEndingGrant(with previous: Self) -> Bool { endingGrant == previous.endingGrant }
+
+    /// The fast page receipt checks its own process-local authority separately.
+    package func matchesPageEnding(_ checked: Self) -> Bool {
+        var unbound = self
+        unbound.endingGrant = nil
+        return checked.endingGrant == nil ? checked == unbound : checked == self
+    }
 
     public init?(storeID: UUID, source: AudioSource, earlierRowID: Int64, laterRowID: Int64,
                  earlierFile: LiveAudioSampleIdentity, laterFile: LiveAudioSampleIdentity,
