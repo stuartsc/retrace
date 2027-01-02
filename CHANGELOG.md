@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- Give missed low-energy recordings a paced turn in busy sessions and retain the exact queue position when new speech crosses the one-day mark. New speech keeps its turns and the oldest queue still advances.
 - Recheck both fast and acoustic ending permissions before comparing or displaying saved recordings. Turning one source off restores both original rows without moving a pinned passage or unfolding the other track.
 - The public speech check verifies the precise spelling and spacing supplied by the second recording when the first page uses a spoken amount. It continues to count every missing reference word, including in older reports.
 - Keep a checked closing phrase in the conversation once, with the original wording and both playback actions. Recheck the exact recordings, the timed reading and current permissions before joining. A normal stop may finish that check. Disabling the source retires the old permission even across a failed settings write.

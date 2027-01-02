@@ -448,12 +448,13 @@ public actor AudioProcessingManager {
     private var firstPassAttemptsSinceQuietCheck = 0
     private var preferSpeechOnOldestTurn = true
     // Three fresh turns, then a backlog turn. Half of backlog turns take
-    // the oldest row including quiet recordings. Divide only the other half
-    // between older speech and the two sides of the one-day boundary.
+    // the oldest row including quiet recordings. Share only the other half
+    // between older speech, one missed quiet check and both sides of one day.
     private static let speechBacklogOrders: [AudioTranscriptionQueries.BacklogSpeechOrder] = [
-        .oldest, .oldest, .oldestInPastDay, .newestBeforePastDay
+        .oldest, .missedQuiet, .oldestInPastDay, .newestBeforePastDay
     ]
     private var speechBacklogIndex = 0
+    private var ordinaryReachedPreviousQuiet = false
     private var freshArrivalPending = false
     // A new saved batch can pass an owed recording once. Repeated saves
     // alone must not keep cancelling it. Real live speech and all governor
@@ -1482,9 +1483,16 @@ public actor AudioProcessingManager {
             let generation = pendingGeneration
             let preferRecent = consecutiveRecentAutomaticAttempts < 3
             let preferSpeech = preferRecent || preferSpeechOnOldestTurn
-            let backlogOrder: AudioTranscriptionQueries.BacklogSpeechOrder =
-                preferRecent && firstPassAttemptsSinceQuietCheck >= Self.quietCheckSpacing
-                ? .recentQuietCheck : Self.speechBacklogOrders[speechBacklogIndex]
+            let backlogOrder: AudioTranscriptionQueries.BacklogSpeechOrder
+            if preferRecent && firstPassAttemptsSinceQuietCheck >= Self.quietCheckSpacing {
+                backlogOrder = .recentQuietCheck
+            } else if ordinaryReachedPreviousQuiet, case .missedQuiet = Self.speechBacklogOrders[speechBacklogIndex] {
+                // When ordinary work is already reaching quiet recordings
+                // beyond one day, give the reservation back to older speech.
+                backlogOrder = .oldest
+            } else {
+                backlogOrder = Self.speechBacklogOrders[speechBacklogIndex]
+            }
             var fresh: UntranscribedBatch?
             var kind: BackgroundProcessingKind
             var recentRepair = false
@@ -1744,11 +1752,20 @@ public actor AudioProcessingManager {
                             // Charge actual attempts, including failures. Every other oldest turn
                             // includes low-energy recordings so their eligibility is preserved.
                             if kind == .freshTranscription || preferRecent {
+                                if !row.hasSpeechPriority {
+                                    let age = Date().timeIntervalSince(row.startTime)
+                                    if age > 86_400, age <= AudioTranscriptionQueries.missedReviewWindow {
+                                        ordinaryReachedPreviousQuiet = true
+                                    }
+                                }
                                 consecutiveRecentAutomaticAttempts = min(3, consecutiveRecentAutomaticAttempts + 1)
                             } else {
                                 consecutiveRecentAutomaticAttempts = 0
                                 reservationOvertaken = false
                                 if preferSpeechOnOldestTurn {
+                                    if case .missedQuiet = Self.speechBacklogOrders[speechBacklogIndex] {
+                                        ordinaryReachedPreviousQuiet = false
+                                    }
                                     speechBacklogIndex = (speechBacklogIndex + 1) % Self.speechBacklogOrders.count
                                 }
                                 preferSpeechOnOldestTurn.toggle()

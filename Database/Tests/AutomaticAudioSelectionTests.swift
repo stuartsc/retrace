@@ -546,6 +546,121 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertLessThanOrEqual(earlier.count, 3, "Successful reads also owe a newer check")
     }
 
+    func testMissedQuietReservesBothSidesOfOneDayWithoutFollowingEveryNewArrival() async throws {
+        let ancient = try await seed(at: now.addingTimeInterval(-80 * 86_400), deferForLowEnergy: true)
+        let speech = try await seed(at: now.addingTimeInterval(-20 * 86_400))
+        let previous = try await seed(at: now.addingTimeInterval(-36 * 3_600), deferForLowEnergy: true)
+        let start = now.addingTimeInterval(-17 * 3_600)
+        let first = try await seed(at: start, deferForLowEnergy: true)
+        let second = try await seed(at: start, deferForLowEnergy: true)
+        let current = try await seed(at: now.addingTimeInterval(-100), deferForLowEnergy: true)
+        func next(_ excluding: [Int64] = []) async throws -> Int64? {
+            try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+                excluding: excluding, preferSpeech: true, order: .missedQuiet)?.id
+        }
+        let chosen = try await next()
+        XCTAssertEqual(chosen, second)
+        let incoming = try await seed(at: now.addingTimeInterval(-1_000), deferForLowEnergy: true)
+        let tiedArrival = try await seed(at: start, deferForLowEnergy: true)
+        let recheck = try await next()
+        XCTAssertEqual(recheck, second)
+        let deferred = try await next([second])
+        XCTAssertEqual(deferred, first)
+        try await queries.deleteTranscription(id: first)
+        let older = try await next()
+        XCTAssertEqual(older, previous)
+        try await queries.deleteTranscription(id: previous)
+        let wrap = try await next()
+        XCTAssertEqual(wrap, speech)
+        let refreshed = try await next()
+        XCTAssertEqual(refreshed, incoming)
+        let normal = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true, order: .recentQuietCheck)
+        XCTAssertEqual(normal?.id, current)
+        let fifo = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now)
+        XCTAssertEqual(fifo?.id, ancient)
+        let sameTime = try await next([incoming])
+        XCTAssertEqual(sameTime, tiedArrival)
+    }
+
+    func testMissedQuietReservationHasABoundedSeekAndRejectsInvalidatedRows() async throws {
+        let old = try await seed(at: now.addingTimeInterval(-60 * 86_400))
+        let moment = now.addingTimeInterval(-2 * 86_400)
+        let candidate = try await seed(at: moment, deferForLowEnergy: true)
+        let stamp = Schema.dateToTimestamp(moment)
+        try exec("""
+            WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<1024)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(stamp),\(stamp)+1,'microphone',NULL,'pending',
+                   '\(AudioPreparationMetadata.lowEnergyPending)' FROM rows
+            """)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        var ids: [Int64?] = []
+        for _ in 0..<4 {
+            ids.append(try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+                preferSpeech: true, order: .missedQuiet)?.id)
+        }
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(ids, [old, old, candidate, candidate])
+        let plans = try trace.entries.filter { $0.sql.contains("audio_captures") }.flatMap { try plan($0.sql) }
+        XCTAssertFalse(plans.isEmpty)
+        XCTAssertFalse(plans.contains { $0.contains("TEMP B-TREE") || $0.contains("SCAN audio_captures") })
+        try exec("UPDATE audio_captures SET transcript_status='needs_repair' WHERE id=\(candidate)")
+        let invalidated = try await queries.selectPendingAudio(.reservedFirstPass(id: candidate, excluding: []))
+        XCTAssertNil(invalidated)
+        let fallback = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+            preferSpeech: true, order: .missedQuiet)
+        XCTAssertEqual(fallback?.id, old)
+    }
+
+    func testBusyQuietSweepAlsoRevisitsNewlyOverdueRows() async throws {
+        let oldest = try await seed(at: now.addingTimeInterval(-60 * 86_400))
+        var waiting = [Int64]()
+        for index in 0..<16 {
+            waiting.append(try await seed(at: now.addingTimeInterval(-108_000 + Double(index)),
+                                          deferForLowEnergy: true))
+        }
+        func pick() async throws -> Int64 {
+            let result = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now,
+                preferSpeech: true, order: .missedQuiet)
+            return try XCTUnwrap(result?.id)
+        }
+        var chosen = [Int64]()
+        for index in 0..<10 {
+            let id = try await pick()
+            let pending = try await pick()
+            XCTAssertEqual(pending, id)
+            XCTAssertNotEqual(id, oldest)
+            if index == 0 { _ = try await seed(at: now.addingTimeInterval(-1800), deferForLowEnergy: true) }
+            try await queries.deleteTranscription(id: id)
+            chosen.append(id)
+        }
+        XCTAssertEqual(Array(chosen.prefix(4)), Array(waiting.reversed().prefix(4)))
+        XCTAssertFalse(waiting.contains(chosen[4]), "A long previous session must not hide the newest missed hint")
+        XCTAssertTrue(chosen.contains(waiting[7]))
+    }
+
+    func testCrossingTheDayBoundaryCannotContinuouslyDisplaceTheNextMissedVoice() async throws {
+        let older = try await seed(at: now.addingTimeInterval(-108_000))
+        let head = try await seed(at: now.addingTimeInterval(-90_000))
+        var seen = [Int64]()
+        for turn in 0..<4 {
+            let moment = now.addingTimeInterval(Double(turn * 10))
+            if turn > 0 { _ = try await seed(at: moment.addingTimeInterval(-86_402)) }
+            let row = try await queries.getFirstPassPendingBatch(preferRecent: false, now: moment,
+                preferSpeech: true, order: .newestBeforePastDay)
+            let id = try XCTUnwrap(row?.id)
+            let again = try await queries.getFirstPassPendingBatch(preferRecent: false, now: moment,
+                preferSpeech: true, order: .newestBeforePastDay)
+            XCTAssertEqual(id, again?.id)
+            try await queries.deleteTranscription(id: id)
+            seen.append(id)
+            if id == older { break }
+        }
+        XCTAssertEqual(seen, [head, older], "An arriving head cannot reset the deep sweep on every hit")
+    }
+
     func testReservedSpeechFindsYesterdayWhileLiveAndBothOlderQueuesStayBusy() async throws {
         let quiet = try await seed(at: now.addingTimeInterval(-60 * 86_400))
         try exec("UPDATE audio_captures SET quality_flags='pending_low_energy_v1' WHERE id=\(quiet)")

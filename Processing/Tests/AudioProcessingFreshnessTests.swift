@@ -1280,6 +1280,59 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(compared.map(\.transcriptStatus), ["transcribed"])
     }
 
+    func testBusyRestartMakesRoomForMissedQuietWithoutSpendingLiveOrOldestGrants() async throws {
+        let path = root.appendingPathComponent("busy-restart.sqlite").path
+        try await reopenDatabase(at: path)
+        let now = Date()
+        let first = try await seedQuiet(at: now.addingTimeInterval(-90 * 86_400))
+        let second = try await seedQuiet(at: now.addingTimeInterval(-89 * 86_400))
+        let archivedVoice = try await seed(at: now.addingTimeInterval(-60 * 86_400))
+        let stillWaiting = try await seed(at: now.addingTimeInterval(-50 * 86_400))
+        let dayVoice = try await seed(at: now.addingTimeInterval(-6 * 3_600))
+        let otherDayVoice = try await seed(at: now.addingTimeInterval(-3_600))
+        let previousVoice = try await seed(at: now.addingTimeInterval(-36 * 3_600))
+        let previousQuiet = try await seedQuiet(at: now.addingTimeInterval(-36 * 3_600 + 10))
+        let recentQuiet = try await seedQuiet(at: now.addingTimeInterval(-17 * 3_600))
+        let newQuiet = try await seedQuiet(at: now.addingTimeInterval(-7 * 60))
+        try await reopenDatabase(at: path)
+
+        // Keep a real first-pass backlog on each side of one day, plus a
+        // nonempty live queue. Each input is a separate playable test file.
+        var live = [Int64]()
+        for offset in 0..<36 {
+            live.append(try await seed(at: now.addingTimeInterval(Double(offset - 80))))
+        }
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        _ = startAcknowledgedCapture(service: service, governor: governor)
+        var before = try await pendingIDs()
+        var requests = [BackgroundProcessingKind]()
+        var reserved = [Int64]()
+        for slot in 0..<7 {
+            requests += [.freshTranscription, .freshTranscription, .freshTranscription, .overdueTranscription]
+            for _ in 0..<3 { await governor.grantOne() }
+            await assertRequests(requests, from: governor)
+            await governor.grantOne()
+            await assertFirstPassRelease(requests.count, starts: requests.count, service: service, governor: governor)
+            let after = try await pendingIDs()
+            let granted = before.subtracting(after)
+            let current = Set(live[(3 * slot)..<(3 * slot + 3)])
+            XCTAssertTrue(current.isSubset(of: granted), "Live FIFO must retain all three ordinary grants")
+            let extra = granted.subtracting(current)
+            XCTAssertEqual(extra.count, 1)
+            reserved.append(try XCTUnwrap(extra.first))
+            before = after
+        }
+        XCTAssertEqual(reserved[0], archivedVoice)
+        XCTAssertEqual(reserved[1], first)
+        XCTAssertEqual(reserved[2], recentQuiet, "New speech must not block an overdue quiet check indefinitely")
+        XCTAssertEqual(reserved[3], second)
+        XCTAssertEqual(reserved[4], dayVoice)
+        XCTAssertEqual(reserved[6], previousVoice)
+        XCTAssertTrue(before.isSuperset(of: [newQuiet, otherDayVoice, previousQuiet]))
+        XCTAssertFalse(before.contains(stillWaiting)) // third unconditional oldest turn
+    }
+
     func testFreshOvertakePreservesTheFourthReservedSpeechTurn() async throws {
         let now = Date()
         let oldestSpeech = try await seed(at: now.addingTimeInterval(-60 * 86_400))
