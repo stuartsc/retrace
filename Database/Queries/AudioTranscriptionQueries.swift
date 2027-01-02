@@ -323,6 +323,16 @@ public actor AudioTranscriptionQueries {
             guard try rawRecordingMatches(batch), try RecallSQL.nativeStore(db) == excerpt.storeID else { return false }
         } else {
             guard try pendingRawBatchMatches(batch) else { return false }
+            if nativePublicationGrant?.requiresUntouchedRecording == true {
+                // A late response has already yielded priority to other
+                // writers. It may fill only the original empty slot.
+                guard try rawRecordingMatches(batch, predicate: """
+                    AND text='' AND transcription_pass=1 AND transcript_status='pending'
+                    AND batch_audio_path IS NULL AND session_id IS NULL AND confidence IS NULL
+                    AND audio_variant='raw' AND detected_language IS NULL
+                    AND (quality_flags IS NULL OR quality_flags='\(AudioPreparationMetadata.lowEnergyPending)')
+                    """), try localWordingOwnsPath(batch.audioPath, rawID: batch.id) else { return false }
+            }
         }
         let original = try RecoveryReviewSources.needsOriginalProof(db, id: batch.id, path: batch.audioPath)
         let registeredOriginal = verifiedExcerptMedia != nil && AudioRecoveryPath.isRecording(batch.audioPath)

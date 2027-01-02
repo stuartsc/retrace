@@ -588,6 +588,114 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         XCTAssertEqual(snapshot.state, .listening)
     }
 
+    func testLateFirstPassOnlyDeliversAnExactOrderedAcknowledgementOnce() async throws {
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("An accepted request without an acknowledgement should briefly await Apple")
+        }
+        var iterator = stream.makeAsyncIterator()
+        try await recognizer.emitUpdate("Late native words")
+        try await recognizer.emitAcknowledgement(through: 80)
+        try await recognizer.emitAcknowledgement(through: 160)
+        try await recognizer.emitAcknowledgement(through: 160)
+        let received = await iterator.next()
+        let draft = try XCTUnwrap(received)
+        XCTAssertEqual(draft.batch, batch)
+        XCTAssertEqual(draft.text, "Late native words")
+        XCTAssertEqual(draft.recognisedRanges, [0..<160])
+        XCTAssertTrue(try XCTUnwrap(draft.publicationGrant).withPublicationAdmission { true })
+        let duplicate = await iterator.next()
+        XCTAssertNil(duplicate)
+        let requested = await recognizer.requestedSamples
+        XCTAssertEqual(requested, [160], "A late acknowledgement must use the original request")
+    }
+
+    func testLateFirstPassEndsWhenPlaybackRouteIsRevoked() async throws {
+        let route = NativeMutationFence()
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: DraftFixtureRecognizer(), system: recognizer)
+        let batch = try await queueFirstPassPacket(packet(source: .system, route: route),
+            rowID: 1, on: owner, recognizer: recognizer)
+        try await recognizer.emitUpdate("Private playback")
+        guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("The active playback route should admit a bounded wait")
+        }
+        route.invalidate()
+        try await recognizer.emitAcknowledgement(through: 160)
+        var iterator = stream.makeAsyncIterator()
+        let received = await iterator.next()
+        XCTAssertNil(received)
+    }
+
+    func testLateFirstPassExpiryClosesTheStreamBeforeLaterAcknowledgement() async throws {
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        try await recognizer.emitUpdate("Too late")
+        guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("A successfully requested boundary should admit one bounded wait")
+        }
+        let closed = expectation(description: "Late first-pass stream expired")
+        let reader = Task {
+            defer { closed.fulfill() }
+            var iterator = stream.makeAsyncIterator()
+            return await iterator.next()
+        }
+        await fulfillment(of: [closed], timeout: 6)
+        reader.cancel()
+        let received = await reader.value
+        XCTAssertNil(received)
+        try await recognizer.emitAcknowledgement(through: 160)
+        var iterator = stream.makeAsyncIterator()
+        let expired = await iterator.next()
+        XCTAssertNil(expired)
+        let requested = await recognizer.requestedSamples
+        XCTAssertEqual(requested, [160])
+    }
+
+    func testLateFirstPassCancelledConsumerReleasesTheLane() async throws {
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        try await recognizer.emitUpdate("Replacement reader")
+        guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("Expected a pending native reply")
+        }
+        let reader = Task {
+            var iterator = stream.makeAsyncIterator()
+            return await iterator.next()
+        }
+        reader.cancel()
+        let cancelled = await reader.value
+        XCTAssertNil(cancelled)
+
+        guard case .pending(let replacement) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("Cancellation should free the pending slot")
+        }
+        await owner.setRecording(false)
+        var iterator = replacement.makeAsyncIterator()
+        let stopped = await iterator.next()
+        XCTAssertNil(stopped)
+    }
+
+    func testLateFirstPassEndsWhenAcknowledgedWordsHaveNoSpeechTiming() async throws {
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        try await recognizer.emitUpdate("[music] Untimed words")
+        guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("The acknowledgement should adjudicate the late result")
+        }
+        try await recognizer.emitAcknowledgement(through: 160)
+        var iterator = stream.makeAsyncIterator()
+        let received = await iterator.next()
+        XCTAssertNil(received)
+        let ordinary = try await owner.firstPass(for: batch)
+        XCTAssertEqual(ordinary?.text, "[music] Untimed words")
+    }
+
     func testLookupDistinguishesEmptyWordsFromCoveredSpeechAndDisabledReuse() async throws {
         for text in ["Approved tomorrow", "[music]"] {
             let recognizer = FirstPassFinalizationFixture(.pendingOnce, text: text)
@@ -1354,6 +1462,13 @@ actor FirstPassFinalizationFixture: VoiceRecognitionProtocol {
         let receive = try XCTUnwrap(self.receive)
         try await receive(.update(.init(source: source, startSample: source.startSample,
             endSample: source.startSample + source.sampleCount, text: text, tokens: [], isFinal: true)))
+    }
+
+    func emitAcknowledgement(through sample: Int64) async throws {
+        let source = try XCTUnwrap(queuedInput)
+        let receive = try XCTUnwrap(self.receive)
+        try await receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: sample))
     }
 
     func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws {

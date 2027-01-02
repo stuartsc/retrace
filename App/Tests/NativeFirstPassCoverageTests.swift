@@ -15,9 +15,11 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
             continuityID: source.continuityID, throughSample: 8_000))
         XCTAssertNil(ledger.result(for: batch), "A partial acknowledgement cannot cover silence after it")
+        XCTAssertNil(ledger.lateResult(for: batch))
         try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
             continuityID: source.continuityID, throughSample: 16_000))
         XCTAssertEqual(ledger.result(for: batch)?.text, "Twelve dollars")
+        XCTAssertEqual(ledger.lateResult(for: batch)?.recognisedRanges, [0..<16_000])
         let other = identity()
         XCTAssertNil(ledger.result(for: try proof(other)))
         ledger.reset()
@@ -61,6 +63,7 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertEqual(result.text, "Keep these words [music] go go")
         XCTAssertEqual(result.recognisedRanges, [0..<2_000, 2_000..<4_000])
         XCTAssertEqual(result.nativeUpdateRanges, [12_000..<15_000])
+        XCTAssertNil(ledger.lateResult(for: batch), "An exact plain span cannot make untimed mixed speech safe")
         XCTAssertThrowsError(try record("[music]", 0..<2_000, final: true),
                              "A changed result after acknowledged coverage still invalidates the ledger")
         XCTAssertNil(ledger.result(for: batch))
@@ -101,6 +104,7 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertEqual(result.text, text.trimmingCharacters(in: .whitespaces))
         XCTAssertTrue(result.recognisedRanges.isEmpty)
         XCTAssertEqual(result.nativeUpdateRanges, [0..<16_000])
+        XCTAssertNil(ledger.lateResult(for: try proof(source)))
     }
 
     private func streamed(_ text: [(String, Range<Int64>?)], on source: LiveAudioSampleIdentity) throws -> VoiceRecognitionUpdate {

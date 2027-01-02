@@ -87,6 +87,14 @@ public struct NativeFirstPassBatch: Sendable, Equatable {
     }
 }
 
+/// The recogniser may have accepted a finalisation boundary without
+/// acknowledging it by the first-pass deadline. Only the original stream
+/// can supply that answer. Never start another speech request for it.
+package enum NativeDraftReply: Sendable {
+    case immediate(NativeFirstPassText?)
+    case pending(AsyncStream<NativeFirstPassText>)
+}
+
 /// Native finalization is sufficient for an unrefined first pass, not a claim
 /// that recognition is accurate. CPU correction remains independently pending.
 public struct NativeFirstPassText: Sendable {
@@ -118,9 +126,24 @@ public struct NativeFirstPassText: Sendable {
 public struct NativeFirstPassGrant: Sendable {
     fileprivate let fence: NativeMutationFence
     fileprivate let deadline: ContinuousClock.Instant?
+    fileprivate var lateValidation: (@Sendable () -> Bool)?
+
+    package var requiresUntouchedRecording: Bool { lateValidation != nil }
+
+    /// A late answer is a strict subset of the recogniser's original grant.
+    /// Check the file identity again inside the short database commit.
+    package func checkingLateOriginal(_ current: @escaping @Sendable () -> Bool) -> Self {
+        var copy = self
+        copy.lateValidation = current
+        return copy
+    }
 
     public func withPublicationAdmission<T>(_ commit: () throws -> T) throws -> T {
         try fence.withJoinedAdmission {
+            if let lateValidation {
+                try Task.checkCancellation()
+                guard lateValidation() else { throw CancellationError() }
+            }
             if let deadline, ContinuousClock.now >= deadline { throw CancellationError() }
             return try commit()
         }
