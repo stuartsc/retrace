@@ -35,7 +35,6 @@ int main(int argc, char **argv) {
     params.no_context = true;
     params.no_speech_thold = 1.0f;
     params.logprob_thold = -10.0f;
-    params.entropy_thold = 8.0f;
     params.temperature_inc = 0.2f;
     params.max_initial_ts = 1.0f;
     params.suppress_blank = true;

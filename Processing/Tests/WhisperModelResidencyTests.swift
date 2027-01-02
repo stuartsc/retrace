@@ -10,6 +10,26 @@ import Shared
 @testable import Storage
 
 final class WhisperModelResidencyTests: XCTestCase {
+    func testRecallFirstDecodingPreservesNativeRepetitionFallback() {
+        for strategy in [WHISPER_SAMPLING_GREEDY, WHISPER_SAMPLING_BEAM_SEARCH] {
+            let defaults = whisper_full_default_params(strategy)
+            var params = defaults
+            WhisperCppTranscriptionService.configureRecallFirstDecoding(&params)
+
+            // whisper.cpp computes entropy over the last 32 tokens.
+            // A threshold above ln(32) rejects every sequence subject to this check.
+            XCTAssertEqual(params.entropy_thold, defaults.entropy_thold)
+            XCTAssertGreaterThan(params.entropy_thold, 0)
+            XCTAssertLessThan(params.entropy_thold, log(Float(32)))
+            XCTAssertGreaterThan(params.temperature_inc, 0)
+            XCTAssertLessThanOrEqual(params.temperature + params.temperature_inc, 1)
+
+            // Recall-first decoding leaves silence decisions to the outer audio pipeline.
+            XCTAssertEqual(params.no_speech_thold, 1.0)
+            XCTAssertEqual(params.logprob_thold, -10.0)
+        }
+    }
+
     func testOnlyShortTinyPreviewAvoidsRepeatedTemperatureRetries() {
         typealias Service = WhisperCppTranscriptionService
         func configuration(frames: Int, width: Int32 = 384) -> whisper_full_params {
