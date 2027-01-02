@@ -83,6 +83,21 @@ struct NativeFirstPassCoverage {
                      nativeUpdateRanges: nativeUpdates)
     }
 
+    /// A recogniser handoff must obey the same text and timing boundaries
+    /// as a saved recording. Never make the tail of a sound label into words.
+    static func canCut(_ span: VoiceRecognitionUpdate, at boundary: Int64) -> Bool {
+        guard hasExactTiming(span) else { return false }
+        var offset = 0
+        for run in span.tokens {
+            if run.startSample >= boundary { break }
+            guard run.endSample <= boundary else { return false }
+            offset += run.text.utf16.count
+        }
+        return !soundLabels(in: span.text).rangeView.contains {
+            $0.lowerBound < offset && offset < $0.upperBound
+        }
+    }
+
     private static func hasExactTiming(_ span: VoiceRecognitionUpdate) -> Bool {
         guard !span.tokens.isEmpty, span.tokens.count <= 2_048 else { return false }
         var previous = span.startSample

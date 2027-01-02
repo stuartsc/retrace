@@ -293,11 +293,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
     static func suffix(_ update: VoiceRecognitionUpdate, from boundary: Int64?) throws -> VoiceRecognitionUpdate? {
         guard let boundary, update.startSample < boundary else { return update }
         guard update.endSample > boundary else { return nil }
-        guard !update.tokens.isEmpty, update.tokens.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines) ==
-                update.text.trimmingCharacters(in: .whitespacesAndNewlines),
-              update.tokens.allSatisfy({ $0.hasStartBoundary && $0.hasEndBoundary &&
-                  $0.startSample >= update.startSample && $0.endSample <= update.endSample && $0.endSample > $0.startSample &&
-                  ($0.endSample <= boundary || $0.startSample >= boundary) }) else {
+        guard NativeFirstPassCoverage.canCut(update, at: boundary) else {
             throw VoiceRecognitionError.discontinuity
         }
         let tokens = update.tokens.filter { $0.startSample >= boundary }
