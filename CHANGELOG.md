@@ -6,6 +6,10 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- Recent speech can keep moving while both preview streams are busy. After a break of up to seven days, Retrace returns to missed quiet recordings without displacing the oldest work.
+- A correction inside a Live passage requires three readings of the original audio to locate the same word. The rest of the passage and its playback links stay intact.
+- Apple Accelerate now converts the audio samples and measures their levels before recognition. Routine screen text work can wait briefly when an audio check repeatedly runs out of time.
+
 - A quiet recording that slipped through Live can get a background check after eight first readings. Current speech and the reserved turn for older work keep priority. Cancelling a check during model start leaves the turn available.
 
 - When a voice picks up near the end of a quiet stretch, Live keeps the start of the phrase with the next words. A momentary dip no longer cuts a rising word in two.

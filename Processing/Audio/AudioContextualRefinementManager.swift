@@ -1205,6 +1205,9 @@ public actor AudioContextualRefinementManager {
             }
             NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
             return .refined(sentenceCount: inserted.count)
+        } catch ConversationAudioLineage.SpellingDisposition.linkedOpening {
+            if Task.isCancelled || BackgroundProcessingContext.isCancelled { return .deferred(phase: .commit) }
+            return .keptExisting(reason: "linked_opening", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         } catch ConversationAudioLineage.SpellingDisposition.linkedTail {
             // The transaction deliberately preserved a neighbouring recording's
             // opening. Acknowledge the review through the normal fenced writer

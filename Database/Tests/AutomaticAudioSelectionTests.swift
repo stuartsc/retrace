@@ -276,6 +276,95 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         XCTAssertEqual(try scalar("SELECT COUNT(*) FROM audio_captures WHERE transcript_status='pending'"), 1102)
     }
 
+    func testOvernightQuietCheckReachesTheNewestPreviousSessionBeforeAncientSilence() async throws {
+        let oldest = try await seed(at: now.addingTimeInterval(-90 * 86_400), deferForLowEnergy: true)
+        let boundary = now.addingTimeInterval(-AudioTranscriptionQueries.missedReviewWindow)
+        _ = try await seed(at: boundary.addingTimeInterval(-1), deferForLowEnergy: true)
+        let edge = try await seed(at: boundary, deferForLowEnergy: true)
+        let start = now.addingTimeInterval(-36 * 3_600)
+        let first = try await seed(at: start, deferForLowEnergy: true)
+        let second = try await seed(at: start, deferForLowEnergy: true)
+        _ = try await seed(at: start.addingTimeInterval(10), path: "audio/segment.m4a", deferForLowEnergy: true)
+        _ = try await seed(at: now.addingTimeInterval(60), deferForLowEnergy: true)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        func select(_ exclusions: [Int64] = []) async throws -> Int64? {
+            try await queries.getFirstPassPendingBatch(now: now, excluding: exclusions, preferSpeech: true,
+                                                       order: .recentQuietCheck)?.id
+        }
+        let selected = try await select()
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(selected, second)
+        let retry = try await select()
+        let next = try await select([second])
+        let last = try await select([first, second])
+        let older = try await select([first, second, edge])
+        XCTAssertEqual(retry, second)
+        XCTAssertEqual(next, first)
+        XCTAssertEqual(last, edge)
+        XCTAssertEqual(older, oldest)
+        let reserved = try await queries.getFirstPassPendingBatch(preferRecent: false, now: now, preferSpeech: false)
+        XCTAssertEqual(reserved?.id, oldest)
+        let speech = try await seed(at: start.addingTimeInterval(-3600))
+        let spoken = try await select()
+        XCTAssertEqual(spoken, speech)
+        let current = try await seed(at: now.addingTimeInterval(-60), deferForLowEnergy: true)
+        let newest = try await select()
+        XCTAssertEqual(newest, current)
+        let plans = try trace.entries.filter { $0.sql.contains("audio_captures") }.flatMap { try plan($0.sql) }
+        XCTAssertFalse(plans.isEmpty)
+        XCTAssertFalse(plans.contains { $0.contains("TEMP B-TREE") || $0.contains("SCAN audio_captures") })
+    }
+
+    func testPreviousSessionCheckContinuesPastMissingPathsAndRechecksTheChosenRow() async throws {
+        let old = try await seed(at: now.addingTimeInterval(-60 * 86_400), deferForLowEnergy: true)
+        let moment = now.addingTimeInterval(-2 * 86_400)
+        let candidate = try await seed(at: moment, deferForLowEnergy: true)
+        let stamp = Schema.dateToTimestamp(moment)
+        try exec("""
+            WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<512)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(stamp),\(stamp)+1,'microphone',NULL,'pending',
+                   '\(AudioPreparationMetadata.lowEnergyPending)' FROM rows
+            """)
+        func selection(_ exclude: [Int64] = []) async throws -> Int64? {
+            try await queries.getFirstPassPendingBatch(now: now, excluding: exclude,
+                                                       preferSpeech: true, order: .recentQuietCheck)?.id
+        }
+        let first = try await selection()
+        let second = try await selection()
+        let retry = try await selection()
+        XCTAssertEqual(first, old)
+        XCTAssertEqual(second, candidate)
+        XCTAssertEqual(retry, candidate, "Admission must recheck the same row after seeking past a full page")
+        let skipped = try await selection([candidate])
+        XCTAssertEqual(skipped, old)
+        let moreRecent = try await seed(at: moment.addingTimeInterval(900), deferForLowEnergy: true)
+        let wrapped = try await selection()
+        XCTAssertEqual(wrapped, moreRecent)
+    }
+
+    func testPreviousSessionQuietFallbackCannotScanAnEntireWeekOfMissingPaths() async throws {
+        let old = try await seed(at: now.addingTimeInterval(-60 * 86_400), deferForLowEnergy: true)
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-2 * 86_400))
+        try exec("""
+            WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<40000)
+            INSERT INTO audio_captures(text,start_time,end_time,source,audio_path,transcript_status,quality_flags)
+            SELECT '',\(start)+i,\(start)+i+1,'microphone',NULL,'pending',
+                   '\(AudioPreparationMetadata.lowEnergyPending)' FROM rows
+            """)
+        let trace = AutomaticAudioSQLTrace()
+        beginTracing(trace)
+        defer { sqlite3_trace_v2(connection, 0, nil, nil) }
+        let result = try await queries.getFirstPassPendingBatch(now: now, preferSpeech: true, order: .recentQuietCheck)
+        sqlite3_trace_v2(connection, 0, nil, nil)
+        XCTAssertEqual(result?.id, old)
+        let steps = trace.entries.reduce(0) { $0 + $1.steps }
+        print("PREVIOUS_SESSION_VM_STEPS \(steps)")
+        XCTAssertLessThan(steps, 60_000, "Invalid paths must not turn a single quiet check into a full queue scan")
+    }
+
     func testRecentQuietIsTheFallbackAfterSpeechChecksMiss() async throws {
         let oldest = Schema.dateToTimestamp(now.addingTimeInterval(-90 * 86_400))
         try exec("""

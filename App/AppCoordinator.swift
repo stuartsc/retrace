@@ -1277,8 +1277,8 @@ public actor AppCoordinator {
         // AudioProcessingManager preserves them across natural stream drains.
         let voiceMarkers = try? await services.voiceMarkers()
         _ = try? await companion()
-        await services.audioProcessing.setStandaloneExcerptReviewAvailability { [weak self] manifest in
-            await self?.standaloneExcerptReviewAvailability(for: manifest) ?? .unavailable
+        await services.audioProcessing.setStandaloneExcerptReviewAccess { [weak self] manifest in
+            await self?.standaloneExcerptReviewAccess(for: manifest) ?? (.unavailable, nil)
         }
         guard !commandAccessClosed, masterCaptureRequested, audioTask == nil else { throw AudioSessionError.closed }
         try await services.audioCapture.startCapture(config: config)
@@ -1768,15 +1768,15 @@ public actor AppCoordinator {
         Log.info("Capture pipeline started successfully", category: .app)
     }
 
-    private func standaloneExcerptReviewAvailability(for manifest: AudioMediaManifest) async -> StandaloneExcerptReviewAvailability {
+    private func standaloneExcerptReviewAccess(for manifest: AudioMediaManifest) async -> AudioProcessingManager.ExcerptReviewAccess {
         guard masterCaptureRequested, !commandAccessClosed,
               let loop = refinementLoopTask, !loop.isCancelled,
               let authority = await services.localReviewAuthority(), authority.route.allows(manifest),
-              await Self.localAudioReviewManagers(services: services) != nil else { return .unavailable }
+              await Self.localAudioReviewManagers(services: services) != nil else { return (.unavailable, nil) }
         let ready = await services.hasRecentStandaloneQualityResult()
         guard await services.localReviewAuthority() === authority, masterCaptureRequested, !commandAccessClosed,
-              !loop.isCancelled, Self.shouldStartAutomaticRefinementLoop() else { return .unavailable }
-        return ready ? .ready : .warming
+              !loop.isCancelled, Self.shouldStartAutomaticRefinementLoop() else { return (.unavailable, nil) }
+        return (ready ? .ready : .warming, authority.route == .standalone ? authority.admission : nil)
     }
 
     private static func localAudioReviewManagers(services: ServiceContainer) async

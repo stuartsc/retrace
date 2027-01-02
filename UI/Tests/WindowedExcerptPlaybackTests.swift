@@ -174,6 +174,18 @@ final class WindowedExcerptPlaybackTests: XCTestCase {
         }
 
         try await queries.updateTranscriptionText(id: revision.id, text: "We kept the orignal wordings here.")
+        let unchanged = try await queries.getContextEntry(id: revision.id)
+        XCTAssertEqual(unchanged, revision, "An ordinary update must leave authenticated wording alone")
+
+        // Bypass the protected writer only in the private test database. A stale
+        // Finder selection must still fail closed after an independent mutation.
+        let connection = await fixture.database.getConnection()
+        let pointer = try XCTUnwrap(connection)
+        XCTAssertEqual(sqlite3_exec(pointer, """
+            UPDATE audio_captures SET text = 'We kept the orignal wordings here.'
+            WHERE id = \(revision.id) AND transcription_pass = 3
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_changes(pointer), 1)
         XCTAssertThrowsError(try finder.select { _ in XCTFail("The spelling revision changed before Finder dispatch") })
         let playback = TranscriptAudioPlayback(coordinator: fixture.coordinator, surface: .live, isMuted: true)
         playback.toggle(request)

@@ -791,16 +791,6 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
     /// Convert PCM Int16 to Float32 for whisper.cpp
     private func convertToFloat32(_ audioData: Data) -> [Float] {
-        let int16Count = audioData.count / 2
-        var samples = [Float](repeating: 0, count: int16Count)
-
-        audioData.withUnsafeBytes { bufferPointer in
-            let int16Buffer = bufferPointer.bindMemory(to: Int16.self)
-            for i in 0..<int16Count {
-                samples[i] = Float(int16Buffer[i]) / 32768.0
-            }
-        }
-
-        return samples
+        SpeechPCM16.normalisedFloats(audioData)
     }
 }

@@ -6,6 +6,56 @@ final class AudioSpeechActivityPolicyTests: XCTestCase {
     private static let savedSampleRate = 16_000
     private static let savedSampleCount = 15 * savedSampleRate
 
+    func testWhisperPreparationKeepsEveryPCM16ValueIncludingAnUnalignedTail() {
+        let values = (0...Int(UInt16.max)).map { Int16(truncatingIfNeeded: $0) }
+        let expected = values.map { Float($0) / 32768 }
+        let data = values.withUnsafeBytes { Data($0) }
+        var shifted = Data([0])
+        shifted.append(data)
+        shifted.append(0xff)
+        for input in [data, shifted.dropFirst(), shifted.dropFirst().dropLast()] {
+            let actual = SpeechPCM16.normalisedFloats(input)
+            XCTAssertEqual(actual.count, values.count)
+            XCTAssertTrue(actual.elementsEqual(expected, by: { $0.bitPattern == $1.bitPattern }))
+        }
+        XCTAssertEqual(SpeechPCM16.normalisedFloats(Data()), [])
+        XCTAssertEqual(SpeechPCM16.normalisedFloats(Data([0xff])), [])
+    }
+
+    func testAcceleratedWindowsEqualTheScalarPolicyAtThresholdsAcrossTilesAndTails() {
+        func check(_ values: [Int16], rate: Int, channels: Int) {
+            var input = Data([123])
+            input.append(values.withUnsafeBytes { Data($0) })
+            input.append(0xff)
+            let result = AudioSpeechActivityPolicy.evaluate(input.dropFirst(), sampleRate: rate, channels: channels)
+            let perWindow = rate * channels / 4
+            var total = 0.0, peak = 0.0, active = 0
+            for start in stride(from: 0, to: values.count, by: perWindow) {
+                let window = values[start..<min(start + perWindow, values.count)]
+                let power = window.reduce(0.0) { sum, value in
+                    let scalar = Double(value) / 32768.0
+                    return sum + scalar * scalar
+                }
+                let rms = (power / Double(window.count)).squareRoot()
+                total += power
+                peak = max(peak, rms)
+                if rms >= 0.004 { active += window.count }
+            }
+            let global = (total / Double(values.count)).squareRoot()
+            XCTAssertEqual(result.fullBatchRMS.bitPattern, global.bitPattern)
+            XCTAssertEqual(result.activeWindowRMS.bitPattern, peak.bitPattern)
+            XCTAssertEqual(result.activeDuration, Double(active) / Double(rate) / Double(channels))
+            XCTAssertEqual(result.isProbablySilence, global < 0.003 && peak < 0.004)
+        }
+        for level: Int16 in [0, 98, -99, 131, -132, .min, .max] {
+            check(Array(repeating: level, count: 4_031), rate: 16_000, channels: 1)
+        }
+        let sweep = (0..<240_001).map { Int16(truncatingIfNeeded: $0 &* 277) }
+        check(sweep, rate: 16_000, channels: 1)
+        check(sweep, rate: 44_100, channels: 2)
+        check(sweep, rate: 48_000, channels: 1)
+    }
+
     func testAllowsQuietBatchWhenItContainsSpeechLikeActiveWindow() {
         let audio = Self.pcmWithBurst(
             duration: 30,

@@ -1423,6 +1423,76 @@ final class AudioProcessingFreshnessTests: XCTestCase {
             "The ninth permit must run the quiet recording it requested while older speech is still pending")
     }
 
+    func testRestartAfterLongGapFinishesPreviousSessionWhileOldestBacklogKeepsItsTurns() async throws {
+        try await verifyRestartOrder(now: Date())
+    }
+
+    func testRestartWithNativeAACFinishesPreviousSessionWhileOldestBacklogKeepsItsTurns() async throws {
+        let now = Date()
+        if fixtureExtension != "m4a" {
+            let audio = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
+                audioData: fixturePCM, timestamp: now.addingTimeInterval(-36 * 3_600), source: .microphone)
+            guard audio.filePath.hasSuffix(".m4a") else {
+                // Never copy recovery WAV bytes into files ending in .m4a.
+                return XCTFail("The native restart check requires the AAC encoder")
+            }
+            let url = root.appendingPathComponent(audio.filePath)
+            fixture = try Data(contentsOf: url)
+            fixtureDuration = try AudioFileDecoder.decodeToPCM(fileURL: url).duration
+            fixtureExtension = "m4a"
+        }
+        try await verifyRestartOrder(now: now)
+    }
+
+    private func verifyRestartOrder(now: Date) async throws {
+        let sessionStart = now.addingTimeInterval(-36 * 3_600)
+        // Apply the retained quiet hint to some copies of the same authored
+        // speech. The hint can be wrong and must never prevent transcription.
+        var sessionSpeech: [Int64] = []
+        var sessionQuiet: [Int64] = []
+        for offset in 0..<8 {
+            let start = sessionStart.addingTimeInterval(Double(offset * 10))
+            if offset.isMultiple(of: 2) {
+                sessionSpeech.append(try await seed(at: start))
+            } else {
+                sessionQuiet.append(try await seedQuiet(at: start))
+            }
+        }
+        let backlogStart = now.addingTimeInterval(-90 * 86_400)
+        var backlog: [Int64] = []
+        for offset in 0..<24 {
+            backlog.append(try await seedQuiet(at: backlogStart.addingTimeInterval(Double(offset * 15))))
+        }
+        let originals = try await queries.getUntranscribedBatches(limit: 100)
+        let sessionIDs = Set(sessionSpeech + sessionQuiet)
+        var previousPending = Set(originals.map(\.id))
+
+        let governor = FreshnessTestGovernor()
+        let service = FreshnessTestTranscriber()
+        _ = startAcknowledgedCapture(service: service, governor: governor)
+        // After eight attempts, the ninth permit checks the interrupted
+        // session. Turn 12 stays reserved for the oldest pending work.
+        let expected = Array(sessionSpeech.reversed()) + Array(backlog.prefix(4))
+            + Array(sessionQuiet.reversed().prefix(3)) + [backlog[4], sessionQuiet[0]]
+        for (index, id) in expected.enumerated() {
+            let turn = index + 1
+            await assertRequests(Array(repeating: .overdueTranscription, count: turn), from: governor)
+            await governor.grantOne()
+            await assertFirstPassRelease(turn, starts: turn, service: service, governor: governor)
+            let pending = try await pendingIDs()
+            let consumed = previousPending.subtracting(pending)
+            guard consumed == [id] else {
+                return XCTFail("Paced permit \(turn) removed pending IDs \(consumed) instead of \(id)")
+            }
+            previousPending = pending
+        }
+        XCTAssertEqual(previousPending, Set(backlog.dropFirst(5)))
+        for row in originals where sessionIDs.contains(row.id) {
+            let entries = try await queries.getContextBatchEntries(batchAudioPath: row.audioPath)
+            XCTAssertEqual(entries.map(\.transcriptStatus), ["transcribed"])
+        }
+    }
+
     func testQuietAdmissionCancelledDuringInitialisationRemainsOwed() async throws {
         let now = Date()
         let quiet = try await seedQuiet(at: now.addingTimeInterval(-10 * 60))

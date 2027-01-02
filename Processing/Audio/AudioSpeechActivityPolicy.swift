@@ -1,4 +1,38 @@
+import Accelerate
 import Foundation
+
+/// PCM16 from saved recordings and the native preview tap share one scale.
+/// An odd byte at the end is not a sample. Data slices need not be aligned.
+enum SpeechPCM16 {
+    static func withSamples<R>(_ pcm: Data, _ body: (UnsafeBufferPointer<Int16>) -> R) -> R {
+        let count = pcm.count / MemoryLayout<Int16>.stride
+        guard count > 0 else { return body(.init(start: nil, count: 0)) }
+        return pcm.withUnsafeBytes { bytes in
+            let complete = UnsafeRawBufferPointer(rebasing: bytes.prefix(count * MemoryLayout<Int16>.stride))
+            if Int(bitPattern: complete.baseAddress) % MemoryLayout<Int16>.alignment == 0 {
+                return body(complete.bindMemory(to: Int16.self))
+            }
+            return withUnsafeTemporaryAllocation(of: Int16.self, capacity: count) { aligned in
+                UnsafeMutableRawBufferPointer(aligned).copyMemory(from: complete)
+                return body(UnsafeBufferPointer(aligned))
+            }
+        }
+    }
+
+    static func normalisedFloats(_ pcm: Data) -> [Float] {
+        withSamples(pcm) { samples in
+            guard let source = samples.baseAddress, !samples.isEmpty else { return [] }
+            return Array(unsafeUninitializedCapacity: samples.count) { buffer, written in
+                let destination = buffer.baseAddress!
+                let count = vDSP_Length(samples.count)
+                var scale: Float = 1.0 / 32768.0
+                vDSP_vflt16(source, 1, destination, 1, count)
+                vDSP_vsmul(destination, 1, &scale, destination, 1, count)
+                written = samples.count
+            }
+        }
+    }
+}
 
 /// Cheap scheduling hint, never a permission to skip or discard a recording.
 /// Even a brief active window makes a quiet batch uncertain rather than silent.
@@ -56,21 +90,32 @@ public struct AudioSpeechActivityPolicy: Sendable {
         var sumSquares = 0.0
         // One scan, no per-window Data allocation. Include the partial tail so
         // a brief word at a batch boundary keeps its scheduling priority.
-        audioData.withUnsafeBytes { buffer in
-            let samples = buffer.bindMemory(to: Int16.self)
-            var offset = 0
-            while offset < int16Count {
-                let count = min(samplesPerWindow, int16Count - offset)
-                var windowSquares = 0.0
-                for index in offset..<(offset + count) {
-                    let normalized = Double(samples[index]) / 32768.0
-                    windowSquares += normalized * normalized
+        SpeechPCM16.withSamples(audioData) { samples in
+            guard let source = samples.baseAddress else { return }
+            let capacity = min(4096, samplesPerWindow, samples.count)
+            withUnsafeTemporaryAllocation(of: Double.self, capacity: capacity) { scratch in
+                let vector = scratch.baseAddress!
+                var offset = 0
+                while offset < int16Count {
+                    let count = min(samplesPerWindow, int16Count - offset)
+                    let end = offset + count
+                    var windowSquares = 0.0
+                    // Integer squares and their sum in each tile are exact in
+                    // Double. Rescale by 2^30 once, before applying RMS floors.
+                    while offset < end {
+                        let length = min(capacity, end - offset)
+                        vDSP_vflt16D(source + offset, 1, vector, 1, vDSP_Length(length))
+                        var sum = 0.0
+                        vDSP_svesqD(vector, 1, &sum, vDSP_Length(length))
+                        windowSquares += sum
+                        offset += length
+                    }
+                    windowSquares /= 1_073_741_824.0
+                    let rms = (windowSquares / Double(count)).squareRoot()
+                    maxRMS = max(maxRMS, rms)
+                    if rms >= activeWindowRMSFloor { activeSamples += count }
+                    sumSquares += windowSquares
                 }
-                let rms = (windowSquares / Double(count)).squareRoot()
-                maxRMS = max(maxRMS, rms)
-                if rms >= activeWindowRMSFloor { activeSamples += count }
-                sumSquares += windowSquares
-                offset += count
             }
         }
         return (maxRMS, Double(activeSamples) / Double(safeSampleRate) / Double(safeChannels),
@@ -94,8 +139,7 @@ extension AudioSpeechActivityPolicy {
         // one extra second, keeping the pitch analysis bounded for long imports.
         guard sampleRate == 16_000, channels == 1, data.count.isMultiple(of: 2),
               (12_800...512_000).contains(data.count), activity.activeWindowRMS >= 0.0004 else { return false }
-        return data.withUnsafeBytes { bytes in
-            let samples = bytes.bindMemory(to: Int16.self)
+        return SpeechPCM16.withSamples(data) { samples in
             // A syllable can straddle the 40 ms analysis grid. A second
             // alignment uses the same samples and thresholds, without
             // retaining audio or stitching across blocks or consent changes.

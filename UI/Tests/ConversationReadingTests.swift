@@ -872,6 +872,32 @@ final class ConversationReadingTests: XCTestCase {
         }
     }
 
+    func testSpellingRevisionPreservesOnlyTheCertifiedEndingOnAnExactSharedInput() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let original = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let opening = "Leave it there.", middle = "We spotted a passing swallow outside the cafe."
+        let tail = "We met the supervisor by the water."
+        let longer = "We met the supervisor by the wharf after lunch."
+        func revision(_ verified: Bool) throws -> Window {
+            try window(701, at: 0, text: [opening, middle, tail].joined(separator: " "),
+                excerpts: [20_000..<50_000, 70_000..<124_000, 199_900..<228_060], grant: grant,
+                lengths: [opening, middle, tail].map { $0.utf8.count }, spellingRevision: true, link: original,
+                verifiedEnding: verified)
+        }
+        for verified in [false, true] {
+            for shared in [false, true] {
+                let link = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: shared ? original.lastInputID : UUID())
+                let other = try window(702, at: 160_080, text: longer, excerpts: [199_900..<279_660],
+                                       grant: grant, lengths: [longer.utf8.count], link: link)
+                let shorter = try revision(verified)
+                let result = readWindows([other, shorter]).rows(live: [])
+                XCTAssertEqual(result.map(\.text), [longer, verified && shared ? opening + " " + middle : shorter.row.text])
+                XCTAssertEqual(result.map { $0.actionItem?.recording?.id }, [702, 701])
+                XCTAssertEqual(result.last?.earlierDraftReadings, verified && shared ? [tail] : [])
+            }
+        }
+    }
+
     func testEqualDecoderRangesNeedFreshPhysicalProofForASpellingRevision() throws {
         let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
         let unrelatedGrant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
@@ -2005,6 +2031,7 @@ final class ConversationReadingTests: XCTestCase {
                         savedEnvelope: Range<Int64>? = nil,
                         sentencePosition: ConversationAudioAnchor.SentencePosition? = nil,
                         spellingRevision: Bool = false, link: ConversationExcerptLink? = nil,
+                        verifiedEnding: Bool = false,
                         generation: UUID? = nil) throws -> Window {
         let clip = LiveAudioSampleIdentity(recordingGeneration: generation ?? source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: sampleCount, sampleRate: source.sampleRate,
@@ -2026,7 +2053,7 @@ final class ConversationReadingTests: XCTestCase {
         let anchor = try XCTUnwrap(ConversationAudioAnchor(storeID: storeID ?? store, source: track, identity: clip,
             samples: range, recognisedRanges: excerpts ?? timed.map { [$0] } ?? [], requiresExactPreviewRange: excerpts != nil,
             excerptGrant: grant, recognisedUTF8Lengths: lengths, savedSentenceEnvelope: savedEnvelope,
-            sentencePosition: position, excerptLink: link))
+            sentencePosition: position, excerptLink: link, permitsSpellingRevisionEndingLink: verifiedEnding))
         return (row, anchor)
     }
 

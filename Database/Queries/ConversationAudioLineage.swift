@@ -92,16 +92,18 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         fileprivate let originalID: Int64
         fileprivate let original: Excerpt
         fileprivate let corrected: Excerpt
+        fileprivate let internalReplacement: Bool
         fileprivate let startTime: Date
         fileprivate let endTime: Date
     }
 
-    package enum SpellingDisposition: Error { case linkedTail }
+    package enum SpellingDisposition: Error { case linkedOpening, linkedTail }
 
     private struct ReboundExcerpt {
         let id: Int64
         let proof: SpellingRevision
         let openingLink: ConversationExcerptLink?
+        let endingInputID: UUID?
     }
 
     private struct Recording {
@@ -524,11 +526,13 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                   item.manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
                   let excerpt = item.excerpt, excerpt.signature == signature,
                   let input = excerpt.link?.extendsInputID else { return false }
-            // Only the two original, still-live excerpts can use this join.
             // At most 128 registrations on this track, never a history scan.
             return pathsByTrack[batch.source]?.contains { path in
-                guard let prior = byPath[path], !prior.conflicted, prior.sentencePass == 0,
-                      prior.rawID != batch.id, let predecessor = prior.excerpt else { return false }
+                guard let prior = byPath[path], !prior.conflicted, prior.rawID != batch.id else { return false }
+                if prior.sentencePass == 3 {
+                    return Self.hasLinkedGrowth(from: prior, to: item, allowReboundEnding: true)
+                }
+                guard prior.sentencePass == 0, let predecessor = prior.excerpt else { return false }
                 return predecessor.link?.lastInputID == input && predecessor.grant == excerpt.grant
             } == true
         }
@@ -751,8 +755,46 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         return offset
     }
 
-    func prepareSpellingRevision(original: AudioTranscription, revised: String, storeID: UUID) -> SpellingRevision? {
-        guard let path = original.audioPath, let offset = Self.spellingInsertion(in: original.text, revised: revised),
+    /// Return the whole word so the caller can prove that one decoder fragment owns it.
+    static func spellingReplacementWord(in original: String, revised: String) -> Range<Int>? {
+        let count = original.utf8.count
+        guard count <= 4_096, revised.utf8.count == count, !original.utf8.contains(0) else { return nil }
+        let before = Array(original.utf8), after = Array(revised.utf8)
+        let first = zip(before, after).prefix { $0.0 == $0.1 }.count
+        guard first < count else { return nil }
+        let end = count - zip(before.reversed(), after.reversed()).prefix { $0.0 == $0.1 }.count
+        let changed = first..<end
+        func isLowercase(_ byte: UInt8) -> Bool { (97...122).contains(byte) }
+        func isWordByte(_ byte: UInt8) -> Bool {
+            // Treat compounds and contiguous non-ASCII bytes conservatively.
+            isLowercase(byte) || (65...90).contains(byte) || (48...57).contains(byte) ||
+                byte == 39 || byte == 45 || byte == 95 || byte >= 128
+        }
+        guard changed.count <= 2,
+              changed.allSatisfy({ before[$0] != after[$0] && isLowercase(before[$0]) && isLowercase(after[$0]) })
+        else { return nil }
+        var wordStart = first
+        while wordStart > 0, isWordByte(before[wordStart - 1]) { wordStart -= 1 }
+        var wordEnd = end
+        while wordEnd < count, isWordByte(before[wordEnd]) { wordEnd += 1 }
+        let word = wordStart..<wordEnd
+        guard word.count >= 6, first - wordStart >= 2, wordEnd - end >= 2,
+              before[word].allSatisfy(isLowercase), after[word].allSatisfy(isLowercase) else { return nil }
+        return word
+    }
+
+    func prepareSpellingRevision(original: AudioTranscription, revised: String, storeID: UUID,
+                                 internalReplacement: Bool = false) -> SpellingRevision? {
+        let requiredBytes: Range<Int>
+        if internalReplacement {
+            guard let word = Self.spellingReplacementWord(in: original.text, revised: revised) else { return nil }
+            requiredBytes = word
+        } else {
+            guard let offset = Self.spellingInsertion(in: original.text, revised: revised) else { return nil }
+            // The inserted letter and its neighbours must belong to one decoder fragment.
+            requiredBytes = (offset - 1)..<(offset + 2)
+        }
+        guard let path = original.audioPath,
               let recording = lock.withLock({ byPath[path] }), !recording.conflicted, recording.sentencePass == 0,
               recording.rawID == original.id, recording.manifest.nativeStoreID == storeID,
               recording.manifest.source == original.source, path.utf8.elementsEqual(recording.manifest.relativePath.utf8),
@@ -761,7 +803,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let before = Array(original.text.utf8)
         var lengths = excerpt.utf8Lengths
         var position = 0
-        var changed = false
+        var containedEdit = false
         for index in lengths.indices {
             if index > 0 {
                 guard position < before.count, before[position] == 32 else { return nil }
@@ -769,19 +811,17 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             }
             let end = position + lengths[index]
             guard end <= before.count, String(bytes: before[position..<end], encoding: .utf8) != nil else { return nil }
-            if (position..<end).contains(offset) {
-                // The inserted letter and its neighbours must belong to one decoder fragment.
-                guard position < offset, offset + 1 < end else { return nil }
-                lengths[index] += 1
-                changed = true
+            if position <= requiredBytes.lowerBound, requiredBytes.upperBound <= end {
+                if !internalReplacement { lengths[index] += 1 }
+                containedEdit = true
             }
             position = end
         }
-        guard changed, position == before.count else { return nil }
+        guard containedEdit, position == before.count else { return nil }
         let rebound = Excerpt(windows: excerpt.windows, utf8Lengths: lengths,
             text: revised, key: key, grant: excerpt.grant, link: nil)
         return SpellingRevision(manifest: recording.manifest, originalID: original.id, original: excerpt,
-            corrected: rebound, startTime: original.startTime, endTime: original.endTime)
+            corrected: rebound, internalReplacement: internalReplacement, startTime: original.startTime, endTime: original.endTime)
     }
 
     /// Join lineage verification to the fenced SQLite commit. Readers can see
@@ -793,33 +833,47 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                   recording.rawID == proof.originalID, recording.manifest == proof.manifest,
                   recording.excerpt == proof.original else { return false }
             let track = (pathsByTrack[proof.manifest.source] ?? []).lazy.compactMap { self.byPath[$0] }
-            // A corrected ending cannot supply an outgoing join. Keep the draft
-            // if that ending already shares an input with the next recording.
-            if proof.original.windows.count > 1,
-               proof.original.utf8Lengths.last != proof.corrected.utf8Lengths.last,
+            let openingUnchanged = proof.original.opening == proof.corrected.opening
+            let endingUnchanged = proof.original.ending == proof.corrected.ending
+            if proof.internalReplacement, let link = proof.original.link {
+                // Both input reservations can outlive the currently visible neighbours.
+                if !openingUnchanged, link.extendsInputID != nil { throw SpellingDisposition.linkedOpening }
+                if !endingUnchanged { throw SpellingDisposition.linkedTail }
+            }
+            // Preserve the insertion path's existing protection for a materialised outgoing join.
+            if !proof.internalReplacement, proof.original.windows.count > 1, !endingUnchanged,
                track.contains(where: { Self.hasLinkedGrowth(from: recording, to: $0, allowReboundOpening: true) }) {
                 throw SpellingDisposition.linkedTail
             }
-            // The insertion changes exactly one fragment's length. Equal first
-            // lengths prove that the original opening bytes and input survived.
-            let openingLink = proof.original.utf8Lengths.first == proof.corrected.utf8Lengths.first &&
-                track.filter({ Self.hasLinkedGrowth(from: $0, to: recording) }).count == 1 ? proof.original.link : nil
+            // An unchanged replacement opening retains its reservation even if its
+            // predecessor arrives after commit. Consumers still require the actual input pair.
+            let openingLink = openingUnchanged && (proof.internalReplacement ||
+                track.filter({ Self.hasLinkedGrowth(from: $0, to: recording) }).count == 1) ? proof.original.link : nil
+            let endingInputID = proof.internalReplacement && endingUnchanged ? proof.original.link?.lastInputID : nil
             guard try commit() else { return false }
-            byPath[path]?.reboundExcerpt = ReboundExcerpt(id: id, proof: proof, openingLink: openingLink)
+            byPath[path]?.reboundExcerpt = ReboundExcerpt(id: id, proof: proof, openingLink: openingLink,
+                                                        endingInputID: endingInputID)
             byPath[path]?.sentencePass = 3
             return true
         }
     }
 
-    private static func hasLinkedGrowth(from earlier: Recording, to later: Recording, allowReboundOpening: Bool = false) -> Bool {
+    private static func hasLinkedGrowth(from earlier: Recording, to later: Recording, allowReboundOpening: Bool = false,
+                                        allowReboundEnding: Bool = false) -> Bool {
         let a = earlier.identity, b = later.identity
-        guard !earlier.conflicted, !later.conflicted, earlier.sentencePass == 0,
+        guard !earlier.conflicted, !later.conflicted,
               earlier.rawID != later.rawID, earlier.manifest.nativeStoreID == later.manifest.nativeStoreID,
               earlier.manifest.source == later.manifest.source, a.recordingGeneration == b.recordingGeneration,
               a.continuityID == b.continuityID, a.sampleRate == b.sampleRate,
               a.approximateOrigin.timeIntervalSince1970 == b.approximateOrigin.timeIntervalSince1970,
-              a.startSample < b.startSample, let tail = earlier.excerpt,
-              let tailID = tail.link?.lastInputID, let short = tail.windows.last else { return false }
+              a.startSample < b.startSample else { return false }
+        let tail: (excerpt: Excerpt, inputID: UUID)
+        if earlier.sentencePass == 0, let draft = earlier.excerpt, let input = draft.link?.lastInputID {
+            tail = (draft, input)
+        } else if allowReboundEnding, earlier.sentencePass == 3, let revision = earlier.reboundExcerpt,
+                  let input = revision.endingInputID {
+            tail = (revision.proof.corrected, input)
+        } else { return false }
         let opening: (excerpt: Excerpt, link: ConversationExcerptLink)
         if later.sentencePass == 0, let draft = later.excerpt, let draftLink = draft.link {
             opening = (draft, draftLink)
@@ -827,8 +881,9 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                   let openingLink = revision.openingLink {
             opening = (revision.proof.corrected, openingLink)
         } else { return false }
-        guard tail.grant == opening.excerpt.grant, opening.link.extendsInputID == tailID,
-              opening.link.lastInputID != tailID, let long = opening.excerpt.windows.first else { return false }
+        guard tail.excerpt.grant == opening.excerpt.grant, opening.link.extendsInputID == tail.inputID,
+              opening.link.lastInputID != tail.inputID, let short = tail.excerpt.windows.last,
+              let long = opening.excerpt.windows.first else { return false }
         return short.lowerBound == long.lowerBound && short.upperBound < long.upperBound
     }
 
@@ -844,6 +899,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             var nativeUpdates: [Range<Int64>] = []
             var excerpt: Excerpt?
             var excerptLink: ConversationExcerptLink?
+            var permitsSpellingRevisionEndingLink = false
             var sentencePosition: ConversationAudioAnchor.SentencePosition = .unknown
             if row.isSpellingRevision {
                 guard let rebound = recording.reboundExcerpt, rebound.id == row.id, recording.sentencePass == 3,
@@ -857,6 +913,10 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                 recognised = rebound.proof.corrected.windows
                 excerpt = rebound.proof.corrected
                 excerptLink = rebound.openingLink
+                if let endingInputID = rebound.endingInputID {
+                    permitsSpellingRevisionEndingLink = true
+                    excerptLink = excerptLink ?? ConversationExcerptLink(lastInputID: endingInputID, extendsInputID: nil)
+                }
             } else if row.batchAudioPath == nil, row.id == recording.rawID, row.transcriptionPass == 1 {
                 if AudioPreparationMetadata.isWindowedExcerpt(row.qualityFlags),
                    let original = recording.excerpt,
@@ -890,7 +950,8 @@ public final class ConversationAudioLineage: @unchecked Sendable {
                                                     nativeUpdateRanges: nativeUpdates, requiresExactPreviewRange: excerpt != nil,
                                                     excerptGrant: excerpt?.grant,
                                                     recognisedUTF8Lengths: excerpt?.utf8Lengths ?? [],
-                                                    sentencePosition: sentencePosition, excerptLink: excerptLink)
+                                                    sentencePosition: sentencePosition, excerptLink: excerptLink,
+                                                    permitsSpellingRevisionEndingLink: permitsSpellingRevisionEndingLink)
         }
         return result
     }
