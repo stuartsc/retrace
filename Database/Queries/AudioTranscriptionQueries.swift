@@ -3800,6 +3800,11 @@ public actor AudioTranscriptionQueries {
         fileprivate var recoveryKey: RecoveryCatalogKey?
         fileprivate var olderCaptionSnapshot: Data? = nil
 
+        /// A queued context confirmation retains a key, never a path, sentence or audio.
+        package var confirmationPosition: ConfirmationPosition {
+            .init(row: rowID, start: start, end: end, pass: inputPass)
+        }
+
         package func matchesOlderCaptionSelection(_ recording: RefinementRecording) -> Bool {
             guard let olderCaptionSnapshot else { return !recording.isOlderMixedCaption }
             return recording.olderCaptionSnapshot == olderCaptionSnapshot &&
@@ -3847,6 +3852,17 @@ public actor AudioTranscriptionQueries {
         allowSavedFollowingContext && automaticReviewAdmission != nil && !automaticRecoveryOnly &&
             earlierReview == nil && BackgroundProcessingContext.permit != nil && !BackgroundProcessingContext.explicitRequest
     }
+
+    package struct ConfirmationPosition: Equatable, Sendable {
+        fileprivate let row: Int64
+        fileprivate let start: Int64
+        fileprivate let end: Int64
+        fileprivate let pass: Int
+    }
+
+    /// Restrict one read to an existing position. This is only a lookup hint.
+    /// The ordinary view, pass, privacy and original media checks still apply.
+    @TaskLocal package static var followingConfirmation: ConfirmationPosition?
 
     /// An exception for a single earlier, never-enrolled recording on a paired
     /// Mac. Keep the paired restriction in force, including the ban on legacy
@@ -4130,6 +4146,17 @@ public actor AudioTranscriptionQueries {
         let deadline = min(Self.reviewSelectionDeadline ?? maximum, maximum)
         guard ContinuousClock.now < deadline else { throw AudioContextReadError.budgetExceeded }
         let page: AutomaticRefinementSelection = try withContextReadDeadline(automaticRefinement: true, until: deadline) { expires in
+            if let position = Self.followingConfirmation {
+                guard Self.canCheckSavedFollowingContext, inputPass == 2, requireNearbyContext,
+                      includeReviewedFirstPass, cursor == nil, position.row > 0,
+                      Self.recoveryScope(scope, contains: position.start) else { return .exhausted }
+                let rechecked = try readRefinementSelection(inputPass: inputPass, scope: scope, cursor: nil,
+                    excluding: paths, requireNearbyContext: true, includeReviewedFirstPass: true,
+                    exactCandidateID: position.row)
+                guard case .candidate(let candidate) = rechecked,
+                      candidate.confirmationPosition == position else { return .exhausted }
+                return .candidate(candidate)
+            }
             if let earlier = Self.earlierReview {
                 // A permit may arrive long after selection. Revalidate the same
                 // row, date range and current flags through the normal privacy

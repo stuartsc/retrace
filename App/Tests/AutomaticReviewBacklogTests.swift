@@ -213,6 +213,125 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         try await checkSavedFollowingContext(reading: Self.expanded, independent: Self.expanded, replaceFile: true)
     }
 
+    func testMissedContextConfirmsSavedDraftWhenNewerMissedSpeechBecomesEligible() async throws {
+        let grant = ConsumableBackgroundGrant()
+        let fixture = try await makeRecoveryReviewFixture(paired: false, privacy: AudioPrivacyOutput(), scheduler: grant)
+        var priority = AudioReviewPriority()
+        let (target, _) = try await saveMissedFollowingPair(fixture, hoursAgo: 36, cue: Self.neighbour)
+        await fixture.model.returnConfidentReading(Self.expanded)
+
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        let proposed = try await fixture.reader.getRetainedFirstPassEntry(id: target.rawBatchID)
+        XCTAssertEqual(proposed?.text, Self.original)
+
+        let newerCue = "The workshop registration will resume after the afternoon break."
+        let (newer, _) = try await saveMissedFollowingPair(fixture, hoursAgo: 35, cue: newerCue)
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+
+        let confirmed = await fixture.model.calls
+        XCTAssertEqual(confirmed.map(\.prompt), [Self.neighbour, nil],
+            "A newer eligible row must not displace the independent reading of the first proposal")
+        let revised = try await fixture.queries.searchTranscriptions(query: "paper")
+        XCTAssertEqual(revised.map(\.audioPath), [target.relativePath])
+        XCTAssertEqual(revised.map(\.transcriptionPass), [3])
+        let untouched = try await fixture.reader.getRetainedFirstPassEntry(id: newer.rawBatchID)
+        XCTAssertEqual(untouched?.text, Self.original)
+
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.map(\.prompt), [Self.neighbour, nil, newerCue])
+        XCTAssertTrue(calls.allSatisfy(\.automaticallyAdmitted))
+    }
+
+    func testMissedContextRetainsUnpromptedTurnAfterTransientContextTimeout() async throws {
+        let grant = ConsumableBackgroundGrant()
+        let reads = PairedReviewRecordingReads(revokeOnFirstRead: false)
+        let fixture = try await makeRecoveryReviewFixture(paired: false, privacy: AudioPrivacyOutput(),
+            scheduler: grant, wrapReader: { PairedReviewRecordingReader(reader: $0, reads: reads) })
+        var priority = AudioReviewPriority()
+        let (target, _) = try await saveMissedFollowingPair(fixture, hoursAgo: 36, cue: Self.neighbour)
+        await fixture.model.returnConfidentReading(Self.expanded)
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        // Interrupt the exact context lookup, after selecting the original target.
+        await reads.beginContention()
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        let before = await fixture.model.calls
+        XCTAssertEqual(before.map(\.prompt), [Self.neighbour])
+        let used = await reads.endContention()
+        XCTAssertTrue(used)
+        _ = try await saveMissedFollowingPair(fixture, hoursAgo: 35,
+            cue: "The workshop registration will resume after the afternoon break.")
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.map(\.prompt), [Self.neighbour, nil])
+        let revised = try await fixture.queries.searchTranscriptions(query: "paper")
+        XCTAssertEqual(revised.map(\.audioPath), [target.relativePath])
+    }
+
+    func testMissedContextRepeatedlyChangedCueYieldsToOlderMissedSpeech() async throws {
+        let grant = ConsumableBackgroundGrant()
+        let fixture = try await makeRecoveryReviewFixture(paired: false, privacy: AudioPrivacyOutput(), scheduler: grant)
+        var priority = AudioReviewPriority()
+        let (target, following) = try await saveMissedFollowingPair(fixture, hoursAgo: 36, cue: Self.neighbour)
+        let olderCue = "The workshop registration will resume after the afternoon break."
+        let (older, _) = try await saveMissedFollowingPair(fixture, hoursAgo: 37, cue: olderCue)
+        let originalCueBytes = try Data(contentsOf: following.fileURL)
+        await fixture.model.returnConfidentReading(Self.expanded)
+
+        try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        let first = await fixture.model.calls
+        XCTAssertEqual(first.map(\.prompt), [Self.neighbour])
+        // Every later opportunity starts with the same registered bytes on a
+        // different inode. Each old proposal has therefore lost its file proof.
+        for _ in 0..<4 {
+            try originalCueBytes.write(to: following.fileURL, options: .atomic)
+            try await runMissedFollowingTurn(fixture, grant: grant, priority: &priority)
+        }
+
+        let calls = await fixture.model.calls
+        guard let olderIndex = calls.firstIndex(where: { $0.prompt == olderCue }) else {
+            return XCTFail("Repeated proposals over changed files must yield a missed-context opportunity")
+        }
+        XCTAssertLessThanOrEqual(olderIndex, 3)
+        XCTAssertTrue(calls.allSatisfy(\.automaticallyAdmitted))
+        let unchanged = try await fixture.reader.getRetainedFirstPassEntry(id: target.rawBatchID)
+        XCTAssertEqual(unchanged?.text, Self.original)
+        let revised = try await fixture.queries.searchTranscriptions(query: "paper")
+        XCTAssertFalse(revised.contains { $0.audioPath == target.relativePath })
+        XCTAssertEqual(revised.map(\.audioPath), [older.relativePath],
+            "The older recording can complete its own independent check while the changed cue never publishes")
+        XCTAssertEqual(try Data(contentsOf: following.fileURL), originalCueBytes)
+    }
+
+    private func saveMissedFollowingPair(_ fixture: RecoveryReviewFixture, hoursAgo: TimeInterval,
+                                         cue: String) async throws
+        -> (PersistedAudioBatchReceipt, PersistedAudioBatchReceipt) {
+        let target = try await saveReviewRecording(fixture, target: nil,
+            start: fixture.now.addingTimeInterval(-hoursAgo * 3_600), issue: nil, wording: Self.original)
+        let registered = try await fixture.markers.audioManifest(relativePath: target.relativePath)
+        let original = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: target.relativePath, inputPass: 1)
+        let marked = try await fixture.queries.markWordingReviewed(batchAudioPath: target.relativePath,
+            expected: XCTUnwrap(original), mediaIsCurrent: { true })
+        XCTAssertTrue(marked)
+        let following = try await saveReviewRecording(fixture, target: XCTUnwrap(registered),
+            start: target.startTimestamp.addingTimeInterval(20), issue: nil, wording: cue)
+        return (target, following)
+    }
+
+    private func runMissedFollowingTurn(_ fixture: RecoveryReviewFixture, grant: ConsumableBackgroundGrant,
+                                        priority: inout AudioReviewPriority) async throws {
+        fixture.clock.advance(60)
+        grant.grant()
+        await fixture.governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: fixture.now,
+            sampleUptime: fixture.clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+            oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+        let before = await fixture.model.calls.count
+        priority = try await runTurn(priority: priority, governor: fixture.governor, quality: fixture.quality,
+            context: fixture.context, now: fixture.now, authority: XCTUnwrap(fixture.owner.localReviewAuthority))
+        let after = await fixture.model.calls.count
+        XCTAssertLessThanOrEqual(after - before, 1, "One grant can submit at most one model read")
+    }
+
     func testStandaloneContextDoesNotReopenAnotherFileUnderLowPowerGrant() async throws {
         try await checkSavedFollowingContext(issue: .lowPower)
     }
@@ -2839,11 +2958,30 @@ private struct PairedReviewRecordingReader: AutomaticAudioReviewReading {
 
     func automaticRefinementContext(forBatchPath path: String, recording: AudioTranscriptionQueries.RefinementRecording)
         async throws -> AudioTranscriptionQueries.RefinementContext? {
-        try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
+        try await reads.checkContextRead()
+        return try await reader.automaticRefinementContext(forBatchPath: path, recording: recording)
     }
 }
 
 private actor PairedReviewRecordingReads {
+    private var failContext = false
+    private var didFailContext = false
+
+    // A lock can outlast a grant. The historical lane is allowed a
+    // second lookup in the same grant if no model has run yet.
+    func beginContention() { failContext = true }
+    func endContention() -> Bool {
+        failContext = false
+        return didFailContext
+    }
+
+    func checkContextRead() throws {
+        if failContext {
+            didFailContext = true
+            throw AudioContextReadError.budgetExceeded
+        }
+    }
+
     struct Entry: Sendable {
         let path: String
         let pass: Int
