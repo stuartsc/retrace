@@ -6,8 +6,25 @@ import Storage
 import XCTest
 
 final class PublicWindowAudioTests: XCTestCase {
-    private static let packSize = 3_235_934
-    private static let packSHA256 = "eeb03b89b2e9cf708135d98e12d0f0295005ea644403a86670ca74bfca0774eb"
+    private enum Pack {
+        case first, second
+        var size: Int { self == .first ? 3_235_934 : 3_693_962 }
+        var count: Int { self == .first ? 24 : 23 }
+        var digest: String {
+            switch self {
+            case .first: return "eeb03b89b2e9cf708135d98e12d0f0295005ea644403a86670ca74bfca0774eb"
+            case .second: return "75421b9c7b2d7172bd51ceff7d6d3fd483e7fc4d2bf2029f5d742f678eff1176"
+            }
+        }
+    }
+
+    // Measured from the additional public room replay, with an independent sample clock.
+    private static let secondRoom = [
+        0..<240_000, 160_000..<400_320, 320_320..<560_640, 480_640..<720_960,
+        640_960..<881_280, 801_280..<1_041_600, 961_600..<1_201_920,
+        1_121_920..<1_362_240, 1_282_240..<1_522_560, 1_442_560..<1_682_880,
+        1_602_880..<1_843_200, 1_763_200..<2_003_520, 1_923_520..<2_042_135
+    ]
     private static let sampleRate = 16_000
     private static let bytesPerFrame = 2
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
@@ -41,7 +58,7 @@ final class PublicWindowAudioTests: XCTestCase {
 
     private struct Receipt: Encodable {
         let version = 1
-        let packSHA256 = PublicWindowAudioTests.packSHA256
+        let packSHA256: String
         let sampleRate = PublicWindowAudioTests.sampleRate
         let channels = 1
         let pcmFormat = "s16le"
@@ -56,7 +73,11 @@ final class PublicWindowAudioTests: XCTestCase {
         try await exportPublicAAC(to: "RETRACE_PUBLIC_AAC_UTTERANCES", isolated: true)
     }
 
-    private func exportPublicAAC(to key: String, isolated: Bool) async throws {
+    func testExportSecondPublicAACWindows() async throws {
+        try await exportPublicAAC(to: "RETRACE_PUBLIC_AAC_SECOND_ROOM", isolated: false, source: .second)
+    }
+
+    private func exportPublicAAC(to key: String, isolated: Bool, source: Pack = .first) async throws {
         let env = ProcessInfo.processInfo.environment
         guard let exportPath = env[key] else {
             throw XCTSkip("Set \(key) to measure the AAC path on the pinned public speech pack")
@@ -71,7 +92,7 @@ final class PublicWindowAudioTests: XCTestCase {
         let parent = try Self.openDirectory(target.dropLast())
         defer { Darwin.close(parent) }
 
-        let clips = try Self.loadClips(in: parent, packName: packName)
+        let clips = try Self.loadClips(in: parent, packName: packName, source: source)
         guard mkdirat(parent, String(exportName), 0o700) == 0 else {
             throw Failure.fileOperation("create exclusive export directory", errno)
         }
@@ -79,11 +100,11 @@ final class PublicWindowAudioTests: XCTestCase {
         guard output >= 0 else { throw Failure.fileOperation("open export directory", errno) }
         defer { Darwin.close(output) }
 
-        let windows = try await Self.encodeWindows(clips: clips, output: output, isolated: isolated)
+        let windows = try await Self.encodeWindows(clips: clips, output: output, isolated: isolated, source: source)
         try Task.checkCancellation()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let receipt = try encoder.encode(Receipt(windows: windows))
+        let receipt = try encoder.encode(Receipt(packSHA256: source.digest, windows: windows))
         let stagedName = ".receipt-staged"
         try Self.write(receipt, named: stagedName, in: output)
         defer { _ = unlinkat(output, stagedName, 0) }
@@ -112,7 +133,7 @@ final class PublicWindowAudioTests: XCTestCase {
         return directory
     }
 
-    private static func loadClips(in parent: Int32, packName: Substring) throws -> [Data] {
+    private static func loadClips(in parent: Int32, packName: Substring, source: Pack) throws -> [Data] {
         let pack = openat(parent, String(packName), directoryFlags)
         guard pack >= 0 else { throw Failure.fileOperation("open public pack directory", errno) }
         defer { Darwin.close(pack) }
@@ -120,14 +141,14 @@ final class PublicWindowAudioTests: XCTestCase {
         guard pcm >= 0 else { throw Failure.fileOperation("open pinned public PCM", errno) }
         let file = FileHandle(fileDescriptor: pcm, closeOnDealloc: true)
         var info = stat()
-        guard fstat(pcm, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == Int64(packSize),
-              let data = try file.read(upToCount: packSize + 1), data.count == packSize,
-              digest(data) == packSHA256 else { throw Failure.invalidPack }
+        guard fstat(pcm, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == Int64(source.size),
+              let data = try file.read(upToCount: source.size + 1), data.count == source.size,
+              digest(data) == source.digest else { throw Failure.invalidPack }
 
-        // Match the public replay: 24 length-prefixed Int16 LE clips, with no reference text read.
+        // Match only this replay’s length-prefixed Int16 LE clips. Never load reference text here.
         var offset = 0
         var clips: [Data] = []
-        for _ in 0..<24 {
+        for _ in 0..<source.count {
             guard offset + 4 <= data.count else { throw Failure.invalidPack }
             let size = data.withUnsafeBytes {
                 Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) * bytesPerFrame
@@ -141,7 +162,7 @@ final class PublicWindowAudioTests: XCTestCase {
         return clips
     }
 
-    private static func encodeWindows(clips: [Data], output: Int32, isolated: Bool) async throws -> [Window] {
+    private static func encodeWindows(clips: [Data], output: Int32, isolated: Bool, source: Pack) async throws -> [Window] {
         let files = FileManager.default
         let scratch = files.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("retrace-public-aac-\(UUID().uuidString)", isDirectory: true)
@@ -163,10 +184,17 @@ final class PublicWindowAudioTests: XCTestCase {
             offset += clip.count / bytesPerFrame
             return start..<offset
         }
-        let cohorts = isolated ? [("utterance", utterances)] : [
-            ("adjacent", sharedWindows + [1_443_040..<1_672_319]),
-            ("room", sharedWindows + [1_443_040..<1_683_360, 1_603_360..<1_819_519])
-        ]
+        let cohorts: [(String, [Range<Int>])]
+        if isolated {
+            cohorts = [("utterance", utterances)]
+        } else if source == .second {
+            cohorts = [("room", secondRoom)]
+        } else {
+            cohorts = [
+                ("adjacent", sharedWindows + [1_443_040..<1_672_319]),
+                ("room", sharedWindows + [1_443_040..<1_683_360, 1_603_360..<1_819_519])
+            ]
+        }
 
         var windows: [Window] = []
         for (cohort, ranges) in cohorts {

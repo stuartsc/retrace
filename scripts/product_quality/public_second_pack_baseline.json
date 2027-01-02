@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "reference_set": "vctk-23",
+  "spacing": "room",
+  "pcm_sha256": "75421b9c7b2d7172bd51ceff7d6d3fd483e7fc4d2bf2029f5d742f678eff1176",
+  "reference_sha256": "693d6eb850959ce24fd936bdb7d3a205db9112a8629c36bd8fb418c9788a49a1",
+  "windows": [
+    [0, 240000],
+    [160000, 400320],
+    [320320, 560640],
+    [480640, 720960],
+    [640960, 881280],
+    [801280, 1041600],
+    [961600, 1201920],
+    [1121920, 1362240],
+    [1282240, 1522560],
+    [1442560, 1682880],
+    [1602880, 1843200],
+    [1763200, 2003520],
+    [1923520, 2042135]
+  ],
+  "draft": {
+    "candidate_words": 284,
+    "substitutions": 17,
+    "deletions": 5,
+    "insertions": 6,
+    "chosen": "787ffd7bfffffffcfbbfffffffbffffdf7ffff3f76ffffffffffd7ffffffffffffffbff",
+    "definite": "787ffd7bfffffffcfbbfffffffbffffdf7ffff3f76ffffffffffd7ffffffffffffffbff",
+    "possible": "787ffd7bfffffffcfbbfffffffbffffdf7ffff3f76ffffffffffd7ffffffffffffffbff"
+  }
+}

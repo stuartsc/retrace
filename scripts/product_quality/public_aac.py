@@ -24,6 +24,17 @@ RECEIPT_LIMIT = 32_000
 MEDIA_LIMIT = 2 * 1024 * 1024
 FRAME_BYTES = 2
 START_MS = 1_000
+# Actual first/last sample positions from the second pinned public room replay.
+# These differ from the 24-clip export. Never infer a missing final window.
+# Container timestamps vary on re-encode. Pin the ordered, independently
+# decoded public PCM from two native exports instead of those timestamps.
+SECOND_NATIVE_SHA256 = "268d71705f66f18386296a14a9c1c350cf2e9ecc79d3449060705b86a8c68745"
+SECOND_ROOM_WINDOWS = (
+    (0, 240_000), (160_000, 400_320), (320_320, 560_640), (480_640, 720_960),
+    (640_960, 881_280), (801_280, 1_041_600), (961_600, 1_201_920),
+    (1_121_920, 1_362_240), (1_282_240, 1_522_560), (1_442_560, 1_682_880),
+    (1_602_880, 1_843_200), (1_763_200, 2_003_520), (1_923_520, 2_042_135),
+)
 STORE_ID = "f77e3c9c-c27e-400a-9f7f-18950e74bc77"
 GENERATION_ID = "45ef0de7-e043-4c1e-937e-963c796d470b"
 CONTINUITY_IDS = {
@@ -60,18 +71,18 @@ def _read(root: Path, name: str, limit: int, digest: str, category: str) -> byte
         raise InputError(category) from None
 
 
-def _inventory(root: Path, receipt_sha256: str) -> dict:
+def _inventory(root: Path, receipt_sha256: str, pack_digest: str, geometry: dict) -> dict:
     require(stat.S_ISDIR(root.lstat().st_mode), "aac_receipt_directory")
     require(isinstance(receipt_sha256, str) and contract.HEX.fullmatch(receipt_sha256), "aac_receipt_digest")
     data = _read(root, "receipt.json", RECEIPT_LIMIT, receipt_sha256, "aac_receipt_digest")
     receipt = paced.fields(decode_json(data), {
         "version", "packSHA256", "sampleRate", "channels", "pcmFormat", "windows",
     })
-    require(paced.integer(receipt["version"]) == 1 and receipt["packSHA256"] == windows.PCM_SHA256
+    require(paced.integer(receipt["version"]) == 1 and receipt["packSHA256"] == pack_digest
             and paced.integer(receipt["sampleRate"]) == contract.RATE
             and paced.integer(receipt["channels"]) == 1 and receipt["pcmFormat"] == "s16le",
             "aac_receipt_pack")
-    expected = {(cohort, index): bounds for cohort, ranges in windows.WINDOWS.items()
+    expected = {(cohort, index): bounds for cohort, ranges in geometry.items()
                 for index, bounds in enumerate(ranges)}
     rows = receipt["windows"]
     require(isinstance(rows, list) and len(rows) == len(expected), "aac_receipt_coverage")
@@ -235,13 +246,30 @@ def load_aac(root: Path, receipt_sha256: str, ffmpeg: str, workdir: Path,
     is read-only. All staging owned by this loader is placed in a fresh private
     subdirectory of ``workdir`` and removed before returning.
     """
+    return _load_pinned(root, receipt_sha256, ffmpeg, workdir, guard, windows.PCM_SHA256, windows.WINDOWS)
+
+
+def load_second_aac(root: Path, receipt_sha256: str, ffmpeg: str, workdir: Path,
+                    guard: Callable[[], None]) -> tuple[PairedAAC, ...]:
+    """Load only the 23-clip room cohort, including its final single recording."""
+    return _load_pinned(root, receipt_sha256, ffmpeg, workdir, guard,
+                        paced.ADDITIONAL_PCM_SHA256, {"room": SECOND_ROOM_WINDOWS})["room"]
+
+
+def _load_pinned(root: Path, receipt_sha256: str, ffmpeg: str, workdir: Path,
+                 guard: Callable[[], None], pack_digest: str, geometry: dict) -> dict[str, tuple[PairedAAC, ...]]:
     private = workdir.lstat()
     require(stat.S_ISDIR(private.st_mode) and private.st_uid == os.getuid()
             and private.st_mode & 0o077 == 0, "aac_private_workdir")
     guard()
-    inventory = _inventory(root, receipt_sha256)
+    inventory = _inventory(root, receipt_sha256, pack_digest, geometry)
     with tempfile.TemporaryDirectory(prefix="public-aac-", dir=workdir) as directory:
         scratch = Path(directory)
         members = _stage_members(root, scratch, inventory, guard)
+        if pack_digest == paced.ADDITIONAL_PCM_SHA256:
+            native = hashlib.sha256()
+            for index in range(len(SECOND_ROOM_WINDOWS)):
+                native.update(members["room", index].native_pcm)
+            require(native.hexdigest() == SECOND_NATIVE_SHA256, "aac_second_native_digest")
         return {cohort: _paired(cohort, ranges, members, scratch, ffmpeg, guard)
-                for cohort, ranges in windows.WINDOWS.items()}
+                for cohort, ranges in geometry.items()}

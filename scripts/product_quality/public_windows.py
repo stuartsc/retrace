@@ -468,6 +468,7 @@ def compare_joins(inputs, decode, guard):
     from product_quality.word_join import Read as WorkerRead, assemble
 
     midpoint, captures, seconds = [], [], []
+    diagnostics = Counter()
     failures = 0
     for item in inputs:
         guard()
@@ -476,12 +477,15 @@ def compare_joins(inputs, decode, guard):
         seconds.append(time.monotonic() - started)
         start = item.job.start_sample
         plan = Read(start, start+item.job.sample_count, item.keep_start, item.keep_end)
-        middle, _ = observation(value, plan)
+        middle, counts = observation(value, plan)
+        diagnostics.update(counts)
         if middle is None:
             failures += 1
         else:
             midpoint.extend(middle)
         captures.append(WorkerRead(item.job, item.pcm, item.keep_start, item.keep_end, value))
+    audit = {"unscorable_reads": failures, "timing_diagnostics": dict(diagnostics)}
+    shared = {"calls_shared_with_midpoint": len(inputs), "inference_seconds": round(sum(seconds), 4)}
     # An unsupported join is a failed comparison. Never discard a difficult
     # window and silently score a shorter list as the candidate.
     guard()
@@ -492,8 +496,9 @@ def compare_joins(inputs, decode, guard):
         if str(error) not in ("unproven_word_join", "unproven_word_placement"):
             raise
         return {"pair_midpoint": None if failures else midpoint, "timed_join": None}, {
-            "pair_midpoint": {"unscorable_reads": failures},
-            "timed_join": {"accuracy_status": str(error), "calls_shared_with_midpoint": len(inputs)},
+            "pair_midpoint": audit,
+            "timed_join": {**shared, "accuracy_status": str(error),
+                           "join_seconds": round(time.monotonic() - started, 6)},
         }
     join_seconds = time.monotonic() - started
     _validate_word_mapping(proposal, inputs)
@@ -501,9 +506,8 @@ def compare_joins(inputs, decode, guard):
     words = [token for entry in proposal.words for token in tokens(entry.word.text)]
     require(len(words) <= MODEL_OUTPUT_WORD_LIMIT * len(inputs), "join_word_limit")
     return {"pair_midpoint": None if failures else midpoint, "timed_join": words}, {
-        "pair_midpoint": {"unscorable_reads": failures},
-        "timed_join": {"calls_shared_with_midpoint": len(inputs),
-                       "inference_seconds": round(sum(seconds), 4), "join_seconds": round(join_seconds, 6),
+        "pair_midpoint": audit,
+        "timed_join": {**shared, "join_seconds": round(join_seconds, 6),
                        "words_with_verified_source_ranges": len(proposal.words),
                        "disputed_edge_labels": proposal.disputed_edge_labels,
                        "uncertain_time_matches": proposal.uncertain_time_matches,

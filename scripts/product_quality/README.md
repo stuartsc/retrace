@@ -11,6 +11,12 @@ checks that the two processes used the same input and completed successfully.
 See the [timing eligibility rules](PACED.md#timing-of-the-live-preview) before
 using its controller latency figures.
 
+Compare the same saved words with independent model runs using the
+[first public recording set](PUBLIC_WINDOWS.md) and
+[second public recording set](PUBLIC_SECOND_PACK.md). These checks measure
+both errors and losses of previously correct words. A low error count
+alone cannot authorise a change to the saved transcript.
+
 ## 1. Inspect the laptop
 
 Run from the checkout root with Python 3.10 or later.

@@ -95,6 +95,52 @@ class PublicAAC(unittest.TestCase):
             pcm.extend(raw[2 * item.offset:2 * (item.offset + item.count)])
         write_wav(output, pcm)
 
+    def test_second_speech_pack_cannot_be_confused_with_the_first(self):
+        with patch.object(contract, "_decode_media") as decode:
+            with self.assertRaisesRegex(InputError, "aac_receipt_pack"):
+                public_aac.load_second_aac(self.source, self.pin(), "unused-ffmpeg", self.work, lambda: None)
+            self.receipt["packSHA256"] = public_aac.paced.ADDITIONAL_PCM_SHA256
+            with self.assertRaisesRegex(InputError, "aac_receipt_pack"):
+                public_aac.load_aac(self.source, self.pin(), "unused-ffmpeg", self.work, lambda: None)
+            with self.assertRaisesRegex(InputError, "aac_receipt_coverage"):
+                public_aac.load_second_aac(self.source, self.pin(), "unused-ffmpeg", self.work, lambda: None)
+            decode.assert_not_called()
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_second_room_all_thirteen_windows_with_five_second_overlap_and_final_singleton(self):
+        ranges = public_aac.SECOND_ROOM_WINDOWS
+        self.assertEqual((len(ranges), ranges[0], ranges[-1]), (13, (0, 240_000), (1_923_520, 2_042_135)))
+        self.assertTrue(all(a[1] - b[0] == 80_000 for a, b in zip(ranges, ranges[1:])))
+        rows = []
+        native = hashlib.sha256()
+        for index, (start, end) in enumerate(ranges):
+            name = f"room-{index:02}"
+            signal = struct.pack("<hh", 71 * index + 100, -800) * ((end - start) // 2)
+            if (end - start) % 2:
+                signal += struct.pack("<h", 500)
+            native.update(signal)
+            rows.append({"cohort": "room", "index": index, "startFrame": start, "endFrame": end,
+                         "pcm": self.artifact(name + ".pcm", signal), "media": self.artifact(name + ".m4a", signal)})
+        self.receipt.update(packSHA256=public_aac.paced.ADDITIONAL_PCM_SHA256, windows=rows)
+        with (patch.object(contract, "_decode_media", side_effect=self.fake_original) as original,
+              patch.object(contract, "decode_window", side_effect=self.fake_decode) as decode):
+            shifted = copy.deepcopy(self.receipt)
+            shifted["windows"][-1]["startFrame"] += 1
+            with self.assertRaisesRegex(InputError, "aac_receipt_window"):
+                public_aac.load_second_aac(self.source, self.pin(shifted), "unused-ffmpeg", self.work, lambda: None)
+            with self.assertRaisesRegex(InputError, "aac_second_native_digest"):
+                public_aac.load_second_aac(self.source, self.pin(), "unused-ffmpeg", self.work, lambda: None)
+            original.assert_not_called()
+            # A valid export can deliver receipt rows out of order.
+            self.receipt["windows"].reverse()
+            with patch.object(public_aac, "SECOND_NATIVE_SHA256", native.hexdigest()):
+                pairs = public_aac.load_second_aac(self.source, self.pin(), "unused-ffmpeg", self.work, lambda: None)
+        self.assertEqual((original.call_count, decode.call_count), (13, 7))
+        self.assertEqual(len(pairs[-1].job.media), 1)
+        self.assertEqual(sum(pair.keep_end - pair.keep_start for pair in pairs), 2_042_135)
+        self.assertTrue(all(a.keep_end == b.keep_start for a, b in zip(pairs, pairs[1:])))
+        self.assertEqual(list(self.work.iterdir()), [])
+
     def test_two_members_and_final_singleton_keep_the_absolute_sample_bounds(self):
         self.receipt["windows"].reverse()
         pin = self.pin()
