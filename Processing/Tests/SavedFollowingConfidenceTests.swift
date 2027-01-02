@@ -163,6 +163,98 @@ final class SavedFollowingConfidenceTests: XCTestCase {
         }
     }
 
+    func testUntimedDraftCanKeepExactGrammarAwayFromTheCorroboratedWord() throws {
+        let saved = "They were quite with our samples, which included invoices."
+        let heard = "They were quite careful with our samples, which included invoices."
+        let first = reading(heard, scores: [0: 0.88, 1: 0.84, 5: 0.88], baseScore: 0.99)
+        let second = reading(heard, scores: [0: 0.77, 1: 0.85, 5: 0.88, 7: 0.87],
+                             baseScore: 0.99, timingOffset: 0.02)
+        let a = try XCTUnwrap(prepared(first, saved: saved))
+        let b = try XCTUnwrap(prepared(second, saved: saved))
+        XCTAssertTrue(a.support.admitsIndependent(b.support, wordingMatches: true, untimedLiveDraft: true))
+        XCTAssertTrue(b.support.admitsIndependent(a.support, wordingMatches: true, untimedLiveDraft: true))
+        XCTAssertFalse(a.support.admitsIndependent(b.support, wordingMatches: true))
+        XCTAssertFalse(a.support.admitsIndependent(b.support, wordingMatches: false, untimedLiveDraft: true))
+
+        for i in 0...5 {
+            var moved = second.words
+            let prior = moved[i]
+            moved[i] = .init(word: prior.word, start: prior.start + 0.06,
+                             end: prior.end, confidence: prior.confidence)
+            let result = DetailedTranscriptionResult(text: heard, words: moved, language: "en")
+            let shifted = try XCTUnwrap(prepared(result, saved: saved))
+            XCTAssertFalse(a.support.admitsIndependent(shifted.support, wordingMatches: true,
+                                                      untimedLiveDraft: true), "shifted field \(i)")
+        }
+        for index in [1, 5] {
+            let low = reading(heard, scores: [0: 0.77, index: 0.79], baseScore: 0.99)
+            let weak = try XCTUnwrap(prepared(low, saved: saved))
+            XCTAssertFalse(a.support.admitsIndependent(weak.support, wordingMatches: true, untimedLiveDraft: true))
+        }
+    }
+
+    func testWeakAgreementCannotChangeFormattingOrExcuseANameOrCriticalWord() throws {
+        let original = "They were quite with our samples, which included invoices."
+        let proposal = "They were quite careful with our samples, which included invoices."
+        for change in ["Iris", "isn’t", "never", "twelve", "detailed", "may", "OUR"] {
+            let saved = original.replacingOccurrences(of: "our", with: change)
+            let proposed = proposal.replacingOccurrences(of: "our", with: change)
+            let support = prepared(reading(proposed, scores: [0: 0.88, 5: 0.87], baseScore: 0.99),
+                                   saved: saved)?.support
+            if let support {
+                XCTAssertFalse(support.admitsIndependent(support, wordingMatches: true, untimedLiveDraft: true), change)
+            }
+        }
+        for saved in [original.replacingOccurrences(of: "quite ", with: "quite  "),
+                      original.replacingOccurrences(of: "our ", with: "our\n"), " " + original, original + " "] {
+            if let a = prepared(reading(proposal, scores: [0: 0.80, 5: 0.85], baseScore: 0.99), saved: saved) {
+                XCTAssertFalse(a.support.admitsIndependent(a.support, wordingMatches: true, untimedLiveDraft: true))
+            }
+        }
+    }
+
+    func testAWeakTimeUnitCannotMasqueradeAsAnAuxiliaryVerb() throws {
+        let saved = "They were quite with our 9 am pickup."
+        let heard = "They were quite careful with our 9 am pickup."
+        let a = try XCTUnwrap(prepared(reading(heard, scores: [7: 0.85], baseScore: 0.99), saved: saved))
+        let b = try XCTUnwrap(prepared(reading(heard, scores: [7: 0.86], baseScore: 0.99), saved: saved))
+        XCTAssertFalse(a.support.admitsIndependent(b.support, wordingMatches: true, untimedLiveDraft: true))
+    }
+
+    func testAllHighConfidenceInteriorAdditionsAlsoRequireLocalTimingAgreement() {
+        for (saved, heard) in [
+            ("We checked the sealed container.", "We carefully checked the sealed container."),
+            ("The operator can hear the heater running.", "The operator can still hear the heater running."),
+            ("They were quite  with our samples which included invoices.",
+             "They were quite  careful with our samples which included invoices.")
+        ] {
+            let a = reading(heard, scores: [:], baseScore: 0.99)
+            let b = reading(heard, scores: [:], baseScore: 0.99, timingOffset: 0.02)
+            let later = reading(heard, scores: [:], baseScore: 0.99, timingOffset: 0.2)
+            XCTAssertTrue(confirms(a, b, saved: saved), saved)
+            XCTAssertFalse(confirms(a, later, saved: saved), saved)
+        }
+    }
+
+    func testDoNotBridgeAPauseEvenBeforeTheMinimumSentenceLength() {
+        let saved = "After a while we found our answer near the fountain."
+        let heard = "After a short while we found our answer near the fountain."
+        for pause in [2, 3] {
+            let candidate = reading(heard, scores: [6: 0.85], baseScore: 0.99, pauseBefore: pause)
+            XCTAssertNil(support(candidate, saved: saved, duration: 6))
+        }
+    }
+
+    func testStrongFollowingInsertionStillHasToAgreeOnTheLocalTime() throws {
+        let a = reading(scores: [:], baseScore: 0.99)
+        let b = reading(scores: [:], baseScore: 0.99, timingOffset: 0.20)
+        XCTAssertTrue(confirms(a, a))
+        XCTAssertFalse(confirms(a, b))
+        let displaced = try XCTUnwrap(support(b))
+        XCTAssertFalse(displaced.admitsIndependent(try XCTUnwrap(support(a)), wordingMatches: true,
+                                                  untimedLiveDraft: true))
+    }
+
     func testSharedWeakOpeningEvidenceCannotExcuseAnUncertainNameNumberOrNegation() throws {
         for word in ["Iris", "Never", "Twelve", "Someone", "WE", "IT", "iT", "i", "They"] {
             let saved = word + " were quite with the samples, which included invoices."

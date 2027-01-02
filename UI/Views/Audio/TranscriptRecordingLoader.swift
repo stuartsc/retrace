@@ -12,6 +12,8 @@ struct TranscriptRecordingPage: Sendable {
     var speakers: [CompanionSpeakerPresentation] = []
     var references: [V23TranscriptReference] = []
     var enrichmentNotice: String? = nil
+    /// The second read owns a separate observation opened before loading the recordings.
+    var enriched: (@Sendable () async throws -> TranscriptRecordingPage)? = nil
 }
 
 /// Describes saved rows on this page, never scheduler admission or a
@@ -71,6 +73,39 @@ enum TranscriptRecordingLoadError: Error { case unavailable }
 enum TranscriptRecordingLoader {
     static let windowSeconds: TimeInterval = 30 * 60
     static let maximumRows = 1_000
+    private static let maximumFirstPassRows = 500
+
+    /// Only originals that could replace a draft need native proof. Project the
+    /// same bounded set of speaker turns as the view before spending any reads.
+    static func replacementReferences(_ speakers: [CompanionSpeakerPresentation],
+                                      at timestamp: Date) -> [V23TranscriptReference] {
+        guard !speakers.isEmpty else { return [] }
+        let interval = DateInterval(start: timestamp.addingTimeInterval(-windowSeconds),
+                                    end: timestamp.addingTimeInterval(windowSeconds))
+        let projection = PreparedTranscriptProjection.make(recordings: [], speakers: speakers, interval: interval)
+        return projection.items.compactMap(\.original).filter {
+            ($0.hasDisplayedTurns || !$0.presentation.enhancement.enhancedText.isEmpty) &&
+                PreparedTranscriptProjection.coversOriginal($0.presentation)
+        }.flatMap { $0.presentation.firstPassReferences }
+    }
+
+    /// Selects potential joins before requesting current references from the native reader.
+    /// Only the reader can establish that the referenced store and row are still current.
+    static func firstPassRows(in rows: [AudioTranscription], matching references: [V23TranscriptReference]) -> [AudioTranscription] {
+        guard !references.isEmpty else { return [] }
+        let referencesByRowID = Dictionary(grouping: references, by: \.rowID)
+        var candidates: [AudioTranscription] = []
+        for row in rows {
+            guard let proofs = referencesByRowID[row.id], proofs.contains(where: { proof in
+                proof.source == row.source &&
+                    (try? CompanionTranscriptSnapshot.matchesFirstPass(proof, record: row, nativeStoreID: proof.nativeStoreID)) == true
+            }) else { continue }
+            candidates.append(row)
+            // The exact reference service accepts at most 500 rows per read.
+            if candidates.count == maximumFirstPassRows { break }
+        }
+        return candidates
+    }
 
     static func load(queries: AudioTranscriptionQueries, at timestamp: Date) async throws -> TranscriptRecordingPage {
         try Task.checkCancellation()

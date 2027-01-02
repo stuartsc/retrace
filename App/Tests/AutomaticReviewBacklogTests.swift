@@ -297,6 +297,19 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             expectedProjection: "We were quite careful with the samples, which included invoices.")
     }
 
+    func testLocalRepairAcrossTwoReadingsWithSoftUnchangedGrammarAfterRestart() async throws {
+        // Reproduce the confidence pattern measured after recording and
+        // decoding public speech, without relying on that particular text.
+        let repaired = "They were quite careful with our samples, which included invoices."
+        try await checkSavedFollowingContext(
+            reading: repaired, independent: repaired,
+            firstScores: [0: 0.88, 1: 0.84, 2: 0.98, 3: 0.99, 4: 0.99, 5: 0.88,
+                          6: 0.99, 7: 0.94, 8: 0.98, 9: 0.99],
+            independentScores: [0: 0.77, 1: 0.85, 2: 0.99, 3: 0.99, 4: 0.99, 5: 0.88,
+                                6: 0.99, 7: 0.87, 8: 0.98, 9: 0.99],
+            draft: "They were quite with our samples, which included invoices.", expectedProjection: repaired)
+    }
+
     func testUntimedDraftStaysIntactIfTheIndependentReadingIsWeak() async throws {
         try await checkSavedFollowingContext(
             reading: "We were quite careful with the samples which included invoices.",

@@ -102,14 +102,22 @@ public actor AudioContextualRefinementManager {
         return TranscriptRevisionQuality.admitsWeakFollowingSupport(validation.proposed[weakIndex], in: text)
     }
 
-    private static func followingInsertion(saved: String, proposed: [Substring], minimumSavedFields: Int) -> Int? {
-        let original = saved.split(whereSeparator: \.isWhitespace)
-        guard original.count >= minimumSavedFields, proposed.count == original.count + 1 else { return nil }
+    // Detect the edit structurally, before considering vocabulary or length.
+    // Neither a short recording nor a common word should skip time checks.
+    private static func interiorAddition(_ original: [Substring], _ proposed: [Substring]) -> Int? {
+        guard proposed.count == original.count + 1 else { return nil }
         let insertion = zip(original, proposed).prefix { $0.0.utf8.elementsEqual($0.1.utf8) }.count
         guard insertion > 0, insertion < original.count,
               zip(original.dropFirst(insertion), proposed.dropFirst(insertion + 1)).allSatisfy({
                   $0.0.utf8.elementsEqual($0.1.utf8)
-              }), TranscriptRevisionQuality.admitsPlainInsertion(proposed[insertion]),
+              }) else { return nil }
+        return insertion
+    }
+
+    private static func followingInsertion(saved: String, proposed: [Substring], minimumSavedFields: Int) -> Int? {
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        guard original.count >= minimumSavedFields, let insertion = interiorAddition(original, proposed),
+              TranscriptRevisionQuality.admitsPlainInsertion(proposed[insertion]),
               !original.contains(where: { followingWordKey($0) == String(proposed[insertion]) }) else { return nil }
         return insertion
     }
@@ -123,9 +131,9 @@ public actor AudioContextualRefinementManager {
         let weakFields: Set<Int>
         let locations: [Range<TimeInterval>]
 
-        // Optional timing evidence for an unchanged, distant grammatical
-        // opener. Retain no words in the in-memory confirmation.
-        let opener: Range<TimeInterval>?
+        // Optional times for unchanged grammatical words away from the
+        // edit. Never retain the words themselves in a pending comparison.
+        let unchangedGrammar: [Int: Range<TimeInterval>]
 
         func corroborates(_ other: Self, untimedLiveDraft: Bool) -> Bool {
             guard position == other.position, zip(locations, other.locations).allSatisfy({ a, b in
@@ -135,14 +143,18 @@ public actor AudioContextualRefinementManager {
             }) else { return false }
             let shared = weakFields.intersection(other.weakFields)
             if shared.isEmpty { return true }
-            // Both reads must place the same opener and the entire local
-            // edit at the same time. The stored opener is never re-timed.
-            guard untimedLiveDraft, shared == [0], let opener, let second = other.opener else { return false }
+            // No new word time can be assigned to an uncertain old word.
+            // The only exception keeps whole-recording playback and the
+            // precise bytes of every field present before this correction.
+            guard untimedLiveDraft, shared.count <= 3 else { return false }
             func aligned(_ a: Range<TimeInterval>, _ b: Range<TimeInterval>) -> Bool {
                 a.overlaps(b) && abs(a.lowerBound - b.lowerBound) <= 0.05 &&
                     abs(a.upperBound - b.upperBound) <= 0.05
             }
-            guard aligned(opener, second) else { return false }
+            for i in shared {
+                guard let a = unchangedGrammar[i], let b = other.unchangedGrammar[i], aligned(a, b)
+                else { return false }
+            }
             for (a, b) in zip(locations, other.locations) where !aligned(a, b) { return false }
             return true
         }
@@ -172,7 +184,7 @@ public actor AudioContextualRefinementManager {
         if let projected = projectFollowingComma(reading, saved: saved, validation: validation),
            let fields = validateSavedFollowing(projected, text: projected.text, duration: duration),
            let insertion = corroboratableFollowingInsertion(projected, saved: saved, text: projected.text,
-                                                              duration: duration, validation: fields) {
+                                                              duration: duration, validation: fields, projected: true) {
             // Even if every confidence is high, the exact other reading must
             // meet the joint timing and field-evidence checks.
             return .init(transcription: projected, support: .init(standard: false, insertion: insertion),
@@ -181,7 +193,11 @@ public actor AudioContextualRefinementManager {
         // A changed comma or other retained punctuation in a single-word
         // insertion must never fall back to the general high-score rule.
         guard !isFollowingInsertionWithChangedFields(saved: saved, proposed: validation.proposed) else { return nil }
-        let standard = reliableSavedFollowing(saved: saved, text: text, validation: validation)
+        // Two high scores alone do not prove that an interior insertion
+        // belongs at the same instant. Route these through joint timing even
+        // when every word would pass the ordinary confidence threshold.
+        let standard = interiorAddition(saved.split(whereSeparator: \.isWhitespace), validation.proposed) == nil
+            && reliableSavedFollowing(saved: saved, text: text, validation: validation)
         let insertion = corroboratableFollowingInsertion(reading, saved: saved, text: text, duration: duration,
                                                          validation: validation)
         guard standard || insertion != nil else { return nil }
@@ -260,15 +276,22 @@ public actor AudioContextualRefinementManager {
 
     private static func corroboratableFollowingInsertion(_ reading: DetailedTranscriptionResult, saved: String,
                                                           text: String, duration: TimeInterval,
-                                                          validation: FollowingFields) -> FollowingInsertion? {
+                                                          validation: FollowingFields,
+                                                          projected: Bool = false) -> FollowingInsertion? {
+        let fields = saved.split(whereSeparator: \.isWhitespace)
+        let proposed = validation.proposed
         guard duration.isFinite, saved.utf8.count <= 4_096, text.utf8.count <= 4_096, validation.exact,
               let lexicalMean = LocalAudioRefinementDecode.revisionConfidence(reading.words), lexicalMean >= 0.90,
               validation.scores.allSatisfy({ $0 >= 0.35 }),
-              let i = followingInsertion(saved: saved, proposed: validation.proposed, minimumSavedFields: 6),
-              TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(validation.proposed[i], in: text),
-              validation.proposed[i - 1].last.map({ !".!?。！？".contains($0) }) == true else { return nil }
+              let i = interiorAddition(fields, proposed),
+              proposed[i - 1].last.map({ !".!?。！？".contains($0) }) == true else { return nil }
         let anchors = (i - 1)...(i + 1)
         let weakFields = Set(validation.scores.indices.filter { validation.scores[$0] < 0.90 })
+        if projected || !weakFields.isEmpty {
+            guard followingInsertion(saved: saved, proposed: proposed, minimumSavedFields: 6) == i,
+                  TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(proposed[i], in: text)
+            else { return nil }
+        }
         guard weakFields.isDisjoint(with: anchors) else { return nil }
 
         // Use the same splits as the history writer. A quoted stop, long
@@ -276,6 +299,10 @@ public actor AudioContextualRefinementManager {
         // different sentence. An untimed fallback is never supporting evidence.
         let left = reading.words[i - 1]
         let right = reading.words[i + 1]
+        // The writer deliberately waits for a minimum sentence length.
+        // An edit still needs a local phrase before that minimum is reached.
+        let added = reading.words[i]
+        guard added.start - left.end <= 1.5, right.start - added.end <= 1.5 else { return nil }
         let segments = SentenceSegmenter.segment(words: reading.words, fullText: text,
             fallbackDuration: duration, wordTimingCoverage: reading.wordTimingCoverage)
         guard segments.contains(where: { !$0.words.isEmpty && $0.startTime <= left.start && $0.endTime >= right.end })
@@ -289,20 +316,34 @@ public actor AudioContextualRefinementManager {
         guard !before.isEmpty, !after.isEmpty,
               zip(original, original.dropFirst()).filter({ $0.0 == before && $0.1 == after }).count == 1 else { return nil }
 
-        // The first article or subject pronoun can be less certain in
-        // both readings even when every byte of it agrees with the saved
-        // draft. This never authorises adding an opener or editing one.
-        let opener: Range<TimeInterval>?
-        if i >= 3, weakFields.contains(0), validation.scores[0] >= 0.70,
-           anchors.allSatisfy({ validation.scores[$0] >= 0.95 }),
-           ["a", "A", "an", "An", "the", "The", "I", "we", "We", "you", "You",
-            "he", "He", "she", "She", "it", "It", "they", "They"]
-                .contains(String(validation.proposed[0])) {
-            opener = reading.words[0].start..<reading.words[0].end
-        } else { opener = nil }
+        // Inserting the new word must reproduce the observed sentence
+        // byte-for-byte, including spaces, punctuation and Unicode form.
+        let split = fields[i].startIndex
+        let expected = String(saved[..<split]) + String(proposed[i]) + " " + String(saved[split...])
+        guard expected.utf8.elementsEqual(text.utf8), saved.first?.isWhitespace == false,
+              saved.last?.isWhitespace == false else { return nil }
+        var grammar: [Int: Range<TimeInterval>] = [:]
+        if anchors.allSatisfy({ validation.scores[$0] >= 0.95 }) {
+            for field in weakFields {
+                let word = String(proposed[field])
+                if field == 0 {
+                    guard i >= 3, validation.scores[field] >= 0.70,
+                          ["a", "A", "an", "An", "the", "The", "I", "we", "We", "you", "You",
+                           "he", "He", "she", "She", "it", "It", "they", "They"].contains(word) else { continue }
+                } else {
+                    // Exact readings only. Never combine extra uncertainty
+                    // with a punctuation projection, or relax the threshold
+                    // for content, names, modals, negations or instructions.
+                    guard !projected, validation.scores[field] >= 0.80,
+                          ["a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+                           "my", "your", "his", "her", "its", "our", "their"].contains(word) else { continue }
+                }
+                grammar[field] = reading.words[field].start..<reading.words[field].end
+            }
+        }
         return .init(position: i, weakFields: weakFields, locations: anchors.map {
             reading.words[$0].start..<reading.words[$0].end
-        }, opener: opener)
+        }, unchangedGrammar: grammar)
     }
 
     // Throttling — more conservative than pass-2 since this is idle-only

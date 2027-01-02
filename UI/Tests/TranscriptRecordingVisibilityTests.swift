@@ -27,6 +27,103 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
                        saved.map(\.id))
     }
 
+    func testTimelinePanelOrdersNewestFirstAndIdentifiesOverlappingTracks() {
+        let earlier = timelineRow(1, from: -10, to: 5)
+        let mic = timelineRow(2, from: -2, to: 5)
+        let mac = timelineRow(3, from: -2, to: 5, source: .system)
+        let later = timelineRow(4, from: 8, to: 10)
+        let items = TranscriptPanelItem.make(recordings: [mic, later, mac, earlier], speakers: [], timestamp: base)
+        let ids = [later, mac, mic, earlier].map { PreparedTranscriptItem.recording($0).id }
+        XCTAssertEqual(items.map(\.id), ids)
+
+        let selection = TranscriptTimelineSelection(items: items, at: base)
+        XCTAssertEqual(selection.insertionIndex, 1)
+        XCTAssertEqual(selection.matchingIDs, Set(ids.dropFirst()))
+        XCTAssertEqual(selection.ranges, [TranscriptTimeRange(mic), TranscriptTimeRange(mac)])
+    }
+
+    func testTimelineCueSitsInChronologicalGapWithoutHighlightingAnAdjacentRecording() {
+        let older = timelineRow(1, from: -10, to: 0)
+        let newer = timelineRow(2, from: 2, to: 6)
+        let items = TranscriptPanelItem.make(recordings: [older, newer], speakers: [], timestamp: base)
+        let gap = TranscriptTimelineSelection(items: items, at: base)
+        XCTAssertEqual(gap.insertionIndex, 1)
+        XCTAssertTrue(gap.matchingIDs.isEmpty)
+        XCTAssertTrue(gap.ranges.isEmpty)
+        XCTAssertEqual(TranscriptTimelineSelection(items: items, at: base.addingTimeInterval(8)).insertionIndex, 0)
+        XCTAssertEqual(TranscriptTimelineSelection(items: items, at: base.addingTimeInterval(-12)).insertionIndex, 2)
+    }
+
+    func testCollapsedAmbientRowMatchesOnlyItsMembersAndRetainsBothTracks() {
+        let olderMic = timelineRow(1, from: -6, to: -4, text: "[typing]", path: nil)
+        let newerMic = timelineRow(2, from: 1, to: 4, text: "[typing]", path: nil)
+        let mac = timelineRow(3, from: 2, to: 5, source: .system, text: "[typing]", path: nil)
+        let items = TranscriptPanelItem.make(recordings: [newerMic, olderMic, mac], speakers: [], timestamp: base)
+        XCTAssertEqual(items.map(\.id), [mac, olderMic].map { PreparedTranscriptItem.recording($0).id })
+        XCTAssertTrue(TranscriptTimelineSelection(items: items, at: base).ranges.isEmpty)
+        let overlap = TranscriptTimelineSelection(items: items, at: base.addingTimeInterval(3))
+        XCTAssertEqual(overlap.matchingIDs, Set(items.map(\.id)))
+        XCTAssertEqual(overlap.ranges, [TranscriptTimeRange(newerMic), TranscriptTimeRange(mac)])
+    }
+
+    func testTimelineCueUsesPreparedSpeakerPassageAndIndependentMacAudio() throws {
+        let mic = timelineRow(1, from: -4, to: 4, text: "Stored microphone draft.")
+        let mac = timelineRow(2, from: -2, to: 5, source: .system)
+        let newer = timelineRow(3, from: 8, to: 9)
+        let store = UUID(), generation = UUID()
+        let identity = LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: UUID(), startSample: 0,
+            sampleCount: 128_000, sampleRate: 16_000, approximateOrigin: mic.startTime)
+        let reference = try CompanionTranscriptSnapshot.reference(for: mic, nativeStoreID: store)
+        let job = String(repeating: "a", count: 64), digest = String(repeating: "b", count: 64)
+        let turn = CompanionSpeakerTurn(start: 3, end: 5, text: mic.text, speakerID: job + ":cluster:0",
+            speakerLabel: "Speaker 1", speakerStatus: .unknown)
+        let presentation = CompanionSpeakerPresentation(jobID: job, nativeStoreID: store, firstPassText: mic.text,
+            enhancement: .init(sourceIdentity: identity, firstPassSHA256: digest, enhancedText: mic.text,
+                turns: [turn], automaticNamesCalibrated: false, modelFingerprint: digest), corrections: [],
+            firstPassReferences: [reference], turnReferences: [
+                .init(nativeStoreID: store, jobID: job, resultSHA256: digest, turnIndex: 0, correctionRevision: nil)])
+        let items = TranscriptPanelItem.make(recordings: [mic, mac, newer], speakers: [presentation], timestamp: base,
+            recordingReferences: [reference])
+        XCTAssertEqual(items.count, 4)
+        XCTAssertEqual(items.first?.id, PreparedTranscriptItem.recording(newer).id)
+        let selection = TranscriptTimelineSelection(items: items, at: base)
+        XCTAssertEqual(selection.insertionIndex, 1)
+        let anchor = try XCTUnwrap(items.dropFirst(selection.insertionIndex).first)
+        guard case .turn = anchor else { return XCTFail("Expected the cue by the covering speaker turn") }
+        XCTAssertEqual(selection.matchingIDs, Set(items.dropFirst().map(\.id)))
+        XCTAssertEqual(selection.ranges.map(\.source), [.microphone, .system])
+        XCTAssertTrue(selection.ranges[0].isApproximate)
+        XCTAssertEqual(selection.ranges[1], TranscriptTimeRange(mac))
+    }
+
+    func testTransitionToSentenceIDsAndExactSearchKeepScrollRequestsScoped() throws {
+        _ = NSApplication.shared
+        let pending = timelineRow(1, from: -10, to: 10)
+        let firstSentence = timelineRow(2, from: -10, to: 0, text: "First sentence.")
+        let currentSentence = timelineRow(3, from: 0, to: 10, text: "Second sentence.")
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in })
+        defer { controller.hide(); controller.window?.close() }
+        controller.show(transcriptions: [pending], timestamp: base)
+        let content = try XCTUnwrap(controller.window?.contentView as? FirstMouseHostingView<TranscriptContentView>)
+        let initialRequest = try XCTUnwrap(content.rootView.timelineScrollRequest)
+        XCTAssertEqual(TranscriptTimelineSelection(items: content.rootView.panelItems, at: base).matchingIDs,
+                       [PreparedTranscriptItem.recording(pending).id])
+
+        controller.show(transcriptions: [firstSentence, currentSentence], timestamp: base, bringToFront: false)
+        XCTAssertEqual(content.rootView.timelineScrollRequest, initialRequest, "Refresh does not request another scroll")
+        XCTAssertEqual(TranscriptTimelineSelection(items: content.rootView.panelItems, at: base).matchingIDs,
+                       [PreparedTranscriptItem.recording(currentSentence).id])
+
+        controller.showExactSearchResult(firstSentence)
+        XCTAssertNil(content.rootView.timelineScrollRequest)
+        XCTAssertEqual(content.rootView.transcriptions.map(\.id), [firstSentence.id])
+        controller.show(transcriptions: [firstSentence, currentSentence], timestamp: base)
+        let nextRequest = try XCTUnwrap(content.rootView.timelineScrollRequest)
+        XCTAssertNotEqual(nextRequest, initialRequest)
+        XCTAssertNil(playback.player)
+    }
+
     func testRecordingSummaryGroupsBySourceAndOriginalPath() throws {
         func row(_ id: Int64, path: String?, batchPath: String? = nil, source: AudioSource = .microphone,
                  text: String = "", status: String = "pending", flags: String? = nil) -> AudioTranscription {
@@ -74,6 +171,60 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
                        "Speaker and quality coverage is unconfirmed.")
         XCTAssertEqual(TranscriptPresentationPolicy.enrichmentNotice(hasCursor: true, isIncomplete: true),
                        "More speaker and quality entries are available to check.")
+    }
+
+    func testFirstPassReferenceCandidatesRequireExactSavedRevisionAndTrack() throws {
+        let store = UUID()
+        let unrelated = (1...500).map { timelineRow(Int64($0), from: 0, to: 3, text: "Other recording.") }
+        let match = timelineRow(501, from: 0, to: 3, text: "Original words.")
+        let edited = timelineRow(502, from: 0, to: 3, text: "Updated words.")
+        let original = timelineRow(502, from: 0, to: 3, text: "Original words.")
+        let mac = timelineRow(503, from: 0, to: 3, source: .system, text: "Original words.")
+        let mic = timelineRow(503, from: 0, to: 3, text: "Original words.")
+        let pending = timelineRow(504, from: 0, to: 3)
+        let laterPass = preparationRow(status: "transcribed", flags: nil, pass: 2)
+        let rows = unrelated + [match, edited, mac, pending, laterPass]
+        let matchingProof = try CompanionTranscriptSnapshot.recordingReference(for: match, nativeStoreID: store)
+        let proofs = try [original, mic, pending, laterPass].map {
+            try CompanionTranscriptSnapshot.recordingReference(for: $0, nativeStoreID: store)
+        }
+        XCTAssertTrue(TranscriptRecordingLoader.firstPassRows(in: rows, matching: []).isEmpty)
+        XCTAssertTrue(TranscriptRecordingLoader.firstPassRows(in: rows, matching: proofs).isEmpty)
+        XCTAssertEqual(TranscriptRecordingLoader.firstPassRows(in: rows, matching: proofs + [matchingProof, matchingProof]), [match])
+    }
+
+    func testPartialSpeakerCoverageDoesNotUseUpFirstPassReferenceBudget() throws {
+        let store = UUID(), generation = UUID(), continuity = UUID()
+        let rows = (1...501).map { timelineRow(Int64($0), from: 0, to: 3, text: "First pass.") }
+        let proofs = try rows.map { try CompanionTranscriptSnapshot.recordingReference(for: $0, nativeStoreID: store) }
+        func identity(_ count: Int64) -> LiveAudioSampleIdentity {
+            LiveAudioSampleIdentity(recordingGeneration: generation, continuityID: continuity, startSample: 0,
+                sampleCount: count, sampleRate: 16_000, approximateOrigin: base)
+        }
+        let digest = String(repeating: "a", count: 64)
+        func item(_ references: [V23TranscriptReference], duration: Int64, words: String) -> CompanionSpeakerPresentation {
+            .init(jobID: UUID().uuidString, nativeStoreID: store, firstPassText: "First pass.",
+                enhancement: .init(sourceIdentity: identity(duration), firstPassSHA256: digest,
+                    enhancedText: words, turns: [], automaticNamesCalibrated: false, modelFingerprint: digest),
+                corrections: [], firstPassSourceIdentity: identity(48_000), firstPassReferences: references)
+        }
+        let fragments = item(Array(proofs.prefix(500)), duration: 16_000, words: "Partial.")
+        let complete = item([proofs[500]], duration: 48_000, words: "Complete.")
+        let matches = TranscriptRecordingLoader.replacementReferences([fragments, complete], at: base)
+        XCTAssertEqual(matches, [proofs[500]])
+        XCTAssertEqual(TranscriptRecordingLoader.firstPassRows(in: rows, matching: matches), [rows[500]])
+        let noWords = item([proofs[0]], duration: 48_000, words: "")
+        XCTAssertTrue(TranscriptRecordingLoader.replacementReferences([noWords], at: base).isEmpty)
+    }
+
+    func testFirstPassReferenceCandidatesKeepPageOrderAndBoundTheRead() throws {
+        let store = UUID()
+        let rows = (1...501).reversed().map { timelineRow(Int64($0), from: 0, to: 3, text: "First pass.") }
+        let proofs = try rows.reversed().map {
+            try CompanionTranscriptSnapshot.recordingReference(for: $0, nativeStoreID: store)
+        }
+        let candidates = TranscriptRecordingLoader.firstPassRows(in: rows, matching: proofs)
+        XCTAssertEqual(candidates.map(\.id), Array(rows.prefix(500)).map(\.id))
     }
 
     func testIntactDraftShowsWhatWasCheckedWithoutPromotingItsRevision() throws {
@@ -468,6 +619,13 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         await failedRefresh.value
         XCTAssertNil(controller.refreshIfNeeded(now: now.addingTimeInterval(1)))
         XCTAssertNil(playback.player)
+    }
+
+    private func timelineRow(_ id: Int64, from: TimeInterval, to: TimeInterval, source: AudioSource = .microphone,
+                             text: String = "", path: String? = "audio/authored.m4a") -> AudioTranscription {
+        AudioTranscription(id: id, sessionID: nil, text: text, startTime: base.addingTimeInterval(from),
+            endTime: base.addingTimeInterval(to), source: source, confidence: nil, createdAt: base,
+            audioPath: path, transcriptStatus: text.isEmpty ? "pending" : "transcribed")
     }
 
     private func preparationRow(status: String, flags: String?, pass: Int = 1) -> AudioTranscription {

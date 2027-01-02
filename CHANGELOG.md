@@ -6,14 +6,15 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
-- Live can save words that arrive shortly after the original recording closes. The next recording continues while Retrace waits for the answer. Manual edits and completed text stay protected.
+- Open Audio Recordings at the selected time, including when several recordings overlap. Use **Jump to selected time** to get back after scrolling. Show a gap if the loaded recordings do not cover the selection.
+- Keep the audio panel open as saved words arrive. Show the original entries while speaker details load, then update the same view. A late update cannot replace a newer explicit selection.
+
+- Keep recording during Live speech. When a recording closes, the recorder waits up to a second for matching words. A final answer can still arrive over the next four seconds while background transcription is available. A newer transcript or a manual edit takes precedence.
 - Keep recent recordings moving when continuous Apple previews hold up the queue. A short, single-thread attempt yields to dictation, shared local preview and pressure. The older recording keeps its next turn when speech pauses.
-- Recover a missed interior word when two independent readings of the same audio agree on the wording and position. Keep whole-recording playback when the original draft had no word times.
+- Allow a missing word inside a sentence only when the two readings agree on its wording and position. Preserve the surrounding saved text and use whole-recording playback for drafts without word times.
 - Check older recovery recordings that missed their next review. Track why a draft was unavailable without logging its text.
 
 - When the Mac recognises new speech on either permitted audio track, give Live priority over a Dashboard refresh and interruptible saved recordings. Corrections to the same words leave background work alone.
-
-- Keep the microphone or Mac audio draft when speech recognition is still reading the last part of a saved recording. Wait up to one second for the matching result before falling back to background transcription.
 
 - Dashboard refresh starts with recent recordings that still need words. You can stop it, and it yields to new speech or dictation. Earlier recordings keep their own place in background processing.
 - Audio Recordings shows how many loaded recordings have words, how many are awaiting text and how many may be quiet. All originals remain available.
