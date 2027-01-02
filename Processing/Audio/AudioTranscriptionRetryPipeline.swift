@@ -18,6 +18,8 @@ public struct AudioTranscriptionDecision: Sendable {
 public enum AudioTranscriptionProfile: Sendable, Equatable {
     /// Fast, user-facing pass. Raw audio remains on disk for exhaustive repair.
     case liveFirstPass
+    /// One language-detecting, timed reading for recently saved audio still without words.
+    case dashboardFirstPass
     /// The previous bounded enhancement sequence, admitted independently after
     /// an uncertain first pass. Also preserves legacy immediate fallback behavior.
     case deferredFirstPassRepair
@@ -46,7 +48,8 @@ public enum AudioTranscriptionRetryPipeline {
             channels: channels
         )
 
-        let retained = profile == .liveFirstPass ? nil : retainedFirstPass
+        let singleFirstPass = profile == .liveFirstPass || profile == .dashboardFirstPass
+        let retained = singleFirstPass ? nil : retainedFirstPass
         var bestDecision = retained.map { transcription in
             let assessment = AudioTranscriptQualityPolicy.assess(
                 text: transcription.text, language: transcription.language, activity: activity)
@@ -68,7 +71,7 @@ public enum AudioTranscriptionRetryPipeline {
                 audioData, sampleRate: sampleRate, channels: channels, activity: activity)
         let attemptPlan = quietRetry ? AttemptPlan(variants: [.quietVoice])
             : attemptPlan(for: profile, hasRetainedFirstPass: retained != nil && !requiresRawComparison)
-        let requestedWordLevel = profile != .exhaustiveRepair ? false : wordLevel
+        let requestedWordLevel = (profile == .exhaustiveRepair || profile == .dashboardFirstPass) && wordLevel
         // Context helps offline repair, but it can make quiet live batches echo the
         // previous transcript and feed that hallucination into every later batch.
         let effectiveInitialPrompt = profile != .exhaustiveRepair ? nil : initialPrompt
@@ -83,7 +86,7 @@ public enum AudioTranscriptionRetryPipeline {
             // the raw variant into four language calls merely because it exists.
             let hints: [AudioTranscriptionLanguageHint]
             if variant == .raw, requiresRawComparison { hints = [.english] }
-            else if profile == .exhaustiveRepair && variant == .raw { hints = [.auto] }
+            else if variant == .raw, profile == .exhaustiveRepair || profile == .dashboardFirstPass { hints = [.auto] }
             else { hints = languageHints(for: bestDecision, continueAfterTranscribed: shouldKeepSearching, profile: profile) }
             guard !hints.isEmpty else { break }
 
@@ -109,14 +112,14 @@ public enum AudioTranscriptionRetryPipeline {
                     language: transcription.language,
                     activity: activity
                 )
-                if profile == .liveFirstPass, !assessment.shouldStoreText, activity.isBackgroundNoiseLevel,
+                if singleFirstPass, !assessment.shouldStoreText, activity.isBackgroundNoiseLevel,
                    AudioSpeechActivityPolicy.hasQuietVoicePattern(
                        audioData, sampleRate: sampleRate, channels: channels, activity: activity) {
                     // Voicing is a reason to check the audio once, never evidence of words.
                     assessment = AudioTranscriptQualityAssessment(
                         status: .needsReview, flags: ["empty_text", AudioPreparationMetadata.faintVoiceFlag],
                         shouldStoreText: false, shouldRetryWithEnhancement: true)
-                } else if profile == .liveFirstPass, assessment.status == .needsReview, !assessment.shouldStoreText,
+                } else if singleFirstPass, assessment.status == .needsReview, !assessment.shouldStoreText,
                           activity.isBackgroundNoiseLevel {
                     assessment = AudioTranscriptQualityAssessment(
                         status: .probableSilence,
@@ -179,7 +182,7 @@ public enum AudioTranscriptionRetryPipeline {
 
     private static func attemptPlan(for profile: AudioTranscriptionProfile, hasRetainedFirstPass: Bool) -> AttemptPlan {
         switch profile {
-        case .liveFirstPass:
+        case .liveFirstPass, .dashboardFirstPass:
             // One admitted first pass must not expand into repeated native
             // inference. Retain its text/status and original audio; enhancement
             // belongs to a separately admitted repair lane.

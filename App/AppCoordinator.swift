@@ -524,11 +524,12 @@ public actor AppCoordinator {
         public let totalSentencesAffected: Int
     }
 
-    /// A bounded explicit request still shares native admission with live work.
+    /// The dashboard first fills in current speech, then gives nearby drafts a brief review.
     public func triggerRefinementNow() async -> RefinementRunStatus {
         do {
-            return try await services.manualAudioWork.run(preserveCompletedResultOnCancellation: true) { [self] in
-                await performRefinementNow()
+            return try await services.manualAudioWork.run(preserveCompletedResultOnCancellation: true,
+                                                          dashboardGovernor: services.backgroundProcessing) { [self] in
+                await refreshRecentTranscripts()
             }
         } catch ManualAudioWorkError.busy {
             return .init(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
@@ -537,6 +538,25 @@ public actor AppCoordinator {
             return .init(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
                          totalSentencesAffected: 0, interrupted: true)
         }
+    }
+
+    private func refreshRecentTranscripts() async -> RefinementRunStatus {
+        let now = Date()
+        let backfill = await services.audioBackfill?.processRecentSpeechBatches(now: now)
+        let reviews = await ManualTranscriptReviews(quality: services.audioRefinement,
+            context: services.audioContextualRefinement,
+            recentSince: now.addingTimeInterval(-Self.recentSpeechWindow),
+            qualityLimit: 2, contextLimit: 1, recentOnly: true)
+        if !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
+           (backfill?.deferredCount ?? 0) == 0 {
+            // Old recovery receipts have a separate maintenance owner. Never
+            // register history as a side effect of checking recent speech.
+            await reviews.runTurns(upTo: 3)
+        }
+        let result = await reviews.result(backfill: backfill)
+        Log.info("[AppCoordinator] Dashboard transcript refresh: \(result.reviewAttempted) attempted, " +
+            "\(result.failed) failed, \(result.deferred) deferred", category: .app)
+        return result
     }
 
     private func performRefinementNow() async -> RefinementRunStatus {

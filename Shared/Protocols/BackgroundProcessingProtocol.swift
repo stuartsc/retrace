@@ -6,6 +6,8 @@ public enum BackgroundProcessingKind: String, Sendable {
     case ambientSpeech, ambientSilence, freshOCR, historicalOCR, refinement, indexing, localSummary
     /// One verified local recording, never a bulk refinement pass.
     case localAudioRefinement
+    /// One explicit check of recent speech. Live recognition can reclaim the slot.
+    case dashboardRefresh
 
     /// Fresh capture preparation has a latency budget, not an inactivity requirement.
     public var isFreshAudio: Bool { self == .livePreview || self == .freshTranscription }

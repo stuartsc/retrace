@@ -3320,13 +3320,25 @@ public actor AudioTranscriptionQueries {
     /// backlog is excluded, so it never blocks repair admission.
     public func getSpeechPendingBatch(now: Date = Date(), excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
         if let fresh = try getFreshPendingBatch(now: now, excluding: ids) { return fresh }
+        return try getRecentSpeechPendingBatch(now: now, excluding: ids, missingTextOnly: false)
+    }
+
+    /// Dashboard refresh starts with the latest raw recording that still has no text.
+    /// A pending Live excerpt already has words and stays with its existing owner.
+    public func getNewestSpeechPendingBatchWithoutText(now: Date, excluding ids: [Int64]) throws -> UntranscribedBatch? {
+        try getRecentSpeechPendingBatch(now: now, excluding: ids, missingTextOnly: true)
+    }
+
+    private func getRecentSpeechPendingBatch(now: Date, excluding ids: [Int64],
+                                             missingTextOnly: Bool) throws -> UntranscribedBatch? {
         let lower = now.addingTimeInterval(-24 * 60 * 60).timeIntervalSince1970 * 1_000
         let upper = now.timeIntervalSince1970 * 1_000
         guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
             throw DatabaseError.queryExecutionFailed("Speech audio selection requires a representable clock")
         }
         return try selectAutomaticBatch(status: "pending", newestFirst: true,
-            timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true, excluding: ids)
+            timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true,
+            missingTextOnly: missingTextOnly, excluding: ids)
     }
 
     /// New first-pass recordings get a recent lane without changing manual backfill order.
@@ -3364,6 +3376,7 @@ public actor AudioTranscriptionQueries {
     private func selectAutomaticBatch(status: String, newestFirst: Bool,
                                      timeRange: (lower: Int64, upper: Int64)? = nil,
                                      excludeLowEnergy: Bool = false,
+                                     missingTextOnly: Bool = false,
                                      after: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      matching id: Int64? = nil,
@@ -3377,6 +3390,7 @@ public actor AudioTranscriptionQueries {
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
+            \(missingTextOnly ? "AND text = ''" : "")
             \(after == nil ? "" : "AND start_time >= ? AND (start_time > ? OR id > ?)")
             \(before == nil ? "" : "AND start_time <= ? AND (start_time < ? OR id < ?)")
             \(id == nil ? "" : "AND id = ?")

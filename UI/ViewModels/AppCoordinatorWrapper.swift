@@ -82,25 +82,60 @@ public class AppCoordinatorWrapper: ObservableObject {
 
     // MARK: - Manual Refinement Trigger
 
-    @Published public private(set) var isRefining = false
-    @Published public private(set) var lastRefinementMessage: String?
+    enum RefinementState: Equatable {
+        case ready(String?)
+        case running
+        case stopping
+
+        var buttonText: String? {
+            switch self {
+            case .ready(let result): return result
+            case .running: return "Stop"
+            case .stopping: return "Stopping…"
+            }
+        }
+
+        var controlLabel: String {
+            switch self {
+            case .ready: return "Check recent speech"
+            case .running: return "Stop checking recent speech"
+            case .stopping: return "Stopping transcript check"
+            }
+        }
+
+        var canActivate: Bool { self != .stopping }
+    }
+
+    @Published private(set) var refinementState: RefinementState = .ready(nil)
+    private var refinementTask: Task<Void, Never>?
     private var refinementMessageDismissal: Task<Void, Never>?
 
-    /// Manually trigger the refinement pipeline (backfill → pass-2 → pass-3)
-    public func refineNow() async {
-        guard !isRefining else { return }
+    func refineNow() {
+        guard case .ready = refinementState else { return }
         refinementMessageDismissal?.cancel()
-        isRefining = true
-        lastRefinementMessage = "Checking transcripts…"
+        refinementMessageDismissal = nil
+        refinementState = .running
 
-        let status = await coordinator.triggerRefinementNow()
-        lastRefinementMessage = Self.refinementMessage(for: status)
-        isRefining = false
+        refinementTask = Task { @MainActor [weak self, coordinator] in
+            let status = await coordinator.triggerRefinementNow()
+            self?.finishRefinement(status)
+        }
+    }
+
+    func stopRefinement() {
+        guard refinementState == .running else { return }
+        refinementState = .stopping
+        refinementTask?.cancel()
+    }
+
+    private func finishRefinement(_ status: AppCoordinator.RefinementRunStatus) {
+        refinementTask = nil
+        refinementState = .ready(Self.refinementMessage(for: status))
 
         refinementMessageDismissal = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5), clock: .continuous)
             guard !Task.isCancelled else { return }
-            self?.lastRefinementMessage = nil
+            self?.refinementState = .ready(nil)
             self?.refinementMessageDismissal = nil
         }
     }
@@ -121,6 +156,7 @@ public class AppCoordinatorWrapper: ObservableObject {
     }
 
     deinit {
+        refinementTask?.cancel()
         refinementMessageDismissal?.cancel()
     }
 

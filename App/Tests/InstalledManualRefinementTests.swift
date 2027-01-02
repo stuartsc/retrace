@@ -35,8 +35,28 @@ final class InstalledManualRefinementTests: XCTestCase {
         XCTAssertEqual(empty.retained, 0)
     }
 
+    func testLiveSpeechInterruptsDashboardBeforeAnyMoreRecordingsAreClaimed() async throws {
+        let fixture = try await makeFixture()
+        _ = try await fixture.seed(at: fixture.start.addingTimeInterval(-30), seconds: 2)
+        let task = Task { await fixture.coordinator.triggerRefinementNow() }
+        await fulfillment(of: [fixture.entered], timeout: 5)
+        await fixture.governor.livePreviewSpeechWindowArrived()
+        let held = await fixture.governor.snapshot()
+        XCTAssertEqual(held.activeKind, .dashboardRefresh)
+        await fixture.gate.release()
+        let result = await task.value
+        XCTAssertEqual(result.backfillProcessed, 0)
+        XCTAssertEqual(result.deferred, 1)
+        XCTAssertTrue(result.interrupted)
+        let pending = try await fixture.queries.getUntranscribedBatchCount()
+        XCTAssertEqual(pending, 2)
+        let calls = await fixture.service.calls
+        XCTAssertEqual(calls.count, 1)
+    }
+
     func testCallerCancellationJoinsNativeWorkAndPreservesPendingRecording() async throws {
         let fixture = try await makeFixture()
+        let older = try await fixture.seed(at: fixture.start.addingTimeInterval(-30), seconds: 2)
         let returned = ManualRefinementFlag()
         let task = Task {
             let result = await fixture.coordinator.triggerRefinementNow()
@@ -54,14 +74,88 @@ final class InstalledManualRefinementTests: XCTestCase {
         XCTAssertEqual(result.reviewAttempted, 1)
         XCTAssertEqual(result.deferred, 1)
         XCTAssertTrue(result.interrupted)
-        try await assertPending(fixture)
+        let pending = try await fixture.queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(Set(pending.map(\.audioPath)), [fixture.audioPath, older.path])
+        try await assertNoPublishedText(fixture)
     }
 
-    func testRecentQualityAndContextReviewsRetainSavedWordsBeforeHistoricalBackfill() async throws {
+    func testDashboardRefreshStartsNewestSpeechAndLeavesQuietAndHistoricalAudioPending() async throws {
+        let fixture = try await makeFixture()
+        let olderSpeech = try await fixture.seed(at: fixture.start.addingTimeInterval(-30), seconds: 2)
+        let third = try await fixture.seed(at: fixture.start.addingTimeInterval(-180), seconds: 3)
+        let fourth = try await fixture.seed(at: fixture.start.addingTimeInterval(-240))
+        let quiet = try await fixture.seed(at: fixture.start.addingTimeInterval(10), quiet: true)
+        let excerpt = try await fixture.seed(at: fixture.start.addingTimeInterval(14))
+        try await fixture.queries.updateBatchOutcome(id: excerpt.id, text: Self.neighbour,
+            transcriptStatus: "pending", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.windowedExcerpt)
+        let historical = try await fixture.seed(at: fixture.start.addingTimeInterval(-55 * 86_400))
+        try await fixture.queries.updateBatchOutcome(id: historical.id, text: Self.original,
+            transcriptStatus: "needs_repair", detectedLanguage: "en", audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.firstPassRepairPending)
+
+        let task = Task { await fixture.coordinator.triggerRefinementNow() }
+        await fulfillment(of: [fixture.entered], timeout: 5)
+        await fixture.gate.release()
+        let result = await task.value
+
+        XCTAssertEqual(result.backfillProcessed, 3)
+        XCTAssertEqual(result.reviewAttempted, 3)
+        let calls = await fixture.service.calls
+        XCTAssertEqual(calls.count, 3, "Each new recording gets one reading on refresh")
+        let languageHints = await fixture.service.languageHints
+        XCTAssertEqual(languageHints, ["auto", "auto", "auto"])
+        let timingsRequested = await fixture.service.timingsRequested
+        XCTAssertEqual(timingsRequested, [true, true, true])
+        let inputSizes = await fixture.service.inputSizes
+        let expectedSizes = try [fixture.audioPath, olderSpeech.path, third.path].map { path in
+            try AudioFileDecoder.decodeToPCM(fileURL: fixture.root.appendingPathComponent(path)).data.count
+        }
+        XCTAssertEqual(inputSizes, expectedSizes, "The latest recording gets the first reading")
+        let saved = try await fixture.queries.searchTranscriptions(query: "Cedar")
+        XCTAssertEqual(Set(saved.compactMap(\.batchAudioPath)), [fixture.audioPath, olderSpeech.path, third.path])
+        let pending = try await fixture.queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(Set(pending.map(\.id)), [historical.id, fourth.id, quiet.id, excerpt.id])
+        let original = try await fixture.queries.getRetainedFirstPassEntry(id: historical.id)
+        XCTAssertEqual(original?.text, Self.original)
+        XCTAssertEqual(original?.transcriptStatus, "needs_repair")
+        let pendingExcerpt = try await fixture.queries.getRetainedFirstPassEntry(id: excerpt.id)
+        XCTAssertEqual(pendingExcerpt?.text, Self.neighbour)
+    }
+
+    func testDashboardRefreshQueuesAnUncertainRecordingForLaterRepairAfterOneReading() async throws {
+        let fixture = try await makeFixture(emptyFirstPass: true)
+        let task = Task { await fixture.coordinator.triggerRefinementNow() }
+        await fulfillment(of: [fixture.entered], timeout: 5)
+        await fixture.gate.release()
+        let result = await task.value
+
+        XCTAssertEqual(result.reviewAttempted, 1)
+        XCTAssertEqual(result.backfillProcessed, 0)
+        XCTAssertEqual(result.failed, 0)
+        let calls = await fixture.service.calls
+        XCTAssertEqual(calls.count, 1)
+        let pending = try await fixture.queries.getNewestRepairBatch(recentAt: Date())
+        XCTAssertEqual(pending?.audioPath, fixture.audioPath)
+        XCTAssertEqual(pending?.retainedFirstPass?.text, "")
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: fixture.audioURL)
+        XCTAssertFalse(decoded.data.isEmpty)
+    }
+
+    func testRecentQualityAndContextReviewsRetainSavedWordsAfterFirstPass() async throws {
         let fixture = try await makeFixture(installReviews: true)
         let originalID = try XCTUnwrap(fixture.reviewedRecordingID)
         let task = Task { await fixture.coordinator.triggerRefinementNow() }
         await fulfillment(of: [fixture.entered], timeout: 5)
+        let callsBeforeFirstPass = await fixture.reviewModel.calls
+        XCTAssertTrue(callsBeforeFirstPass.isEmpty)
+
+        let concurrent = await fixture.coordinator.triggerRefinementNow()
+        XCTAssertEqual(concurrent.reviewAttempted, 0)
+        XCTAssertEqual(concurrent.deferred, 1)
+
+        await fixture.gate.release()
+        let result = await task.value
 
         let reviewed = try await fixture.queries.searchTranscriptions(query: "invoices")
         let calls = await fixture.reviewModel.calls
@@ -79,17 +173,11 @@ final class InstalledManualRefinementTests: XCTestCase {
         XCTAssertEqual(TranscriptPreparation.revision(saved)?.provisional, true)
         XCTAssertEqual(calls, [nil, Self.neighbour])
 
-        let concurrent = await fixture.coordinator.triggerRefinementNow()
-        XCTAssertEqual(concurrent.reviewAttempted, 0)
-        XCTAssertEqual(concurrent.deferred, 1)
-
-        await fixture.gate.release()
-        let result = await task.value
         XCTAssertEqual(result.backfillProcessed, 1)
         XCTAssertEqual(result.pass2Refined, 0)
         XCTAssertEqual(result.pass3Refined, 0)
-        XCTAssertEqual(result.reviewAttempted, 4)
-        XCTAssertEqual(result.retained, 3)
+        XCTAssertEqual(result.reviewAttempted, 3)
+        XCTAssertEqual(result.retained, 2)
         XCTAssertEqual(result.totalSentencesAffected, 1)
         XCTAssertEqual(result.failed, 0)
         XCTAssertEqual(result.deferred, 0)
@@ -231,12 +319,14 @@ final class InstalledManualRefinementTests: XCTestCase {
                                     file: StaticString = #filePath, line: UInt = #line) async throws {
         let fixture = try await makeFixture(installReviews: true, legacyReview: (pass, media))
         let originals = try await fixture.queries.searchTranscriptions(query: "invoices")
-        let result = await fixture.coordinator.triggerRefinementNow()
+        let dashboard = await fixture.coordinator.triggerRefinementNow()
+        XCTAssertEqual(dashboard.reviewAttempted, 0, file: file, line: line)
+        XCTAssertEqual(dashboard.failed, 0, file: file, line: line)
+        let result = await fixture.coordinator.repairAudioHistory(from: fixture.start,
+            to: fixture.start.addingTimeInterval(120))
         let calls = await fixture.reviewModel.calls
         let reviewed = try await fixture.queries.searchTranscriptions(query: "invoices")
-        XCTAssertEqual(result.reviewAttempted, 1, file: file, line: line)
-        XCTAssertEqual(result.retained, expectedPrompt.count, file: file, line: line)
-        XCTAssertEqual(result.failed, expectedPrompt.isEmpty ? 1 : 0, file: file, line: line)
+        XCTAssertEqual(result.totalSentencesAffected, 0, file: file, line: line)
         XCTAssertEqual(calls, expectedPrompt, file: file, line: line)
         XCTAssertEqual(reviewed.map(\.id), originals.map(\.id), file: file, line: line)
         XCTAssertEqual(reviewed.map(\.text), [Self.original], file: file, line: line)
@@ -256,10 +346,26 @@ final class InstalledManualRefinementTests: XCTestCase {
         let entered: XCTestExpectation
         let cancelled: XCTestExpectation
         let audioURL: URL
+        let audioPath: String
+        let root: URL
+        let start: Date
+        let writer: AudioSegmentWriter
+        let pcm: Data
+
+        func seed(at time: Date, seconds: Int = 1, quiet: Bool = false) async throws -> (id: Int64, path: String) {
+            let samples = quiet ? Data(count: pcm.count * seconds) : (0..<seconds).reduce(into: Data()) { data, _ in
+                data.append(pcm)
+            }
+            let saved = try await writer.writeFullBatch(audioData: samples, sampleRate: 16_000,
+                channels: 1, timestamp: time, source: .system)
+            let id = try await queries.insertRawBatch(startTime: time, endTime: time.addingTimeInterval(Double(seconds)),
+                source: .system, audioPath: saved.filePath, audioSize: saved.fileSize, deferForLowEnergy: quiet)
+            return (id, saved.filePath)
+        }
     }
 
     private func makeFixture(installReviews: Bool = false, qualityReader: AutomaticAudioReviewReader? = nil,
-                             failBackfillRead: Bool = false,
+                             failBackfillRead: Bool = false, emptyFirstPass: Bool = false,
                              legacyReview: (inputPass: Int, media: LegacyReviewMedia)? = nil) async throws -> Fixture {
         let services = ServiceContainer(inMemory: true)
         let database = await services.database
@@ -274,7 +380,9 @@ final class InstalledManualRefinementTests: XCTestCase {
             Int16(sin(2 * Double.pi * 220 * Double(index) / 16_000) * 1_000)
         }
         let pcm = samples.withUnsafeBytes { Data($0) }
-        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let start = legacyReview == nil
+            ? Date().addingTimeInterval(installReviews ? -3_600 : -30)
+            : Date(timeIntervalSince1970: 1_700_000_000)
         let (path, size) = try await writer.writeFullBatch(audioData: pcm, sampleRate: 16_000,
             channels: 1, timestamp: start, source: .system)
         _ = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(1),
@@ -283,7 +391,7 @@ final class InstalledManualRefinementTests: XCTestCase {
         // Only cancellation tests wait for this independently owned expectation.
         let cancelled = XCTestExpectation(description: "native inference cancellation requested")
         let gate = ManualRefinementGate(entered: { entered.fulfill() }, cancelled: { cancelled.fulfill() })
-        let service = ManualRefinementTranscriber(gate: gate)
+        let service = ManualRefinementTranscriber(gate: gate, empty: emptyFirstPass)
         let governor = await services.backgroundProcessing
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let backfill = AudioBackfillManager(
@@ -381,14 +489,13 @@ final class InstalledManualRefinementTests: XCTestCase {
         }
         return Fixture(coordinator: coordinator, governor: governor, queries: queries, service: service,
             reviewModel: reviewModel, reviewedRecordingID: reviewedRecordingID,
-            gate: gate, entered: entered, cancelled: cancelled, audioURL: root.appendingPathComponent(path))
+            gate: gate, entered: entered, cancelled: cancelled, audioURL: root.appendingPathComponent(path),
+            audioPath: path, root: root, start: start, writer: writer, pcm: pcm)
     }
 
-    private func assertPending(_ fixture: Fixture) async throws {
-        let pending = try await fixture.queries.getUntranscribedBatchCount()
-        XCTAssertEqual(pending, 1)
-        let rows = try await fixture.queries.getTranscriptions(from: Date(timeIntervalSince1970: 1_699_999_999),
-            to: Date(timeIntervalSince1970: 1_700_000_002))
+    private func assertNoPublishedText(_ fixture: Fixture) async throws {
+        let rows = try await fixture.queries.getTranscriptions(from: fixture.start.addingTimeInterval(-1),
+            to: fixture.start.addingTimeInterval(2))
         XCTAssertTrue(rows.isEmpty, "Cancelled inference cannot publish text")
         let decoded = try AudioFileDecoder.decodeToPCM(fileURL: fixture.audioURL)
         XCTAssertGreaterThan(decoded.duration, 0.9)
@@ -432,8 +539,12 @@ private actor ManualRefinementGate {
 
 private actor ManualRefinementTranscriber: TranscriptionProtocol {
     let gate: ManualRefinementGate?
+    let empty: Bool
     private(set) var calls: [String?] = []
-    init(gate: ManualRefinementGate? = nil) { self.gate = gate }
+    private(set) var inputSizes: [Int] = []
+    private(set) var languageHints: [String?] = []
+    private(set) var timingsRequested: [Bool] = []
+    init(gate: ManualRefinementGate? = nil, empty: Bool = false) { self.gate = gate; self.empty = empty }
     func initialize() {}
     func cleanup() {}
     func transcribe(_ data: Data) async throws -> TranscriptionResult {
@@ -441,13 +552,22 @@ private actor ManualRefinementTranscriber: TranscriptionProtocol {
         return TranscriptionResult(text: result.text, language: result.language, duration: result.duration)
     }
     func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?) async throws -> DetailedTranscriptionResult {
+        try await transcribeWithTimestamps(data, wordLevel: wordLevel, initialPrompt: initialPrompt, languageHint: nil)
+    }
+    func transcribeWithTimestamps(_ data: Data, wordLevel: Bool, initialPrompt: String?,
+                                  languageHint: String?) async throws -> DetailedTranscriptionResult {
         calls.append(initialPrompt)
+        inputSizes.append(data.count)
+        languageHints.append(languageHint)
+        timingsRequested.append(wordLevel)
         await gate?.hold()
         let duration = Double(data.count) / 32_000
+        if empty { return DetailedTranscriptionResult(text: "", words: [], language: "en", duration: duration) }
         let words = ["Cedar", "meeting", "requires", "approval", "tomorrow."]
-        return DetailedTranscriptionResult(text: words.joined(separator: " "), words: words.enumerated().map { index, word in
+        let timings = wordLevel ? words.enumerated().map { index, word in
             TranscriptionWord(word: word, start: Double(index) * duration / Double(words.count),
                 end: Double(index + 1) * duration / Double(words.count), confidence: 0.98)
-        }, language: "en", duration: duration)
+        } : []
+        return DetailedTranscriptionResult(text: words.joined(separator: " "), words: timings, language: "en", duration: duration)
     }
 }

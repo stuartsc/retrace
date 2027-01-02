@@ -1,5 +1,6 @@
 import Foundation
 import Processing
+import Shared
 
 /// Accumulates one explicit run across the same review lanes used by the
 /// automatic scheduler. Rejecting a duplicate prompt advances the scan
@@ -34,27 +35,34 @@ actor ManualTranscriptReviews {
     private let quality: AudioRefinementManager?
     private let context: AudioContextualRefinementManager?
     private let recentSince: Date
+    private let recentOnly: Bool
     private var qualityPass: Pass
     private var contextPass: Pass
     private var pausedLanes: Set<AudioReviewPriority.Lane> = []
     private var priority = AudioReviewPriority()
+    private var yielded = false
 
     init(quality: AudioRefinementManager?, context: AudioContextualRefinementManager?,
-         recentSince: Date, qualityLimit: Int, contextLimit: Int) {
+         recentSince: Date, qualityLimit: Int, contextLimit: Int, recentOnly: Bool = false) {
         self.quality = quality
         self.context = context
         self.recentSince = recentSince
+        self.recentOnly = recentOnly
         qualityPass = Pass(limit: qualityLimit)
         contextPass = Pass(limit: contextLimit)
+    }
+
+    private var interrupted: Bool {
+        Task.isCancelled || (recentOnly && BackgroundProcessingContext.permit?.cancellation.isCancelled == true)
     }
 
     func runTurns(upTo turnLimit: Int) async {
         var nextPriority = priority
         for _ in 0..<turnLimit {
-            guard !Task.isCancelled else { break }
+            guard !interrupted, !yielded else { break }
             let attempted = qualityPass.attempted + contextPass.attempted
             let screened = contextPass.skipped
-            await nextPriority.runTurn { lane in await self.attempt(lane) }
+            await nextPriority.runTurn(recentOnly: recentOnly) { lane in await self.attempt(lane) }
             if qualityPass.attempted + contextPass.attempted == attempted,
                contextPass.skipped == screened { break }
         }
@@ -62,9 +70,9 @@ actor ManualTranscriptReviews {
     }
 
     private func attempt(_ lane: AudioReviewPriority.Lane) async -> Bool {
-        guard !pausedLanes.contains(lane) else { return false }
         let (since, before) = lane.bounds(recentSince: recentSince)
         let recent = before == nil
+        guard !interrupted, !pausedLanes.contains(lane), !yielded, !recentOnly || recent else { return false }
         let attempted: Int
         let deferred: Int
         switch lane {
@@ -91,6 +99,7 @@ actor ManualTranscriptReviews {
             // three age ranges in a single turn.
             if attempted == 0, result.skippedCount > 0, deferred == 0 { return true }
         }
+        if recentOnly && deferred > 0 { yielded = true }
         // An unavailable selection can retry on the next explicit request.
         if attempted == 0 && deferred > 0 { pausedLanes.insert(lane) }
         return attempted > 0
@@ -107,7 +116,7 @@ actor ManualTranscriptReviews {
             failed: qualityPass.failed + contextPass.failed + (backfill?.failedCount ?? 0),
             deferred: qualityPass.deferred + contextPass.deferred + (backfill?.deferredCount ?? 0),
             skipped: qualityPass.skipped + contextPass.skipped + (backfill?.silenceCount ?? 0),
-            interrupted: Task.isCancelled
+            interrupted: interrupted
         )
     }
 }

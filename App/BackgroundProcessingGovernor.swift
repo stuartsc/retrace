@@ -130,6 +130,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     // saved work after a pause, including when the audio source has stopped sending packets.
     static let liveSpeechQuietSeconds: TimeInterval = 2.4
     private var savedAudioMayResumeAt: TimeInterval = 0
+    // Keep the short gap between voice detection and preview admission clear
+    // even if Process now allows other saved work during that interval.
+    private var dashboardMayResumeAt: TimeInterval = 0
     private var nextConversationOverlapAdmission: TimeInterval = 0
     private var nextLocalRefinementAdmission: TimeInterval = 0
     // New saved speech normally gets the model back within 15 s. When that
@@ -267,7 +270,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         guard !closed else { throw CancellationError() }
         let explicitRequest = BackgroundProcessingContext.explicitRequest
         finishExpiredScheduledWindowIfIdle()
-        if interruptReview, kind == .livePreview, activeKind == .conversationOverlap || activeKind == .localAudioRefinement,
+        if interruptReview, kind == .livePreview,
+           activeKind == .conversationOverlap || activeKind == .localAudioRefinement || hasDashboardCheck,
            mayProcess(kind: kind, explicitRequest: explicitRequest) {
             livePreviewSpeechWindowArrived()
         }
@@ -282,7 +286,32 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         return permit
     }
 
+    // A dashboard check may bypass the idle timer. It must never displace
+    // a live utterance or wait behind an unsafe host and start much later.
+    private var hasDashboardCheck: Bool {
+        activeKind == .dashboardRefresh || waiters.contains(where: { $0.kind == .dashboardRefresh })
+    }
+
+    private var canRefreshDashboard: Bool {
+        guard environment.pressureAllowsProcessing, !environment.heldBackByHeat,
+              resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget,
+              activeKind != .livePreview, !waiters.contains(where: { $0.kind == .livePreview && !$0.cancellation.isCancelled })
+        else { return false }
+        return monotonicNow() >= max(dashboardMayResumeAt, dictationYieldUntil)
+    }
+
+    private func deferDashboardRefresh() {
+        if activeKind == .dashboardRefresh { active?.cancellation.cancel() }
+        for index in waiters.indices.reversed() where waiters[index].kind == .dashboardRefresh {
+            let pending = waiters.remove(at: index)
+            pending.cancellation.cancel()
+            pending.continuation.resume(throwing: ManualAudioWorkError.busy)
+        }
+    }
+
     public func livePreviewSpeechWindowArrived() {
+        dashboardMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
+        deferDashboardRefresh()
         followUp = nil
         interruptedReview = nil
         guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
@@ -295,6 +324,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     /// Dictation shares the first-pass model and somebody is waiting for its words.
     /// Stop saved-audio inference now and keep it off the model until dictation has reached it.
     public func yieldToDictation() {
+        deferDashboardRefresh()
         followUp = nil
         interruptedReview = nil
         dictationYieldUntil = monotonicNow() + Self.liveSpeechQuietSeconds
@@ -322,6 +352,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         let id = UUID()
         let cancellation = BackgroundProcessingCancellation()
         let explicitRequest = BackgroundProcessingContext.explicitRequest
+        if kind == .dashboardRefresh {
+            guard explicitRequest, canRefreshDashboard else { throw ManualAudioWorkError.busy }
+        } else if kind == .livePreview, hasDashboardCheck {
+            livePreviewSpeechWindowArrived()
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !cancellation.isCancelled else {
@@ -588,6 +623,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
             resourcePolicy.update(sample, idleSeconds: value.idleSeconds)
             latestAppCPUIsHigh = (sample.oneMinute.cpuPercent ?? 0) >= 50
         }
+        if hasDashboardCheck && !canRefreshDashboard { deferDashboardRefresh() }
         // An admitted, bounded fresh utterance may finish its own CPU burst. Killing
         // it for raising the app average would repeatedly redo the same audio.
         let finishingFreshBurst = activeKind?.isFresh == true && value.pressureAllowsProcessing &&
@@ -697,6 +733,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         dictationYieldUntil = 0
         nextFreshOCRAdmission = 0
         savedAudioMayResumeAt = 0
+        dashboardMayResumeAt = 0
         nextConversationOverlapAdmission = 0
         nextLocalRefinementAdmission = 0
         lastShortTimeout = nil
@@ -742,6 +779,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     private func mayProcess(kind: BackgroundProcessingKind?, explicitRequest: Bool,
                             enforceTranscriptionRest: Bool = true, standalone: NativeMutationFence? = nil) -> Bool {
         guard !closed else { return false }
+        if kind == .dashboardRefresh { return explicitRequest && canRefreshDashboard }
         if kind == .localAudioRefinement && !explicitRequest {
             return automaticReviewWaitReason(standalone: standalone) == nil
         }
@@ -969,6 +1007,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         activeKind = kind
         activeSince = monotonicNow()
         activeExplicitRequest = explicitRequest
+        if kind == .dashboardRefresh {
+            permit.cancellation.expire(at: reviewSampleTime() + 60, now: reviewSampleTime)
+        }
         activeMeasuresOverdueCost = kind == .overdueTranscription && !explicitRequest && !processNow && isInteracting
         activeMeasuresFreshTranscriptionCost = kind == .freshTranscription && !explicitRequest && !processNow
         beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)

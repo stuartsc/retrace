@@ -16,7 +16,8 @@ actor ManualAudioWorkOwner {
     private var closingCount = 0
 
     func run<T: Sendable>(preserveCompletedResultOnCancellation: Bool = false,
-                          _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+                          dashboardGovernor: BackgroundProcessingGovernor? = nil,
+                  _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         guard current == nil else { throw ManualAudioWorkError.busy }
@@ -24,6 +25,25 @@ actor ManualAudioWorkOwner {
         let task = Task<T, Error> {
             try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
                 try Task.checkCancellation()
+                if let dashboardGovernor {
+                    // Keep one native slot and a single deadline across all reads and
+                    // writes. A Stop or live utterance cannot start a second batch.
+                    let permit = try await dashboardGovernor.acquire(.dashboardRefresh)
+                    do {
+                        let result = try await withTaskCancellationHandler {
+                            try await BackgroundProcessingContext.$permit.withValue(permit) {
+                                try BackgroundProcessingContext.checkCancellation()
+                                return try await operation()
+                            }
+                        } onCancel: { permit.cancellation.cancel() }
+                        await dashboardGovernor.release(permit)
+                        // Completed writes still count if a later read was interrupted.
+                        return result
+                    } catch {
+                        await dashboardGovernor.release(permit)
+                        throw error
+                    }
+                }
                 let result = try await operation()
                 // A status report can include commits from before cancellation.
                 // Keep the normal cancellation fence for all other return values.

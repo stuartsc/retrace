@@ -2408,6 +2408,105 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
               oneMinute: .init(cpuPercent: cpu, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
     }
 
+    private func dashboardTurn(_ governor: BackgroundProcessingGovernor) async throws -> BackgroundProcessingPermit {
+        try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await governor.acquire(.dashboardRefresh)
+        }
+    }
+
+    private func expectDashboardDeferral(_ governor: BackgroundProcessingGovernor) async throws {
+        do {
+            let turn = try await dashboardTurn(governor)
+            await governor.release(turn)
+            XCTFail("A manual refresh must leave capacity for speech and respect pressure")
+        } catch ManualAudioWorkError.busy {}
+    }
+
+    func testDashboardYieldsToActualSpeechButNotAQuietProbeAndJoinsBeforeReuse() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+        let refresh = try await dashboardTurn(governor)
+        let probe = try await governor.tryAcquireQuietPreview()
+        XCTAssertNil(probe)
+        XCTAssertFalse(refresh.cancellation.isCancelled)
+        let next = Task { try await governor.acquire(.livePreview) }
+        try await waitForQueue(governor, count: 1)
+        XCTAssertTrue(refresh.cancellation.isCancelled)
+        let blocked = await governor.snapshot()
+        XCTAssertEqual(blocked.activeKind, .dashboardRefresh)
+        await governor.release(refresh)
+        let speech = try await next.value
+        try await expectDashboardDeferral(governor)
+        XCTAssertFalse(speech.cancellation.isCancelled)
+        await governor.release(speech)
+        try await expectDashboardDeferral(governor)
+        clock.advance(3)
+        let second = try await dashboardTurn(governor)
+        await governor.yieldToDictation()
+        XCTAssertTrue(second.cancellation.isCancelled)
+        await governor.release(second)
+        try await expectDashboardDeferral(governor)
+        await governor.close()
+    }
+
+    func testDashboardCannotDisplaceLiveEvenWithProcessNowOrSpendPastOneMinute() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        await governor.setProcessNow(true)
+        let speech = try await governor.acquire(.livePreview)
+        try await expectDashboardDeferral(governor)
+        XCTAssertFalse(speech.cancellation.isCancelled)
+        await governor.release(speech)
+        let refresh = try await dashboardTurn(governor)
+        clock.advance(59)
+        XCTAssertFalse(refresh.cancellation.isCancelled)
+        clock.advance(1)
+        XCTAssertTrue(refresh.cancellation.isCancelled)
+        await governor.release(refresh)
+        let again = try await dashboardTurn(governor)
+        await governor.livePreviewSpeechWindowArrived()
+        XCTAssertTrue(again.cancellation.isCancelled)
+        await governor.release(again)
+        clock.advance(3)
+        await governor.livePreviewSpeechWindowArrived()
+        // Voice detection precedes the first eligible packet even with Process now.
+        try await expectDashboardDeferral(governor)
+        clock.advance(3)
+        let afterPause = try await dashboardTurn(governor)
+        await governor.release(afterPause)
+        await governor.close()
+    }
+
+    func testDashboardDefersDuringThermalOrHostPressureAndWithdrawsWaitingRequest() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0, heldBackByHeat: true))
+        try await expectDashboardDeferral(governor)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+        let refresh = try await dashboardTurn(governor)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40, system: 90, uptime: 2)))
+        XCTAssertTrue(refresh.cancellation.isCancelled)
+        await governor.release(refresh)
+        try await expectDashboardDeferral(governor)
+        await governor.close()
+
+        let other = BackgroundProcessingGovernor(observeSystem: false)
+        let held = try await other.acquire(.freshOCR)
+        let queued = Task { try await self.dashboardTurn(other) }
+        try await waitForQueue(other, count: 1)
+        await other.livePreviewSpeechWindowArrived()
+        do {
+            _ = try await queued.value
+            XCTFail("A queued refresh cannot interrupt speech")
+        } catch ManualAudioWorkError.busy {}
+        let state = await other.snapshot()
+        XCTAssertEqual(state.waitingCount, 0)
+        XCTAssertEqual(state.activeKind, .freshOCR)
+        await other.release(held)
+        await other.close()
+    }
+
     func testExplicitRequestRunsDuringInteractionAndCancellationReleasesSharedSlot() async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0, systemAllowsProcessing: false))
