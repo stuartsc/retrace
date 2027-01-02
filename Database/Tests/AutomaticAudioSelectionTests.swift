@@ -916,6 +916,59 @@ final class AutomaticAudioSelectionTests: XCTestCase {
         }
     }
 
+    func testHistoricalRetainedDraftOpensLegacyRecoveryOnlyWithUsablePriorContext() async throws {
+        let start = Schema.dateToTimestamp(now.addingTimeInterval(-3_600))
+        let path = "audio/2027/01/15/batch_\(start)_microphone_\(UUID().uuidString.lowercased())_recovery.wav"
+        // A legacy registration has no catalogue of paths. The saved comparison
+        // disagreed but kept the first wording, so there is no pass-two row.
+        let flags = [AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+        try exec("""
+            INSERT INTO retrace_recovery_recording VALUES('legacy-fixture','fixture-commitment',1);
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,audio_path,
+                batch_audio_path,transcript_status,quality_flags)
+            VALUES('Recover this wording',\(start),\(start + 3_000),'microphone',1,'\(path)',
+                '\(path)','transcribed','\(flags.joined(separator: ","))')
+            """)
+        // Neither another track nor later-only text is a valid earlier hint.
+        for (delta, source) in [(-8_000, AudioSource.system), (9_000, .microphone)] {
+            let at = start + Int64(delta)
+            let neighbour = "audio/2027/01/15/batch_\(at)_\(source.rawValue)_context.m4a"
+            let when = Schema.timestampToDate(at)
+            _ = try await queries.insertTranscription(sessionID: nil, text: "A nearby sentence from elsewhere",
+                startTime: when, endTime: when.addingTimeInterval(3), source: source,
+                confidence: 0.94, words: [], audioPath: neighbour, batchAudioPath: neighbour)
+        }
+        let withoutHint = try await queries.hasRecoveryRecordingsForReview(now: now)
+        XCTAssertFalse(withoutHint)
+        let previous = Schema.timestampToDate(start - 10_000)
+        let hintPath = "audio/2027/01/15/batch_\(start - 10_000)_microphone_context.m4a"
+        _ = try await queries.insertTranscription(sessionID: nil, text: "A useful earlier sentence",
+            startTime: previous, endTime: previous.addingTimeInterval(3), source: .microphone,
+            confidence: 0.94, words: [], audioPath: hintPath, batchAudioPath: hintPath)
+        let waiting = try await queries.hasRecoveryRecordingsForReview(now: now)
+        XCTAssertTrue(waiting)
+        let selection = try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            try await queries.automaticRefinementSelection(inputPass: 2, scope: .oldestBefore(now.addingTimeInterval(-900)),
+                cursor: nil, excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        }
+        guard case .candidate(let chosen) = selection else { return XCTFail("Worker should find the same historical draft") }
+        XCTAssertEqual(chosen.path, path)
+        try exec("""
+            INSERT INTO audio_captures(text,start_time,end_time,source,transcription_pass,audio_path,
+                batch_audio_path,transcript_status)
+            VALUES('Already resolved',\(start),\(start + 3_000),'microphone',3,'\(path)','\(path)','transcribed')
+            """)
+        let superseded = try await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(true) {
+            try await queries.automaticRefinementSelection(inputPass: 2, scope: .oldestBefore(now.addingTimeInterval(-900)),
+                cursor: nil, excluding: [], requireNearbyContext: true, includeReviewedFirstPass: true)
+        }
+        if case .candidate = superseded { XCTFail("A cached hint cannot reopen superseded words") }
+        try exec("DELETE FROM audio_captures WHERE transcription_pass = 3 AND audio_path = '\(path)'")
+        try exec("UPDATE audio_captures SET quality_flags = quality_flags || ',\(AudioPreparationMetadata.contextReview)' WHERE audio_path = '\(path)'")
+        let finished = try await queries.hasRecoveryRecordingsForReview(now: now)
+        XCTAssertFalse(finished)
+    }
+
     func testRecoveryReviewAvailabilityContinuesHistoryAndStopsAfterDeletion() async throws {
         let start = Schema.dateToTimestamp(now.addingTimeInterval(-3600))
         let path = "audio/2027/01/15/batch_\(start + 1)_microphone_\(UUID().uuidString.lowercased())_recovery.wav"

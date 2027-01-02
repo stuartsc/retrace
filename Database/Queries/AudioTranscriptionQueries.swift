@@ -3824,9 +3824,12 @@ public actor AudioTranscriptionQueries {
                             case .exhausted: catalogRecentProbe[pass] = nil
                             }
                         }
+                        // A comparison can retain the original draft and request
+                        // context. It still needs its third pass after ageing out
+                        // of the recent window, with either recovery catalogue.
                         switch try selectRegisteredRecovery(inputPass: pass, scope: .oldestBefore(recentSince),
                             cursor: catalogHistoryProbe[pass], excluding: [], requireNearbyContext: pass == 2,
-                            includeReviewedFirstPass: false, until: expiry) {
+                            includeReviewedFirstPass: pass == 2, until: expiry) {
                         case .candidate(let candidate):
                             knownHistoricalRecovery[pass] = candidate
                             found = true
@@ -3879,7 +3882,7 @@ public actor AudioTranscriptionQueries {
                     if found && ContinuousClock.now.advanced(by: .milliseconds(50)) >= expiry { return true }
                     switch try readRefinementSelection(inputPass: pass, scope: .oldestBefore(recentSince),
                         cursor: recoveryHistoryProbe[pass], excluding: [], requireNearbyContext: pass == 2,
-                        includeReviewedFirstPass: false, scanLimit: 512) {
+                        includeReviewedFirstPass: pass == 2, scanLimit: 512) {
                     case .candidate(let candidate):
                         knownHistoricalRecovery[pass] = candidate
                         return true
@@ -3963,6 +3966,18 @@ public actor AudioTranscriptionQueries {
                 if case .candidate = indexed { return indexed }
                 if var hint = try reusableRecoveryHint(inputPass: inputPass, scope: scope, cursor: cursor, excluding: paths,
                     requireNearbyContext: requireNearbyContext, includeReviewedFirstPass: includeReviewedFirstPass, until: expires) {
+                    // SQL cannot tell if a neighbour merely repeats the same
+                    // wording or if the original will fail its media check.
+                    // Only advance once the worker actually takes this legacy
+                    // hint. A status poll must not consume the available turn.
+                    if hint.recoveryKey == nil, knownHistoricalRecovery[inputPass] == hint {
+                        // A cached hint can outlive a scan of a dense page.
+                        // Never move that scan backwards on a retry.
+                        let ahead = recoveryHistoryProbe[inputPass].map {
+                            ($0.start, $0.end, $0.rowID) < (hint.start, hint.end, hint.rowID)
+                        } ?? true
+                        if ahead { recoveryHistoryProbe[inputPass] = hint }
+                    }
                     if case .scanIncomplete(let boundary) = indexed { hint.recoveryKey = boundary.recoveryKey }
                     return .candidate(hint)
                 }

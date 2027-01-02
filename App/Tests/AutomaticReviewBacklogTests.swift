@@ -1505,6 +1505,152 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertTrue(candidates.isEmpty)
     }
 
+    func testRecoveryOnlyHistoricalContextOpensPairedReviewForRetainedWave() async throws {
+        let fixture = try await makeRecoveryReviewFixture()
+        let age = AudioTranscriptionQueries.missedReviewWindow + 600
+        let recovered = try await captureRecoveryWave(fixture, age: age)
+        try await preserveReviewDraft(id: recovered.batch.id, text: Self.original, queries: fixture.queries, media: recovered.proof)
+        let path = recovered.batch.audioPath
+        let input = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+        let marked = try await fixture.queries.markWordingReviewed(batchAudioPath: path, expected: XCTUnwrap(input),
+            needsContext: true, mediaIsCurrent: { true })
+        XCTAssertTrue(marked)
+        let retained = try await fixture.reader.getRetainedFirstPassEntry(id: recovered.batch.id)
+        let before = try XCTUnwrap(retained)
+        XCTAssertEqual(reviewFlags(before), [AudioPreparationMetadata.nativeFirstPassPending,
+            AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested])
+
+        let ordinary = try await fixedAAC(fixture, age: 20, text: Self.olderDraft)
+        let ordinaryManifest = try await fixture.media.register(ordinary)
+        let ordinaryBefore = try await fixture.reader.getRetainedFirstPassEntry(id: ordinary.rawBatchID)
+        let ordinaryBytes = try Data(contentsOf: ordinary.fileURL)
+        let withoutHint = try await fixture.reader.hasRecoveryRecordingsForReview()
+        XCTAssertFalse(withoutHint)
+
+        // The earlier sentence is settled on the same input track. Use pinned
+        // AAC so the fixture does not depend on the host's native AAC encoder.
+        try await saveSettledAACContext(fixture, age: age + 20, text: Self.neighbour)
+
+        let recoveryWaiting = try await fixture.reader.hasRecoveryRecordingsForReview()
+        XCTAssertTrue(recoveryWaiting, "A historical draft awaiting context must open the paired review gate")
+
+        try await runRecoveryReview(fixture, recording: recovered, prompt: Self.neighbour)
+
+        let after = try await fixture.reader.getRetainedFirstPassEntry(id: recovered.batch.id)
+        XCTAssertEqual(after?.text, before.text)
+        XCTAssertEqual(after?.transcriptionPass, 1)
+        XCTAssertEqual(after?.transcriptStatus, before.transcriptStatus)
+        XCTAssertEqual(reviewFlags(after), reviewFlags(before).union([AudioPreparationMetadata.contextReview]))
+        let moreRecovery = try await fixture.reader.hasRecoveryRecordingsForReview()
+        XCTAssertFalse(moreRecovery)
+        let ordinaryAfter = try await fixture.reader.getRetainedFirstPassEntry(id: ordinary.rawBatchID)
+        let ordinaryDelivery = try await fixture.markers.companionBatchCandidate(manifestID: ordinaryManifest.id)
+        XCTAssertEqual(ordinaryAfter, ordinaryBefore)
+        XCTAssertEqual(ordinaryDelivery?.manifest, ordinaryManifest)
+        XCTAssertEqual(try Data(contentsOf: ordinary.fileURL), ordinaryBytes)
+    }
+
+    func testRecoveryOnlyLegacyHistoricalContextMovesPastAnOverlapOnlyDraft() async throws {
+        let scheduler = ConsumableBackgroundGrant()
+        let fixture = try await makeRecoveryReviewFixture(scheduler: scheduler)
+        let authority = try XCTUnwrap(fixture.owner.localReviewAuthority)
+        let age = AudioTranscriptionQueries.missedReviewWindow + 600
+        let older = try await captureRecoveryWave(fixture, age: age + 60, frames: 64_000)
+        try await preserveReviewDraft(id: older.batch.id, text: Self.olderDraft, queries: fixture.queries, media: older.proof)
+        let target = try await captureRecoveryWave(fixture, age: age)
+        try await preserveReviewDraft(id: target.batch.id, text: Self.original, queries: fixture.queries, media: target.proof)
+        for wave in [older, target] {
+            let path = wave.batch.audioPath
+            let input = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: path, inputPass: 1)
+            let marked = try await fixture.queries.markWordingReviewed(batchAudioPath: path, expected: XCTUnwrap(input),
+                needsContext: true, mediaIsCurrent: { true })
+            XCTAssertTrue(marked)
+        }
+        try await saveSettledAACContext(fixture, age: age + 80, text: Self.olderDraft)
+        try await saveSettledAACContext(fixture, age: age + 20, text: Self.neighbour)
+        let olderInput = try await fixture.reader.automaticRecordingForRefinement(batchAudioPath: older.batch.audioPath, inputPass: 1)
+        let olderRecording = try XCTUnwrap(olderInput)
+        let overlap = try await fixture.reader.automaticNearbyRefinementText(forBatchPath: older.batch.audioPath,
+            recording: olderRecording)
+        XCTAssertEqual(overlap, Self.olderDraft)
+        XCTAssertTrue(AudioRefinementHint.independentContext(try XCTUnwrap(overlap), saved: olderRecording.inputText).isEmpty)
+
+        let ordinary = try await fixedAAC(fixture, age: 20, text: Self.missedDraft)
+        let ordinaryManifest = try await fixture.media.register(ordinary)
+        let ordinaryBefore = try await fixture.reader.getRetainedFirstPassEntry(id: ordinary.rawBatchID)
+        let ordinaryBytes = try Data(contentsOf: ordinary.fileURL)
+        let olderBefore = try await fixture.reader.getRetainedFirstPassEntry(id: older.batch.id)
+        let targetBefore = try await fixture.reader.getRetainedFirstPassEntry(id: target.batch.id)
+        XCTAssertTrue(reviewFlags(olderBefore).contains(AudioPreparationMetadata.contextRequested))
+        XCTAssertTrue(reviewFlags(targetBefore).contains(AudioPreparationMetadata.contextRequested))
+
+        // Model the legacy store without the path index. Keep the original capture receipts and media registrations.
+        let connection = await fixture.database.getConnection()
+        let db = try XCTUnwrap(connection)
+        let ids: [PipelineSQL.Value] = [.integer(older.batch.id), .integer(target.batch.id)]
+        try PipelineSQL.execute(db, "DELETE FROM main.retrace_recovery_review_sources WHERE raw_id IN (?,?)", ids)
+        XCTAssertEqual(sqlite3_changes(db), 2)
+        let receipts = try PipelineSQL.integers(db,
+            "SELECT COUNT(*) FROM main.retrace_recovery_recording WHERE raw_id IN (?,?)", ids)
+        XCTAssertEqual(receipts, [2])
+
+        var priority = AudioReviewPriority()
+        for _ in 0..<4 {
+            let available = try await fixture.reader.hasRecoveryRecordingsForReview()
+            if available {
+                priority = try await runTurn(priority: priority, governor: fixture.governor, quality: fixture.quality,
+                    context: fixture.context, now: fixture.now, authority: authority)
+                let calls = await fixture.model.calls
+                if !calls.isEmpty { break }
+            }
+            fixture.clock.advance(15)
+            scheduler.grant()
+            await fixture.governor.updateEnvironment(.init(idleSeconds: 10, resourceUsage: .init(observedAt: fixture.now,
+                sampleUptime: fixture.clock.now, cpuPercent: 12, systemFiveSecondCPUPercent: 25,
+                oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
+        }
+
+        let calls = await fixture.model.calls
+        XCTAssertEqual(calls.map(\.pcm), [target.pcm], "The later WAVE must reach the recogniser within four wakes")
+        XCTAssertEqual(calls.map(\.prompt), [Self.neighbour])
+        XCTAssertEqual(calls.map(\.automaticallyAdmitted), [true])
+        let reads = await fixture.reads.events
+        XCTAssertEqual(reads, [.lookup(target.batch.audioPath), .verified(target.batch.audioPath)])
+        let olderAfter = try await fixture.reader.getRetainedFirstPassEntry(id: older.batch.id)
+        XCTAssertEqual(olderAfter, olderBefore)
+        let targetAfter = try await fixture.reader.getRetainedFirstPassEntry(id: target.batch.id)
+        XCTAssertEqual(targetAfter?.text, targetBefore?.text)
+        XCTAssertEqual(targetAfter?.transcriptionPass, 1)
+        XCTAssertEqual(targetAfter?.transcriptStatus, targetBefore?.transcriptStatus)
+        XCTAssertEqual(reviewFlags(targetAfter), reviewFlags(targetBefore).union([AudioPreparationMetadata.contextReview]))
+        for wave in [older, target] {
+            let manifest = try await fixture.markers.audioManifest(relativePath: wave.batch.audioPath)
+            XCTAssertEqual(manifest, wave.manifest)
+            XCTAssertEqual(try Data(contentsOf: wave.file), wave.bytes)
+        }
+        let ordinaryAfter = try await fixture.reader.getRetainedFirstPassEntry(id: ordinary.rawBatchID)
+        let ordinaryDelivery = try await fixture.markers.companionBatchCandidate(manifestID: ordinaryManifest.id)
+        XCTAssertEqual(ordinaryAfter, ordinaryBefore)
+        XCTAssertEqual(ordinaryDelivery?.manifest, ordinaryManifest)
+        XCTAssertEqual(try Data(contentsOf: ordinary.fileURL), ordinaryBytes)
+    }
+
+    private func saveSettledAACContext(_ fixture: RecoveryReviewFixture, age: TimeInterval, text: String) async throws {
+        let hint = try await fixedAAC(fixture, age: age, prepareDraft: false)
+        let pending = try await fixture.queries.getUntranscribedBatches()
+        let hintBatch = try XCTUnwrap(pending.first { $0.id == hint.rawBatchID })
+        let completed = try await fixture.queries.completePendingRawBatch(hintBatch, with: [
+            (sessionID: nil, text: text, startTime: hint.startTimestamp, endTime: hint.endTimestamp,
+                source: hint.source, confidence: nil, words: [], audioPath: hint.relativePath, transcriptionPass: 1,
+                batchAudioPath: hint.relativePath, transcriptStatus: "transcribed", detectedLanguage: "en",
+                audioVariant: "raw", qualityFlags: nil)
+        ])
+        XCTAssertTrue(completed)
+        _ = try await fixture.queries.insertTranscription(sessionID: nil, text: text,
+            startTime: hint.startTimestamp, endTime: hint.endTimestamp, source: hint.source, confidence: nil, words: [],
+            audioPath: hint.relativePath, transcriptionPass: 3, batchAudioPath: hint.relativePath)
+    }
+
     func testRecoveryOnlyQualityReviewsCompletedFirstPassWaveAfterRawRowRetires() async throws {
         let fixture = try await makeRecoveryReviewFixture()
         let recovered = try await captureRecoveryWave(fixture)
