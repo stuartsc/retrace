@@ -111,6 +111,19 @@ struct LiveDraftLookback {
         packets.dropFirst(first).allSatisfy(\.canHoldAtLiveStart)
     }
 
+    var hasPermittedTail: Bool {
+        guard let last = packets.last else { return false }
+        if last.source == .system, (try? last.systemAudioAdmission?.withAdmission { true }) != true { return false }
+        if let route = last.microphoneRouteAdmission, (try? route.withAdmission { true }) != true { return false }
+        return true
+    }
+
+    func hasNewerPacket(than rejected: LiveAudioSampleIdentity) -> Bool {
+        guard let last = packets.last?.sampleIdentity else { return false }
+        return !WindowedRecordingExcerpts.sameStream(last, rejected) ||
+            last.startSample + last.sampleCount > rejected.startSample + rejected.sampleCount
+    }
+
     func tail(before next: CapturedAudio) -> CapturedAudio? {
         guard let previous = packets.last, let last = previous.sampleIdentity, let incoming = next.sampleIdentity,
               previous.source == next.source, previous.systemAudioAdmission === next.systemAudioAdmission,
@@ -174,7 +187,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
     private var waitingForInitialSignal = false
     private var dropped = false
     private var packetSerial: UInt64 = 0
-    private var idleRestartAfter: UInt64?
+    private var restartAfterSerial: UInt64?
     private var packetTime: ContinuousClock.Instant?
     private var routeAdmission: (UUID, UUID, NativeMutationFence)?
     private var firstPassInput: (first: LiveAudioSampleIdentity, end: Int64, fence: NativeMutationFence, route: NativeMutationFence?)?
@@ -309,7 +322,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
         if let current = continuation {
             // Native results carry the first packet's sample origin.
             // The successor must start from the new bounded lookback.
-            idleRestartAfter = packetSerial
+            restartAfterSerial = packetSerial
             dropped = true
             continuation = nil
             current.finish()
@@ -370,6 +383,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
                 return callback
             }
             if case .dropped = continuation.yield(audio) {
+                restartAfterSerial = packetSerial
                 dropped = true
                 retireFirstPassFence()
                 retireWindowFence()
@@ -383,10 +397,28 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
 
     /// Preserve recently captured permitted PCM while waiting for the first live subscriber.
     func watch() { lock.withLock { watching = true } }
-    func wakeAfter(_ serial: UInt64, _ callback: @escaping @Sendable () -> Void) {
+
+    /// The route can close or the lookback expire while an analyser joins,
+    /// or while a wake waits for resource measurements.
+    private var hasCurrentInput: Bool {
+        guard let packetTime, ContinuousClock.now - packetTime < sourceIdleTimeout else { return false }
+        return lookback.hasPermittedTail
+    }
+
+    var waitForInputAfter: UInt64? {
+        lock.withLock { hasCurrentInput ? nil : packetSerial }
+    }
+
+    func wakeAfter(_ serial: UInt64, overflowedAt: LiveAudioSampleIdentity? = nil,
+                   _ callback: @escaping @Sendable () -> Void) {
         let alreadyArrived = lock.withLock {
             guard watching, continuation == nil else { return false }
-            if packetSerial != serial { return true }
+            // A new packet already in the 400 ms lookback can be the entire
+            // next utterance. Never restart on the rejected packet alone.
+            if hasCurrentInput,
+               packetSerial != serial || overflowedAt.map({ lookback.hasNewerPacket(than: $0) }) == true {
+                return true
+            }
             wake = callback
             return false
         }
@@ -401,7 +433,7 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
             wake = nil
             continuation?.finish()
             dropped = false
-            idleRestartAfter = nil
+            restartAfterSerial = nil
             let pair = AsyncStream<CapturedAudio>.makeStream(bufferingPolicy: .bufferingOldest(Self.packetLimit))
             // Keep the bounded tail available for a successor if this recogniser
             // refuses before its first callback. Each subscription gets it only once.
@@ -433,8 +465,8 @@ final class LiveDraftPacketQueue: @unchecked Sendable {
         let (serial, retired) = lock.withLock { () -> (UInt64, [NativeMutationFence]) in
             // The resumed packet may be the entire utterance. Wake the
             // successor even if the old analyser took time to acknowledge EOF.
-            let restartAfter = idleRestartAfter ?? packetSerial
-            idleRestartAfter = nil
+            let restartAfter = restartAfterSerial ?? packetSerial
+            restartAfterSerial = nil
             retireWindowFence()
             savesWindows = false
             continuation?.finish()

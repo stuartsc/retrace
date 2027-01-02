@@ -47,7 +47,7 @@ public actor LiveTranscriptionController {
         var retiring: [UUID: (task: Task<Void, Never>, native: Bool)] = [:]
         var recognizer: (any VoiceRecognitionProtocol)?
         var started = ContinuousClock.now
-        var awaitingPacketAfter: UInt64?
+        var needsFreshPacket = false
         var retryAfter = ContinuousClock.now
         var nextInvalidInputRecovery = ContinuousClock.now
         var fallbackReason: VoiceRecognitionError?
@@ -455,7 +455,7 @@ public actor LiveTranscriptionController {
         }
         lane.task = nil
         lane.recognizer = nil
-        lane.awaitingPacketAfter = nil
+        lane.needsFreshPacket = false
         lane.fallbackReason = nil
         lane.nativePeerAtRefusal = nil
         resetLiveCoverage(lane)
@@ -505,6 +505,14 @@ public actor LiveTranscriptionController {
             setState(lane, .resourcePressure)
             return
         }
+        // A packet can be withdrawn between the queue notification and
+        // this point. Re-arm at the observed position without losing an
+        // arrival between checking the route and attaching the next wake.
+        if lane.needsFreshPacket, let serial = lane.packets.waitForInputAfter {
+            waitForNextPacket(lane, after: serial)
+            setState(lane, .waitingForMicrophone)
+            return
+        }
         // Routes and Apple refusals may arrive while old borrowers are unwinding.
         // Keep only the latest original refusal per lane until the shared decoder is free.
         if let reason, decoderReload != nil {
@@ -538,7 +546,7 @@ public actor LiveTranscriptionController {
             let stream = packets.install(savesWindows: savedWindows?.isEnabled == true, nativeStreaming: !lane.windowed)
             lane.watchingRetainedFirstPass = false
             lane.recognizer = recognizer
-            lane.awaitingPacketAfter = nil
+            lane.needsFreshPacket = false
             lane.started = .now
             setState(lane, .preparing)
             // Untimed short-window guesses must never settle or trigger a spoken action.
@@ -562,7 +570,8 @@ public actor LiveTranscriptionController {
                     }
                 } catch { failure = error }
                 await relay?.close(discardPending: failure != nil || Task.isCancelled)
-                await self?.finished(source: source, version: version, error: failure)
+                let overflow = await (recognizer as? RollingLiveSpeechRecognizer)?.overflowedAt
+                await self?.finished(source: source, version: version, error: failure, overflowedAt: overflow)
             }
         } catch {
             lane.failure = Self.failureKind(error)
@@ -692,7 +701,8 @@ public actor LiveTranscriptionController {
         }
     }
 
-    private func finished(source: AudioSource, version: UUID, error: Error?) async {
+    private func finished(source: AudioSource, version: UUID, error: Error?,
+                          overflowedAt: LiveAudioSampleIdentity?) async {
         let lane = source == .system ? mac : mic
         guard !terminal else { return }
         guard lane.revision == version else {
@@ -743,24 +753,25 @@ public actor LiveTranscriptionController {
             if recoverInput { lane.nextInvalidInputRecovery = now.advanced(by: retryInterval) }
             if recoverInput || reason == .discontinuity || reason == .droppedInput || lane.packets.didDrop {
                 lane.retryAfter = .now
-                waitForNextPacket(lane, after: stoppedAt)
+                waitForNextPacket(lane, after: stoppedAt, overflowedAt: overflowedAt)
             }
         }
         if lane === mic { await startMacWhenReady() }
     }
 
-    private func waitForNextPacket(_ lane: Lane, after serial: UInt64) {
+    private func waitForNextPacket(_ lane: Lane, after serial: UInt64, overflowedAt: LiveAudioSampleIdentity? = nil) {
         let version = lane.revision
         let source = lane.source
-        lane.awaitingPacketAfter = serial
-        lane.packets.wakeAfter(serial) { [weak self] in Task { await self?.wake(source, version: version) } }
+        lane.needsFreshPacket = true
+        lane.packets.wakeAfter(serial, overflowedAt: overflowedAt) { [weak self] in
+            Task { await self?.wake(source, version: version) }
+        }
     }
 
     private func wake(_ source: AudioSource, version: UUID) async {
         let lane = source == .system ? mac : mic
         guard !terminal, enabled, recording, lane.permitted, lane.task == nil, lane.revision == version,
-              lane.awaitingPacketAfter != nil else { return }
-        lane.awaitingPacketAfter = nil
+              lane.needsFreshPacket else { return }
         await configure(lane, token: version)
     }
 
@@ -828,7 +839,7 @@ public actor LiveTranscriptionController {
                 await join(lane)
             } else if !pressured, ContinuousClock.now >= lane.retryAfter,
                       (lane.task == nil || lane.windowed),
-                      lane.awaitingPacketAfter == nil || lane.awaitingPacketAfter != activity.serial {
+                      !lane.needsFreshPacket || lane.snapshot.state == .resourcePressure {
                 if lane === mac && mic.permitted && mic.snapshot.state == .preparing { continue }
                 if lane.task == nil, lane.snapshot.state == .resourcePressure, let reason = lane.fallbackReason {
                     start(lane, fallback: reason)
@@ -851,7 +862,8 @@ public actor LiveTranscriptionController {
                     if installed == nil { installed = await nativeSpeechAssetsInstalled() }
                     guard installed == true, lane.revision == version, !terminal, recording, enabled, lane.permitted else { continue }
                 }
-                let version = lane.snapshot.state == .resourcePressure && !lane.retainedFirstPass.isEmpty
+                let pendingWake = lane.needsFreshPacket || !lane.retainedFirstPass.isEmpty
+                let version = lane.snapshot.state == .resourcePressure && pendingWake
                     ? lane.revision : invalidate(lane, watch: true)
                 await configure(lane, token: version)
             }

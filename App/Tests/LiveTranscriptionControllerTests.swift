@@ -72,6 +72,129 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         XCTAssertEqual(received, [try XCTUnwrap(upcoming.sampleIdentity).continuityID])
     }
 
+    func testLastPacketDuringNativeOverflowShutdownWakesNextSessionOnce() async throws {
+        let held = OverflowShutdownRecognizer()
+        let attempts = DraftAttemptCounter()
+        let owner = LiveTranscriptionController(changed: {}, makeRecognizer: {
+            attempts.next() == 1 ? held as any VoiceRecognitionProtocol : DraftFixtureRecognizer()
+        })
+        let route = NativeMutationFence()
+        let first = packet(route: route)
+        let identity = try XCTUnwrap(first.sampleIdentity)
+        await owner.setEnabled(true)
+        await owner.setRecording(true)
+        do {
+            try await wait { await owner.snapshot().state == .listening }
+            owner.input.offer(first)
+            try await wait { await held.started }
+            // Three seconds fit exactly. The next packet overflows the
+            // native inbox. Keep the old recogniser in its cancellation path.
+            for i in 0..<4 {
+                let start = Int64(i) * 16_000 + 160
+                let source = LiveAudioSampleIdentity(recordingGeneration: identity.recordingGeneration,
+                    continuityID: identity.continuityID, startSample: start, sampleCount: 16_000,
+                    sampleRate: 16_000, approximateOrigin: identity.approximateOrigin)
+                owner.input.offer(CapturedAudio(timestamp: identity.approximateOrigin.addingTimeInterval(Double(start) / 16_000),
+                    audioData: Data(repeating: 1, count: 32_000), duration: 1,
+                    source: .microphone, sampleIdentity: source, microphoneRouteAdmission: route))
+            }
+            try await wait { await held.cancelling }
+            XCTAssertFalse(owner.input.microphone.didDrop)
+            let last = packet(start: 64_160, continuing: identity, route: route)
+            owner.input.offer(last)
+            XCTAssertEqual(attempts.count, 1)
+            await held.release()
+            try await wait { await owner.snapshot().spans.last?.endSample == 64_320 }
+            let recovered = await owner.snapshot()
+            XCTAssertEqual(recovered.spans.count, 1)
+            XCTAssertEqual(recovered.spans.first?.startSample, 64_320 - LiveDraftLookback.frameLimit)
+            XCTAssertEqual(recovered.spans.first?.source.continuityID, identity.continuityID)
+            XCTAssertEqual(attempts.count, 2)
+        } catch {
+            await held.release()
+            await owner.close()
+            throw error
+        }
+        await owner.close()
+    }
+
+    func testOuterOverflowKeepsWakeForOnePacketDuringShutdown() throws {
+        let input = LiveDraftPacketQueue(source: .microphone)
+        let stream = input.install()
+        defer { withExtendedLifetime(stream) {} }
+        let first = packet()
+        let identity = try XCTUnwrap(first.sampleIdentity)
+        input.offer(first)
+        for i in 1...LiveDraftPacketQueue.packetLimit {
+            input.offer(packet(start: Int64(i) * 160, continuing: identity))
+        }
+        XCTAssertTrue(input.didDrop)
+        input.offer(packet(start: Int64(LiveDraftPacketQueue.packetLimit + 1) * 160, continuing: identity))
+        let stoppedAt = input.stop(watch: true)
+        let wakes = DraftAttemptCounter()
+        input.wakeAfter(stoppedAt) { _ = wakes.next() }
+        XCTAssertEqual(wakes.count, 1)
+        input.stop()
+    }
+
+    func testInterruptedWakeRejectsRevokedLookbackOnBothRoutes() throws {
+        for source in [AudioSource.microphone, .system] {
+            let route = NativeMutationFence()
+            let input = LiveDraftPacketQueue(source: source)
+            let first = packet(source: source, route: route)
+            let opening = try XCTUnwrap(first.sampleIdentity)
+            input.watch()
+            input.offer(first)
+            input.offer(packet(source: source, start: 160, continuing: opening, route: route))
+            let stopped = input.stop(watch: true)
+            route.invalidate()
+            let wakes = DraftAttemptCounter()
+            input.wakeAfter(stopped, overflowedAt: opening) { _ = wakes.next() }
+            XCTAssertEqual(wakes.count, 0, "A new analyser should not start for a closed route")
+            input.offer(packet(source: source, route: NativeMutationFence()))
+            XCTAssertEqual(wakes.count, 1)
+            input.stop()
+        }
+    }
+
+    func testExpiredOuterOverflowPacketDoesNotRetryUntilFreshInput() async throws {
+        let input = LiveDraftPacketQueue(source: .microphone, sourceIdleTimeout: .milliseconds(40))
+        let stream = input.install()
+        defer { withExtendedLifetime(stream) {} }
+        for _ in 0..<(LiveDraftPacketQueue.packetLimit + 2) { input.offer(packet()) }
+        XCTAssertTrue(input.didDrop)
+        try await Task.sleep(for: .milliseconds(65))
+        let stoppedAt = input.stop(watch: true)
+        let wakes = DraftAttemptCounter()
+        input.wakeAfter(stoppedAt) { _ = wakes.next() }
+        XCTAssertEqual(wakes.count, 0)
+        input.offer(packet())
+        XCTAssertEqual(wakes.count, 1)
+        input.stop()
+    }
+
+    func testWakeRechecksRouteAfterPressureReadAndTimerWaitsForNextInput() async throws {
+        let attempts = DraftAttemptCounter()
+        let pressure = RouteClosingPressureProbe()
+        let owner = LiveTranscriptionController(underPressure: { await pressure.check() }, changed: {}, makeRecognizer: {
+            attempts.next() == 1 ? InvalidDraftRecognizer() as any VoiceRecognitionProtocol : DraftFixtureRecognizer()
+        })
+        await owner.setRecording(true)
+        await owner.setEnabled(true)
+        try await wait { await owner.snapshot().state == .interrupted }
+        let route = NativeMutationFence()
+        await pressure.arm(route)
+        owner.input.offer(packet(route: route))
+        try await wait { await pressure.closed }
+        try await wait { await owner.snapshot().state == .waitingForMicrophone || attempts.count > 1 }
+        await owner.checkConditions()
+        XCTAssertEqual(attempts.count, 1)
+        owner.input.offer(packet(route: NativeMutationFence()))
+        try await wait { await owner.snapshot().text == "corrected draft" }
+        XCTAssertEqual(attempts.count, 2)
+        await owner.close()
+    }
+
     func testInvalidNativeInputRestartsWithNextValidPacketAndItsLookback() async throws {
         let attempts = DraftAttemptCounter()
         let owner = LiveTranscriptionController(changed: {}, makeRecognizer: {
@@ -1090,6 +1213,49 @@ private actor DraftPressureFixture {
     func update(time: Double, busy: Bool, hot: Bool = false) {
         self.hot = hot
         usage = .init(sampleUptime: time, systemFiveSecondCPUPercent: busy ? 90 : 65, isCurrent: true)
+    }
+}
+
+/// Block the first analyser's join after cancellation so a final
+/// microphone packet can arrive during shutdown, without a timing race.
+private actor OverflowShutdownRecognizer: VoiceRecognitionProtocol {
+    private(set) var started = false
+    private(set) var cancelling = false
+    private var released = false
+    private var join: CheckedContinuation<Void, Never>?
+
+    func release() {
+        released = true
+        join?.resume()
+        join = nil
+    }
+
+    func run(input: AsyncStream<CapturedAudio>, receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
+        try await receive(.ready)
+        var packets = input.makeAsyncIterator()
+        guard await packets.next() != nil else { return }
+        started = true
+        do {
+            try await Task.sleep(for: .seconds(5))
+        } catch is CancellationError {
+            cancelling = true
+            if !released { await withCheckedContinuation { join = $0 } }
+            throw CancellationError()
+        }
+    }
+}
+
+private actor RouteClosingPressureProbe {
+    private var route: NativeMutationFence?
+    private(set) var closed = false
+    func arm(_ route: NativeMutationFence) { self.route = route }
+    func check() -> Bool {
+        if let route {
+            route.invalidate()
+            closed = true
+            self.route = nil
+        }
+        return false
     }
 }
 
