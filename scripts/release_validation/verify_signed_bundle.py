@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2701.2.3"
+VERIFIED_TRANSCRIPTION_BUILD = "2701.2.4"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "b73b3a1721871e72501afeac4ffe64b1fc116471c21128d385a2ad1a871186ea"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "897994a02f980efbf1a8a920445c6cbc6b1c303bafd38625415a57a647305231"
 VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY = "libwhisper.1.dylib"
 _REVIEWED_WHISPER_DYLIB_SHA256 = "ad9745629c9063c89af1320b2cf45cbf73df739aabcaba775b75b2d6cf8fadc6"
 # Each entry pins the change status, Git mode and bytes independently of Swift.
@@ -662,6 +662,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 VERIFIED_TRANSCRIPTION_TESTS = {
+    "App/Tests/ContinuousSpeechRecoveryTests.swift",
     "Processing/Tests/NativeStreamingSpeechServiceTests.swift",
     "Processing/Tests/MixedStockPhraseTests.swift",
     "Processing/Tests/OlderCaptionReviewTests.swift",
@@ -759,6 +760,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "UI/Tests/WindowedExcerptPlaybackTests.swift",
 }
 VERIFIED_TRANSCRIPTION_NEW_FILES = {
+    "App/Tests/ContinuousSpeechRecoveryTests.swift",
     "Processing/Audio/OlderCaptionReview.swift",
     "Processing/Audio/ReviewModelLoader.swift",
     "Processing/Tests/MixedStockPhraseTests.swift",

@@ -1,4 +1,7 @@
+import CoreMedia
 import Foundation
+import Speech
+@testable import Processing
 import XCTest
 import Shared
 @testable import App
@@ -12,9 +15,11 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
             continuityID: source.continuityID, throughSample: 8_000))
         XCTAssertNil(ledger.result(for: batch), "A partial acknowledgement cannot cover silence after it")
+        XCTAssertNil(ledger.lateResult(for: batch))
         try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
             continuityID: source.continuityID, throughSample: 16_000))
         XCTAssertEqual(ledger.result(for: batch)?.text, "Twelve dollars")
+        XCTAssertEqual(ledger.lateResult(for: batch)?.recognisedRanges, [0..<16_000])
         let other = identity()
         XCTAssertNil(ledger.result(for: try proof(other)))
         ledger.reset()
@@ -58,6 +63,7 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertEqual(result.text, "Keep these words [music] go go")
         XCTAssertEqual(result.recognisedRanges, [0..<2_000, 2_000..<4_000])
         XCTAssertEqual(result.nativeUpdateRanges, [12_000..<15_000])
+        XCTAssertNil(ledger.lateResult(for: batch), "An exact plain span cannot make untimed mixed speech safe")
         XCTAssertThrowsError(try record("[music]", 0..<2_000, final: true),
                              "A changed result after acknowledged coverage still invalidates the ledger")
         XCTAssertNil(ledger.result(for: batch))
@@ -98,6 +104,138 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertEqual(result.text, text.trimmingCharacters(in: .whitespaces))
         XCTAssertTrue(result.recognisedRanges.isEmpty)
         XCTAssertEqual(result.nativeUpdateRanges, [0..<16_000])
+        XCTAssertNil(ledger.lateResult(for: try proof(source)))
+    }
+
+    private func streamed(_ text: [(String, Range<Int64>?)], on source: LiveAudioSampleIdentity) throws -> VoiceRecognitionUpdate {
+        var runs = NativeSpeechRuns(start: 0, end: 16_000)
+        for (field, range) in text {
+            runs.append(field, start: range?.lowerBound, end: range?.upperBound)
+        }
+        let update = VoiceRecognitionUpdate(source: source, startSample: 0, endSample: 16_000,
+            text: text.map { $0.0 }.joined(), tokens: runs.tokens, isFinal: true)
+        guard #available(macOS 26, *) else { return update }
+        // Exercise Apple's attributed string representation on recorder Macs.
+        func time(_ range: Range<Int64>) -> CMTimeRange {
+            CMTimeRange(start: CMTime(value: range.lowerBound, timescale: 16_000),
+                        end: CMTime(value: range.upperBound, timescale: 16_000))
+        }
+        var transcript = AttributedString()
+        for (field, samples) in text {
+            var piece = AttributedString(field)
+            if let samples { piece.audioTimeRange = time(samples) }
+            transcript.append(piece)
+        }
+        let native = try NativeStreamingSpeechService.convertTranscript(transcript, range: time(0..<16_000),
+                                                                       source: source, isFinal: true)
+        XCTAssertEqual(native.tokens, update.tokens)
+        return native
+    }
+
+    private func secondHalf(_ value: VoiceRecognitionUpdate) throws -> NativeFirstPassText? {
+        let source = value.source
+        var ledger = NativeFirstPassCoverage()
+        try ledger.receive(.update(value))
+        try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        return ledger.result(for: try proof(.init(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, startSample: 8_000, sampleCount: 8_000, sampleRate: 16_000,
+            approximateOrigin: source.approximateOrigin)))
+    }
+
+    func testStandaloneNativeSpacesSurviveBatchAndSessionHandoff() throws {
+        let value = try streamed([(" ", nil), ("Café", 0..<8_000), ("\u{00a0} ", nil),
+                                  ("again", 8_000..<12_000), ("\n", nil), ("again", 12_000..<16_000),
+                                  ("  ", nil)], on: identity())
+        XCTAssertTrue(value.tokens.map(\.text).joined().utf16.elementsEqual(value.text.utf16))
+        XCTAssertEqual(value.tokens.map(\.startSample), [0, 8_000, 12_000])
+        let saved = try XCTUnwrap(secondHalf(value))
+        XCTAssertEqual(saved.text.split(whereSeparator: \.isWhitespace), ["again", "again"])
+        XCTAssertEqual(saved.recognisedRanges, [8_000..<12_000, 12_000..<16_000])
+        let rollover = try XCTUnwrap(RollingLiveSpeechRecognizer.suffix(value, from: 8_000))
+        XCTAssertEqual(rollover.text.split(whereSeparator: \.isWhitespace), ["again", "again"])
+        XCTAssertEqual(rollover.startSample, 8_000)
+    }
+
+    func testNativeAttributeBoundaryCannotTurnDisapproveIntoApprove() throws {
+        let value = try streamed([("dis", 0..<8_000), ("approve", 8_000..<16_000)], on: identity())
+        XCTAssertNil(try secondHalf(value), "A split word cannot supply a standalone tail")
+        XCTAssertThrowsError(try RollingLiveSpeechRecognizer.suffix(value, from: 8_000))
+        var matcher = VoicePhraseMatcher(rules: [
+            KeywordRule(phrase: "approve", name: "Remember", meaning: "Mark approval", enabled: true)
+        ])
+        XCTAssertTrue(try matcher.receive(value).isEmpty)
+    }
+
+    func testWhitespaceHandlingDoesNotGiveUntimedSpeechAWordBoundary() throws {
+        let value = try streamed([("Do", 0..<4_000), (" not ", nil), ("approve", 8_000..<16_000)], on: identity())
+        XCTAssertNil(try secondHalf(value))
+        XCTAssertThrowsError(try RollingLiveSpeechRecognizer.suffix(value, from: 8_000))
+        XCTAssertEqual(value.tokens.map(\.text).joined(), "Do not approve")
+    }
+
+    func testNativeRunRetainsCuesContractionsAndExactUTF16Offsets() throws {
+        let value = try streamed([("[music]", 0..<8_000), ("  ", nil), ("we", 8_000..<9_000),
+            ("’", 9_000..<9_500), ("ll", 9_500..<11_000), (" ", 11_000..<12_000),
+            ("resume\u{301}.", 12_000..<16_000)], on: identity())
+        XCTAssertTrue(value.tokens.map(\.text).joined().utf16.elementsEqual(value.text.utf16))
+        let saved = try XCTUnwrap(secondHalf(value))
+        XCTAssertEqual(saved.text, "we’ll resume\u{301}.")
+        XCTAssertEqual(saved.recognisedRanges, [8_000..<11_000, 12_000..<16_000])
+    }
+
+    func testUncertainNativeWordPiecesCannotSupplyExactEdges() throws {
+        for prefix in [nil, 2_000..<9_000, 12_000..<16_000] as [Range<Int64>?] {
+            let value = try streamed([("dis", prefix), ("approve", 8_000..<12_000)], on: identity())
+            XCTAssertEqual(value.tokens.map(\.text), ["disapprove"])
+            XCTAssertFalse(try XCTUnwrap(value.tokens.first).hasStartBoundary)
+            XCTAssertFalse(try XCTUnwrap(value.tokens.first).hasEndBoundary)
+            XCTAssertNil(try secondHalf(value))
+            XCTAssertThrowsError(try RollingLiveSpeechRecognizer.suffix(value, from: 8_000))
+        }
+    }
+
+    func testHandoffRefusesSplitSoundLabelsAndOutOfOrderTiming() throws {
+        let cue = try streamed([("[background", 0..<8_000), (" ", nil), ("noise]", 8_000..<12_000),
+                                (" now", 12_000..<16_000)], on: identity())
+        XCTAssertThrowsError(try RollingLiveSpeechRecognizer.suffix(cue, from: 8_000))
+        let after = try XCTUnwrap(RollingLiveSpeechRecognizer.suffix(cue, from: 12_000))
+        XCTAssertEqual(after.text, " now")
+        let unordered = try streamed([("approve", 10_000..<16_000), (" ", nil),
+                                     ("later", 8_000..<11_000)], on: identity())
+        XCTAssertThrowsError(try RollingLiveSpeechRecognizer.suffix(unordered, from: 8_000))
+        XCTAssertNil(try secondHalf(unordered))
+    }
+
+    func testStandaloneSpacesDoNotRequireValidSampleTimes() throws {
+        guard #available(macOS 26, *) else { throw XCTSkip("Requires Apple Speech attributes") }
+        var text = AttributedString(" ")
+        text.audioTimeRange = .invalid
+        let result = try NativeStreamingSpeechService.convertTranscript(text,
+            range: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1)),
+            source: identity(), isFinal: false)
+        XCTAssertTrue(result.tokens.isEmpty)
+    }
+
+    func testMissedNativeBoundaryDistinguishesCoverageHolesFromUnknownWordEdges() throws {
+        let source = identity()
+        let batch = try proof(source)
+        let half = try proof(.init(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, startSample: 8_000, sampleCount: 8_000,
+            sampleRate: source.sampleRate, approximateOrigin: source.approximateOrigin))
+        var coverage = NativeFirstPassCoverage()
+        try coverage.receive(.update(update(source, text: "Please confirm", final: true)))
+        XCTAssertNil(coverage.unavailableReason(for: half))
+        try coverage.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000))
+        XCTAssertEqual(coverage.unavailableReason(for: half), .unsliceable)
+        XCTAssertNil(coverage.unavailableReason(for: batch))
+        XCTAssertEqual(coverage.result(for: batch)?.text, "Please confirm")
+        XCTAssertNil(coverage.result(for: half))
+        try coverage.receive(.finalized(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, throughSample: 16_000 * 62))
+        XCTAssertEqual(coverage.unavailableReason(for: batch), .intervalGap)
+        XCTAssertNil(coverage.result(for: batch))
     }
 
     func testCrossingBatchEdgesRequireCompleteExactTokens() throws {

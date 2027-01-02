@@ -6,6 +6,59 @@ import Shared
 @testable import Storage
 @testable import Processing
 
+final class NativeDraftProofReceiptTests: XCTestCase {
+    func testCheckedProofDistinguishesAbsentSplitAndIncompleteSampleMapping() {
+        let origin = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 8_000, sampleRate: 16_000, approximateOrigin: origin)
+        let second = LiveAudioSampleIdentity(recordingGeneration: first.recordingGeneration, continuityID: UUID(),
+            startSample: 0, sampleCount: 8_000, sampleRate: 16_000, approximateOrigin: origin)
+        let full = LiveAudioSampleIdentity(recordingGeneration: first.recordingGeneration, continuityID: first.continuityID,
+            startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: origin)
+        let leading = AudioBatchSourceRange(source: first, batchStartSample: 0)
+        let trailing = AudioBatchSourceRange(source: second, batchStartSample: 8_000)
+        let continuous = AudioBatchSourceRange(source: full, batchStartSample: 0)
+
+        let cases: [([AudioBatchSourceRange], Bool, NativeDraftReceipt.Proof)] = [
+            ([], false, .mappingMissing),
+            ([], true, .mappingIncomplete),
+            ([leading], false, .mappingIncomplete),
+            ([leading, trailing], false, .mappingSplit),
+            ([continuous], false, .eligible)
+        ]
+        for source in [AudioSource.microphone, .system] {
+            for (ranges, incomplete, expected) in cases {
+                let batch = AudioBatch(audioData: Data(count: 32_000), source: source,
+                    startTimestamp: origin, endTimestamp: origin.addingTimeInterval(1), duration: 1,
+                    sampleRate: 16_000, channels: 1, sourceRanges: ranges, sourceMappingIncomplete: incomplete)
+                let (outcome, proof) = AudioProcessingManager.nativeDraftProof(for: batch,
+                    providerAvailable: true, enabled: { true }, rawBatchID: 1, savedPath: "fixture.m4a",
+                    audioDigest: { String(repeating: "0", count: 64) })
+                XCTAssertEqual(outcome, expected)
+                XCTAssertEqual(proof?.source, expected == .eligible ? source : nil)
+            }
+        }
+    }
+
+    func testProofDistinguishesInaccessibleAudioFromAnUncommittedRecording() {
+        let now = Date()
+        let batch = AudioBatch(audioData: Data(), source: .microphone, startTimestamp: now,
+            endTimestamp: now, duration: 0, sampleRate: 16_000, channels: 1)
+        let unsaved = AudioProcessingManager.nativeDraftProof(for: batch, providerAvailable: true,
+            enabled: { true }, rawBatchID: nil, savedPath: nil, audioDigest: {
+                XCTFail("An unsaved recording cannot reach the media read")
+                return nil
+            })
+        XCTAssertEqual(unsaved.0, .saveMissing)
+        XCTAssertNil(unsaved.1)
+
+        let missingAudio = AudioProcessingManager.nativeDraftProof(for: batch, providerAvailable: true,
+            enabled: { true }, rawBatchID: 1, savedPath: "fixture.m4a", audioDigest: { nil })
+        XCTAssertEqual(missingAudio.0, .audioMissing)
+        XCTAssertNil(missingAudio.1)
+    }
+}
+
 /// Controlled recognizer output, the real audio writer/decoder and private SQLite.
 /// These validate publication/durability, not Apple model quality or speed.
 final class NativeFirstPassPersistenceTests: XCTestCase {
@@ -462,6 +515,216 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         XCTAssertEqual(calls, 0)
     }
 
+    func testPendingNativeDraftPublishesAfterLaterImmediateLookupWithoutCPU() async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let fence = NativeMutationFence()
+        let run = await start(cpu: cpu, governor: governor, provider: nil, draftProvider: { batch in
+            if batch.source == .microphone { return await probe.pending(batch) }
+            return .immediate(.init(batch: batch, text: "Headphone fixture arrived immediately."))
+        })
+        run.continuation.yield(sample())
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        let original = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(original?.transcriptStatus, "pending")
+        XCTAssertEqual(original?.text, "")
+
+        run.continuation.yield(sample(source: .system, mappedSystem: true))
+        try await wait { try await self.queries.searchTranscriptions(query: "Headphone").count == 1 }
+        pending.yield("Deferrednative fixture arrived later.", fence: fence)
+        try await wait { try await self.queries.searchTranscriptions(query: "Deferrednative").count == 1 }
+        await assertNativeUsedNoCPU(cpu, governor)
+        await stop(run)
+        try await reopenDatabase()
+
+        let durable = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(durable?.text, "Deferrednative fixture arrived later.")
+        XCTAssertEqual(durable?.transcriptStatus, "needs_repair")
+        XCTAssertEqual(durable?.audioPath, pending.batch.relativePath)
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(pending.batch.relativePath))
+        XCTAssertEqual(decoded.data.count, Int(pending.batch.frameCount) * 2)
+        let hits = try await queries.searchTranscriptions(query: "Deferrednative")
+        XCTAssertEqual(hits.map(\.id), [pending.batch.rawBatchID])
+    }
+
+    #if DEBUG
+    func testPendingNativeDraftPublishesForForcedRecoveryPCM() async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let run = await start(cpu: cpu, governor: governor, forceRecoveryPCM: true, provider: nil,
+                              draftProvider: { await probe.pending($0) })
+        let captured = sample()
+        run.continuation.yield(captured)
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        XCTAssertTrue(AudioRecoveryPath.isRecording(pending.batch.relativePath))
+        pending.yield("Recoverydraft fixture from saved PCM.", fence: NativeMutationFence())
+        try await wait { try await self.queries.searchTranscriptions(query: "Recoverydraft").count == 1 }
+
+        let durable = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(durable?.transcriptStatus, "needs_repair")
+        XCTAssertEqual(durable?.audioPath, pending.batch.relativePath)
+        let decoded = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(pending.batch.relativePath))
+        XCTAssertEqual(decoded.data, captured.audioData)
+        await assertNativeUsedNoCPU(cpu, governor)
+        await stop(run)
+    }
+
+    func testPendingNativeGrantRevokedAtCommitRollsBackSearchableWords() async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let fence = NativeMutationFence()
+        let staged = expectation(description: "SQLite stages the late draft before revocation")
+        await queries.setPendingTransactionWillCommitForTesting {
+            fence.invalidate()
+            staged.fulfill()
+        }
+        let run = await start(cpu: cpu, governor: governor, provider: nil,
+                              draftProvider: { await probe.pending($0) })
+        run.continuation.yield(sample())
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        pending.yield("Revokedlate fixture text.", fence: fence)
+        await fulfillment(of: [staged], timeout: 5)
+        // The actor turn after the hook observes the transaction's final outcome.
+        await queries.setPendingTransactionWillCommitForTesting(nil)
+        let saved = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(saved?.transcriptStatus, "pending")
+        XCTAssertEqual(saved?.text, "")
+        let hits = try await queries.searchTranscriptions(query: "Revokedlate")
+        XCTAssertTrue(hits.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(pending.batch.relativePath).path))
+        await assertNativeUsedNoCPU(cpu, governor)
+        await stop(run)
+    }
+    #endif
+
+    func testPendingNativeDraftCannotReplaceChangedOriginal() async throws {
+        try await checkPendingDraftDoesNotPublish { pending in
+            let url = self.root.appendingPathComponent(pending.batch.relativePath)
+            let original = try Data(contentsOf: url)
+            try (original + Data([0])).write(to: url, options: .atomic)
+        }
+    }
+
+    func testPendingNativeDraftCannotReplaceEditedPendingRow() async throws {
+        try await checkPendingDraftDoesNotPublish { pending in
+            try await self.queries.updateBatchOutcome(id: pending.batch.rawBatchID, text: "Edited fixture words.",
+                transcriptStatus: "pending", detectedLanguage: nil, audioVariant: "raw", qualityFlags: nil)
+        } verify: { saved in
+            XCTAssertEqual(saved, "Edited fixture words.")
+        }
+    }
+
+    func testPendingNativeDraftCannotPublishAlongsideCompletedSibling() async throws {
+        try await checkPendingDraftDoesNotPublish { pending in
+            let origin = pending.batch.range.source.approximateOrigin
+            _ = try await self.queries.insertTranscription(sessionID: nil, text: "Completed fixture words.",
+                startTime: origin, endTime: origin.addingTimeInterval(1), source: pending.batch.source,
+                confidence: nil, words: [], batchAudioPath: pending.batch.relativePath)
+        }
+        let siblings = try await queries.searchTranscriptions(query: "Completed")
+        XCTAssertEqual(siblings.map(\.text), ["Completed fixture words."])
+    }
+
+    func testPendingNativeDraftTimeoutLeavesRecordingForCPUFallback() async throws {
+        let cpuText = "CPU fallback recovered the retained recording."
+        let cpu = NativeReuseCPU(text: cpuText), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let expired = expectation(description: "Unfinished native response is released at its deadline")
+        let run = await start(cpu: cpu, governor: governor, provider: nil,
+                              draftProvider: { await probe.pending($0, onTermination: { expired.fulfill() }) })
+        run.continuation.yield(sample())
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        await fulfillment(of: [expired], timeout: 6)
+        XCTAssertGreaterThanOrEqual(pending.requestedAt.duration(to: .now), .seconds(3))
+        pending.assertTerminated()
+        let saved = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(saved?.transcriptStatus, "pending")
+        XCTAssertEqual(saved?.text, "")
+        await assertNativeUsedNoCPU(cpu, governor)
+
+        await governor.grantOne()
+        try await wait { try await self.queries.searchTranscriptions(query: "recovered").count == 1 }
+        let calls = await cpu.calls
+        XCTAssertGreaterThan(calls, 0)
+        await stop(run)
+    }
+
+    func testStoppingCancelsPendingNativeDraftAndLeavesOriginal() async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let released = expectation(description: "Stop releases the unfinished response")
+        let run = await start(cpu: cpu, governor: governor, provider: nil,
+                              draftProvider: { await probe.pending($0, onTermination: { released.fulfill() }) })
+        run.continuation.yield(sample())
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        await stop(run)
+        await fulfillment(of: [released], timeout: 1)
+        pending.assertTerminated()
+        let saved = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(saved?.transcriptStatus, "pending")
+        XCTAssertEqual(saved?.text, "")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(pending.batch.relativePath).path))
+        await assertNativeUsedNoCPU(cpu, governor)
+    }
+
+    func testCPUClaimReleasesPendingNativeDraftAndCompletesFullPass() async throws {
+        let releaseCPU = AsyncStream<Void>.makeStream()
+        defer { releaseCPU.continuation.finish() }
+        let cpu = NativeReuseCPU(text: "Fullpass fixture completed the recording.") {
+            for await _ in releaseCPU.stream {}
+        }
+        let governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let lostClaim = expectation(description: "CPU claim releases the competing native response")
+        let run = await start(cpu: cpu, governor: governor, provider: nil,
+                              draftProvider: { await probe.pending($0, onTermination: { lostClaim.fulfill() }) })
+        run.continuation.yield(sample())
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        await governor.grantOne()
+        try await wait { await cpu.calls == 1 }
+        await fulfillment(of: [lostClaim], timeout: 1)
+        pending.assertTerminated()
+        let duringCPU = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(duringCPU?.transcriptStatus, "pending")
+        XCTAssertEqual(duringCPU?.text, "")
+
+        releaseCPU.continuation.finish()
+        try await wait { try await self.queries.searchTranscriptions(query: "Fullpass").count == 1 }
+        await stop(run)
+    }
+
+    private func pendingDraft(from probe: NativePendingDraftProbe,
+                              governor: NativeReuseGovernor) async throws -> NativePendingDraftProbe.Candidate {
+        // The fresh lane only requests a permit after the initial lookup releases the row.
+        try await wait { await governor.kinds.contains(.freshTranscription) }
+        let candidate = await probe.candidate
+        return try XCTUnwrap(candidate)
+    }
+
+    private func assertNativeUsedNoCPU(_ cpu: NativeReuseCPU, _ governor: NativeReuseGovernor) async {
+        let calls = await cpu.calls, initializations = await cpu.initializations, releases = await governor.releases
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(initializations, 0)
+        XCTAssertEqual(releases, 0)
+    }
+
+    private func checkPendingDraftDoesNotPublish(
+        change: (NativePendingDraftProbe.Candidate) async throws -> Void,
+        verify: (String?) -> Void = { XCTAssertEqual($0, "") }
+    ) async throws {
+        let cpu = NativeReuseCPU(), governor = NativeReuseGovernor(), probe = NativePendingDraftProbe()
+        let published = expectation(description: "Invalid late response must never commit")
+        published.isInverted = true
+        let run = await start(cpu: cpu, governor: governor, provider: nil,
+                              draftProvider: { await probe.pending($0) }, onCommit: { _ in published.fulfill() })
+        run.continuation.yield(sample())
+        let pending = try await pendingDraft(from: probe, governor: governor)
+        try await change(pending)
+        pending.yield("Invalidlate fixture text.", fence: NativeMutationFence())
+        await fulfillment(of: [published], timeout: 1)
+        let saved = try await queries.getContextEntry(id: pending.batch.rawBatchID)
+        XCTAssertEqual(saved?.transcriptStatus, "pending")
+        verify(saved?.text)
+        let hits = try await queries.searchTranscriptions(query: "Invalidlate")
+        XCTAssertTrue(hits.isEmpty)
+        await assertNativeUsedNoCPU(cpu, governor)
+        await stop(run)
+    }
+
     func testCompanionOwnedRepairsDoNotHideLaterUnownedWork() async throws {
         let cpu = NativeReuseCPU(), governor = NativeReuseGovernor()
         let writer = AudioSegmentWriter(storageRoot: root)
@@ -497,7 +760,9 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
                        compactContainerPadding: Bool = false,
                        forceRecoveryPCM: Bool = false,
                        repairOwner: AudioProcessingManager.DeferredRepairOwner? = nil,
-                       provider: AudioProcessingManager.NativeFirstPassProvider?) async -> NativeReuseRun {
+                       provider: AudioProcessingManager.NativeFirstPassProvider?,
+                       draftProvider: (@Sendable (NativeFirstPassBatch) async throws -> NativeDraftReply)? = nil,
+                       onCommit: AudioProcessingManager.CommittedBatchHandler? = nil) async -> NativeReuseRun {
         let writer = AudioSegmentWriter(storageRoot: root, compactContainerPadding: compactContainerPadding)
         #if DEBUG
         if forceRecoveryPCM { await writer.simulateUnsupportedAACForTesting() }
@@ -512,7 +777,11 @@ final class NativeFirstPassPersistenceTests: XCTestCase {
         await manager.setWindowedQualityReader(media.reader(queries: queries, database: database))
         let ownershipInstalled = await manager.setDeferredRepairOwner(repairOwner)
         XCTAssertTrue(ownershipInstalled)
-        let installed = await manager.setNativeFirstPassProvider(provider)
+        let callbackInstalled = await manager.setCommittedBatchHandler(onCommit)
+        XCTAssertTrue(callbackInstalled)
+        let installed: Bool
+        if let draftProvider { installed = await manager.setNativeDraftProvider(draftProvider) }
+        else { installed = await manager.setNativeFirstPassProvider(provider) }
         XCTAssertTrue(installed)
         let pair = AsyncStream<CapturedAudio>.makeStream()
         let task = Task { await manager.startProcessing(audioStream: pair.stream) }
@@ -646,6 +915,39 @@ private actor NativeReuseProbe {
     var batch: NativeFirstPassBatch?
     func receive(_ batch: NativeFirstPassBatch) { self.batch = batch }
 }
+private actor NativePendingDraftProbe {
+    struct Candidate: Sendable {
+        let batch: NativeFirstPassBatch
+        let continuation: AsyncStream<NativeFirstPassText>.Continuation
+        let requestedAt = ContinuousClock.now
+
+        func yield(_ text: String, fence: NativeMutationFence) {
+            let range = batch.range.source.startSample..<(batch.range.source.startSample + batch.frameCount)
+            let draft = NativeFirstPassText(batch: batch, text: text, recognisedRanges: [range])
+            guard case .enqueued = continuation.yield(draft.admitted(by: fence)) else {
+                XCTFail("The pending draft must still be accepted by the response stream")
+                return
+            }
+        }
+
+        func assertTerminated(file: StaticString = #filePath, line: UInt = #line) {
+            guard case .terminated = continuation.yield(.init(batch: batch, text: "Closed stream fixture.")) else {
+                XCTFail("A discarded response cannot receive later values", file: file, line: line)
+                return
+            }
+        }
+    }
+
+    private(set) var candidate: Candidate?
+
+    func pending(_ batch: NativeFirstPassBatch, onTermination: (@Sendable () -> Void)? = nil) -> NativeDraftReply {
+        let pair = AsyncStream<NativeFirstPassText>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        pair.continuation.onTermination = { _ in onTermination?() }
+        candidate = Candidate(batch: batch, continuation: pair.continuation)
+        return .pending(pair.stream)
+    }
+}
+
 private actor NativeReuseGovernor: BackgroundProcessingProtocol {
     private var grants = 0
     var releases = 0
@@ -664,7 +966,11 @@ private actor NativeReuseCPU: TranscriptionProtocol {
     var calls = 0
     var initializations = 0
     var firstAudio: Data?
-    init(text: String = "Stuart confirmed twelve dollars.") { self.text = text }
+    private let beforeReturn: (@Sendable () async -> Void)?
+    init(text: String = "Stuart confirmed twelve dollars.", beforeReturn: (@Sendable () async -> Void)? = nil) {
+        self.text = text
+        self.beforeReturn = beforeReturn
+    }
     func initialize() { initializations += 1 }
     func cleanup() {}
     func transcribe(_ audioData: Data) async throws -> TranscriptionResult { .init(text: "CPU fallback") }
@@ -672,6 +978,7 @@ private actor NativeReuseCPU: TranscriptionProtocol {
         calls += 1
         if firstAudio == nil { firstAudio = audioData }
         XCTAssertFalse(audioData.isEmpty)
+        await beforeReturn?()
         return .init(text: text, words: text.isEmpty ? [] : [
             .init(word: text, start: 0, end: 1, confidence: 0.99)
         ], language: "en", duration: 1)

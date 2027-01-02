@@ -279,6 +279,12 @@ private struct AwaitingWindowedExcerpt: Sendable {
     let arrival: WindowedExcerptArrival
 }
 
+private extension NativeFirstPassBatch {
+    func recordSave(_ outcome: NativeDraftReceipt.Save) {
+        NativeDraftReceipt.save(outcome, source: source)
+    }
+}
+
 private struct PersistedAudioBatch: Sendable {
     let batch: AudioBatch
     let rawBatchID: Int64?
@@ -378,7 +384,13 @@ public actor AudioProcessingManager {
     /// Sticky disclosure: canonical recordings survive a failed optional context registration.
     public private(set) var hasPersistedBatchCallbackFailure = false
     public typealias NativeFirstPassProvider = @Sendable (NativeFirstPassBatch) async throws -> NativeFirstPassText?
-    private var nativeFirstPassProvider: NativeFirstPassProvider?
+    package typealias NativeDraftProvider = @Sendable (NativeFirstPassBatch) async throws -> NativeDraftReply
+    private var nativeFirstPassProvider: NativeDraftProvider?
+    // Waiting for a final Apple event must never hold up the next
+    // publication, an admitted transcription, or the audio writer.
+    private var lateNativeTasks: [Int64: Task<Void, Never>] = [:]
+    private var committingNative: Set<Int64> = []
+    private var nativeWriteRevision: UInt64 = 0
     /// Snapshot already decoded windows. Never start a model or wait for a hypothesis here.
     public typealias WindowedExcerptProvider = @Sendable (NativeFirstPassBatch, Data) -> WindowedRecordingExcerpt?
     public typealias AwaitWindowedExcerpt = @Sendable (NativeFirstPassBatch, Data) -> WindowedExcerptArrival?
@@ -517,6 +529,13 @@ public actor AudioProcessingManager {
     @discardableResult
     public func setNativeFirstPassProvider(when enabled: @escaping @Sendable () -> Bool = { true },
                                            _ provider: NativeFirstPassProvider?) -> Bool {
+        guard let provider else { return setNativeDraftProvider(when: enabled, nil) }
+        return setNativeDraftProvider(when: enabled) { proof in .immediate(try await provider(proof)) }
+    }
+
+    @discardableResult
+    package func setNativeDraftProvider(when enabled: @escaping @Sendable () -> Bool = { true },
+                                        _ provider: NativeDraftProvider?) -> Bool {
         guard !isProcessing else { return false }
         nativeFirstPassProvider = provider
         nativeDraftsRequested = enabled
@@ -674,6 +693,7 @@ public actor AudioProcessingManager {
     public func stopProcessing() async {
         guard let task = ingestionTask else { return }
         task.cancel()
+        for waiter in lateNativeTasks.values { waiter.cancel() }
         await task.value
     }
 
@@ -910,34 +930,49 @@ public actor AudioProcessingManager {
     private func scheduleNativePublication(_ persisted: PersistedAudioBatch) {
         guard governor != nil, let id = persisted.rawBatchID,
               persisted.windowedExcerpt != nil || nativeFirstPassBatches[id] != nil,
-              nativePublicationTasks[id] == nil, nativePublicationTasks.count < 64 else { return }
+              nativePublicationTasks[id] == nil else { return }
+        guard nativePublicationTasks.count < 64 else {
+            // The fallback can still consume this proof. Queue pressure is
+            // independent of its eventual save or expiry.
+            if let proof = nativeFirstPassBatches[id] { NativeDraftReceipt.queueFull(source: proof.source) }
+            return
+        }
         let predecessor = nativePublicationTail
         // Never retain captured PCM in a deferred publication task.
         let saved = persisted.spooledToDisk()
         if saved.windowedExcerpt != nil { pendingWindowPublications.insert(id) }
         let task = Task(priority: .utility) {
             if let predecessor { await predecessor.value }
-            await BackgroundProcessingContext.$permit.withValue(nil) {
+            let outcome = await BackgroundProcessingContext.$permit.withValue(nil) {
+                var outcome: NativeDraftReceipt.Save = .staleRow
                 do {
                     try Task.checkCancellation()
-                    guard let proof = saved.windowedExcerpt?.excerpt.recording ?? self.nativeFirstPassBatches[id],
-                          let url = saved.savedBatchURL,
-                          Self.nativeFileDigest(url) == proof.encodedSHA256 else { throw PendingAudioCompletionError.staleRow }
+                    guard let proof = saved.windowedExcerpt?.excerpt.recording ?? self.nativeFirstPassBatches[id]
+                    else { throw PendingAudioCompletionError.staleRow }
+                    guard let url = saved.savedBatchURL, Self.nativeFileDigest(url) == proof.encodedSHA256 else {
+                        outcome = .mediaChanged
+                        throw PendingAudioCompletionError.staleRow
+                    }
                     let version = saved.windowedExcerpt == nil ? nil : SavedAACVersion(url)
                     // A capture-time native result can arrive before any quality
                     // permit. Carry the same verified media into its short commit
                     // that a first pass after restart would need.
                     var publicationBatch = saved
                     let decoded: AudioBatch
+                    outcome = .decodeFailed
                     if let row = saved.pendingRecord, row.requiresVerifiedRecoveryPCM,
                        self.nativeFirstPassBatches[id] != nil {
-                        guard let reader = self.windowedQualityReader else { throw PendingAudioCompletionError.staleRow }
+                        guard let reader = self.windowedQualityReader else {
+                            outcome = .readerMissing
+                            throw PendingAudioCompletionError.staleRow
+                        }
                         let verified = try await reader.decode(row, at: url)
                         publicationBatch.verifiedQualityMedia = verified.media
                         decoded = AudioBatch(audioData: verified.audio.data, source: row.source,
                             startTimestamp: row.startTime, endTimestamp: row.endTime, duration: verified.audio.duration,
                             sampleRate: verified.audio.sampleRate, channels: 1)
                     } else { decoded = try self.loadBatchForTranscription(saved) }
+                    outcome = saved.windowedExcerpt == nil ? .staleRow : .windowed
                     if try await !self.reuseNativeFirstPass(publicationBatch, decoded: decoded),
                        let publication = saved.windowedExcerpt, let row = saved.pendingRecord,
                        let queries = self.transcriptionQueries, self.windowedDraftsRequested(),
@@ -953,14 +988,15 @@ public actor AudioProcessingManager {
                     }
                 } catch is CancellationError {
                     // The canonical pending row remains available after restart.
+                    outcome = .cancelled
                 } catch {
                     Log.warning("Native draft publication deferred; saved audio retains CPU fallback", category: .processing)
                 }
+                return outcome
             }
             self.pendingWindowPublications.remove(id)
             self.nativePublicationTasks[id] = nil
-            self.nativeFirstPassBatches[id] = nil
-            self.nativeFirstPassOrder.removeAll { $0 == id }
+            self.removeNativeDraft(id)?.recordSave(outcome)
         }
         nativePublicationTasks[id] = task
         nativePublicationTail = task
@@ -1151,18 +1187,18 @@ public actor AudioProcessingManager {
 
         if rawBatchID == nil { recordingSaves.failures.insert(batch.source) }
 
-        func proof(for id: Int64, path: String, sha256: String) -> NativeFirstPassBatch? {
-            NativeFirstPassBatch(rawBatchID: id, relativePath: path, encodedSHA256: sha256,
-                frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
-                source: batch.source, sampleRate: batch.sampleRate, channels: batch.channels,
-                ranges: batch.sourceRanges, mappingIncomplete: batch.sourceMappingIncomplete)
-        }
         // The existing native reuse trial is independent of media registration.
-        if nativeFirstPassProvider != nil, nativeDraftsRequested(), let rawBatchID, let path = savedBatchPath,
-           let fileURL = savedBatchURL, let digest = Self.nativeFileDigest(fileURL),
-           let native = proof(for: rawBatchID, path: path, sha256: digest) {
-            nativeFirstPassBatches[rawBatchID] = native; nativeFirstPassOrder.append(rawBatchID)
-            while nativeFirstPassOrder.count > 64 { nativeFirstPassBatches[nativeFirstPassOrder.removeFirst()] = nil }
+        let (outcome, proof) = Self.nativeDraftProof(for: batch, providerAvailable: nativeFirstPassProvider != nil,
+            enabled: nativeDraftsRequested, rawBatchID: rawBatchID, savedPath: savedBatchPath,
+            audioDigest: { savedBatchURL.flatMap(Self.nativeFileDigest) })
+        NativeDraftReceipt.proof(outcome, source: batch.source)
+        if let proof {
+            nativeFirstPassBatches[proof.rawBatchID] = proof
+            nativeFirstPassOrder.append(proof.rawBatchID)
+            while nativeFirstPassOrder.count > 64 {
+                let expired = nativeFirstPassBatches.removeValue(forKey: nativeFirstPassOrder.removeFirst())
+                if governor != nil { expired?.recordSave(.proofExpired) }
+            }
         }
 
         var registered = batch.sourceRanges.isEmpty
@@ -1185,7 +1221,7 @@ public actor AudioProcessingManager {
                 // Use the digest already computed at registration. A missing or
                 // failed registration leaves the original queued.
                 if let manifest = media, windowedDraftsRequested(),
-                   let recorded = proof(for: rawBatchID, path: path, sha256: manifest.sha256) {
+                   let recorded = Self.makeNativeFirstPassProof(for: batch, id: rawBatchID, path: path, digest: manifest.sha256) {
                     if governor != nil, let version = SavedAACVersion(fileURL), version.size == fileSize,
                        let arrival = awaitWindowedExcerpt?(recorded, batch.audioData) {
                         awaitingWindow = .init(recording: recorded, manifest: manifest, version: version, arrival: arrival)
@@ -1209,8 +1245,14 @@ public actor AudioProcessingManager {
                 try await audioWriter.finishRecoveryRecording(interruptedSave)
             } catch {
                 pendingRecord = nil
-                nativeFirstPassBatches[rawBatchID] = nil
-                nativeFirstPassOrder.removeAll { $0 == rawBatchID }
+                let removed = removeNativeDraft(rawBatchID)
+                if governor != nil {
+                    switch error {
+                    case is CancellationError: removed?.recordSave(.cancelled)
+                    case PendingAudioCompletionError.staleRow: removed?.recordSave(.staleRow)
+                    default: removed?.recordSave(.writeFailed)
+                    }
+                }
                 Log.warning("[Audio] Recording registration receipt remains pending", category: .processing)
             }
         }
@@ -1511,6 +1553,7 @@ public actor AudioProcessingManager {
                         }
                         let isRepair = recentRepair || kind == .ambientSpeech
                         validatingSelection = true
+                        let revision = nativeWriteRevision
                         let isCurrent = try await queueReader.automaticPendingRawBatchMatches(row, isRepair: isRepair)
                         queueReadFailures = 0
                         readingQueue = false
@@ -1522,8 +1565,12 @@ public actor AudioProcessingManager {
                             deferAudioRetry(row.id, delay: .seconds(5))
                             return false
                         }
-                        guard acceptedCaptureWrite == nil, nativePublicationTasks[row.id] == nil else { return false }
+                        guard acceptedCaptureWrite == nil, nativePublicationTasks[row.id] == nil,
+                              revision == nativeWriteRevision, !committingNative.contains(row.id) else { return false }
                         try BackgroundProcessingContext.checkCancellation()
+                        // Do not wait on a recogniser that has already used
+                        // its first second. CPU now owns this exact row.
+                        if !isRepair { lateNativeTasks[row.id]?.cancel() }
                         lastAutomaticTurnWasRepair = isRepair
                         if isRepair {
                             lastRepairWasRecent = recentRepair
@@ -1636,6 +1683,8 @@ public actor AudioProcessingManager {
 
     private func cancelLiveTranscriptionQueue() async {
         let late = latePublications.values.map(\.task)
+        let pendingNative = Array(lateNativeTasks.values)
+        for task in pendingNative { task.cancel() }
         let publications = nativePublicationTasks
         for (id, task) in publications where Task.isCancelled || !pendingWindowPublications.contains(id) {
             task.cancel()
@@ -1646,6 +1695,7 @@ public actor AudioProcessingManager {
         if Task.isCancelled { for task in late { task.cancel() } }
         await withTaskCancellationHandler {
             for task in publications.values { await task.value }
+            for task in pendingNative { await task.value }
             for task in late { await task.value }
         } onCancel: {
             for task in publications.values { task.cancel() }
@@ -1722,7 +1772,8 @@ public actor AudioProcessingManager {
         if !requiresVerifiedMedia, let id = persistedBatch.rawBatchID,
            let proof = nativeFirstPassBatches[id],
            let url = persistedBatch.savedBatchURL, Self.nativeFileDigest(url) != proof.encodedSHA256 {
-            nativeFirstPassBatches[id] = nil; nativeFirstPassOrder.removeAll { $0 == id }
+            let removed = removeNativeDraft(id)
+            if governor != nil { removed?.recordSave(.mediaChanged) }
         }
         do {
             if let pending = persistedBatch.pendingRecord,
@@ -2118,6 +2169,39 @@ public actor AudioProcessingManager {
         }
     }
 
+    private static func makeNativeFirstPassProof(for batch: AudioBatch, id: Int64, path: String, digest: String) -> NativeFirstPassBatch? {
+        NativeFirstPassBatch(rawBatchID: id, relativePath: path, encodedSHA256: digest,
+            frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
+            source: batch.source, sampleRate: batch.sampleRate, channels: batch.channels,
+            ranges: batch.sourceRanges, mappingIncomplete: batch.sourceMappingIncomplete)
+    }
+
+    static func nativeDraftProof(for batch: AudioBatch, providerAvailable: Bool, enabled: () -> Bool,
+                                 rawBatchID: Int64?, savedPath: String?, audioDigest: () -> String?)
+        -> (NativeDraftReceipt.Proof, NativeFirstPassBatch?) {
+        guard providerAvailable else { return (.providerMissing, nil) }
+        guard enabled() else { return (.disabled, nil) }
+        guard let rawBatchID, let savedPath else { return (.saveMissing, nil) }
+        guard let digest = audioDigest() else { return (.audioMissing, nil) }
+        if let proof = makeNativeFirstPassProof(for: batch, id: rawBatchID, path: savedPath, digest: digest) {
+            return (.eligible, proof)
+        }
+        guard !batch.sourceMappingIncomplete else { return (.mappingIncomplete, nil) }
+        guard let range = batch.sourceRanges.first else { return (.mappingMissing, nil) }
+        guard batch.sourceRanges.count == 1 else { return (.mappingSplit, nil) }
+        if batch.sampleRate == 16_000, batch.channels == 1, range.source.isValid,
+           range.batchStartSample != 0 || range.source.sampleCount != batch.audioData.count / 2 {
+            return (.mappingIncomplete, nil)
+        }
+        return (.ineligible, nil)
+    }
+
+    private func removeNativeDraft(_ id: Int64) -> NativeFirstPassBatch? {
+        guard let draft = nativeFirstPassBatches.removeValue(forKey: id) else { return nil }
+        nativeFirstPassOrder.removeAll { $0 == id }
+        return draft
+    }
+
     private static func nativeFileDigest(_ url: URL) -> String? {
         // Bounded even if the path has been replaced since registration.
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -2130,38 +2214,153 @@ public actor AudioProcessingManager {
     private func reuseNativeFirstPass(_ persisted: PersistedAudioBatch, decoded: AudioBatch) async throws -> Bool {
         guard governor != nil, let pending = persisted.pendingRecord, pending.windowedExcerpt == nil,
               !pending.requiresVerifiedRecoveryMedia, !pending.needsFirstPassRepair,
-              let proof = nativeFirstPassBatches.removeValue(forKey: pending.id) else { return false }
-        nativeFirstPassOrder.removeAll { $0 == pending.id }
-        guard let provider = nativeFirstPassProvider, let url = persisted.savedBatchURL,
-              pending.audioPath == proof.relativePath, pending.source == proof.source, decoded.source == proof.source,
-              decoded.sampleRate == 16_000, decoded.channels == 1,
-              decoded.audioData.count == proof.frameCount * 2,
-              Self.nativeFileDigest(url) == proof.encodedSHA256 else { return false }
+              let proof = removeNativeDraft(pending.id) else { return false }
+        var outcome: NativeDraftReceipt.Save? = .providerFailed
+        defer { if let outcome { proof.recordSave(outcome) } }
+        guard let provider = nativeFirstPassProvider else { return false }
+        outcome = .mediaChanged
+        guard let url = persisted.savedBatchURL else { return false }
+        outcome = .staleRow
+        guard pending.audioPath == proof.relativePath, pending.source == proof.source else { return false }
+        outcome = .decodeFailed
+        guard decoded.source == proof.source, decoded.sampleRate == 16_000, decoded.channels == 1,
+              decoded.audioData.count == proof.frameCount * 2 else { return false }
+        outcome = .mediaChanged
+        guard Self.nativeFileDigest(url) == proof.encodedSHA256 else { return false }
         // Decoding and file identity must both agree with the capture-time proof.
         // This bounded wait belongs to the independent publication task, not
         // capture ingestion or CPU admission. Cancellation preserves the row.
-        let result: NativeFirstPassText?
-        do { result = try await provider(proof) }
-        catch { try BackgroundProcessingContext.checkCancellation(); return false }
+        let version = SavedAACVersion(url)
+        let reply: NativeDraftReply
+        do { reply = try await provider(proof) }
+        catch {
+            outcome = .cancelled
+            try BackgroundProcessingContext.checkCancellation()
+            if !(error is CancellationError) { outcome = .providerFailed }
+            return false
+        }
+        outcome = .cancelled
         try BackgroundProcessingContext.checkCancellation()
-        guard let result, result.batch == proof,
-              !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              result.text.utf8.count <= 32_768,
-              Self.nativeFileDigest(url) == proof.encodedSHA256 else { return false }
-        try await updatePendingOutcome(persisted, text: result.text, transcriptStatus: "needs_repair",
-            detectedLanguage: nil, audioVariant: AudioEnhancementVariant.raw.rawValue,
-            qualityFlags: AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending,
-            nativeSpeechRanges: result.recognisedRanges, nativeUpdateRanges: result.nativeUpdateRanges,
-            nativePublicationGrant: result.publicationGrant)
+        switch reply {
+        case .immediate(let result):
+            guard let result else { outcome = .noResult; return false }
+            outcome = nil
+            return try await commitNativeFirstPass(result, proof: proof, persisted: persisted, url: url,
+                                                   grant: result.publicationGrant)
+        case .pending(let stream):
+            guard let version, version.size == pending.audioSize, SavedAACVersion(url) == version else {
+                outcome = .mediaChanged
+                return false
+            }
+            // The PCM was already decoded above. Keep only its verified
+            // identity while awaiting an ordered finalisation event.
+            var saved = persisted.spooledToDisk()
+            saved.awaitingWindow = nil
+            saved.verifiedQualityMedia = persisted.verifiedQualityMedia
+            outcome = .staleRow
+            guard saved.isSpooledToDisk, scheduleLateNative(stream, proof: proof, saved: saved,
+                                                            url: url, version: version) else { return false }
+            outcome = nil // The joined waiter owns the final receipt.
+            return false
+        }
+    }
+
+    private static func lateAnswer(_ stream: AsyncStream<NativeFirstPassText>,
+                                   until expiry: ContinuousClock.Instant) async -> NativeFirstPassText? {
+        await withTaskGroup(of: NativeFirstPassText?.self) { group in
+            group.addTask {
+                var replies = stream.makeAsyncIterator()
+                return await replies.next()
+            }
+            group.addTask {
+                try? await Task.sleep(until: expiry, clock: .continuous)
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+
+    private func scheduleLateNative(_ stream: AsyncStream<NativeFirstPassText>, proof: NativeFirstPassBatch,
+                                    saved: PersistedAudioBatch, url: URL, version: SavedAACVersion) -> Bool {
+        let id = proof.rawBatchID
+        guard let owner = ingestionTask, !owner.isCancelled, !Task.isCancelled,
+              nativeDraftsRequested(), lateNativeTasks.count < 4,
+              lateNativeTasks[id] == nil, activePendingRowID != id, activeRepairRowID != id else { return false }
+        let expiry = ContinuousClock.now.advanced(by: .seconds(4))
+        lateNativeTasks[id] = Task(priority: .utility) {
+            defer { self.lateNativeTasks[id] = nil }
+            let result = await Self.lateAnswer(stream, until: expiry)
+            guard !Task.isCancelled, !owner.isCancelled, self.nativeDraftsRequested() else {
+                proof.recordSave(.cancelled)
+                return
+            }
+            guard let result, ContinuousClock.now < expiry else {
+                proof.recordSave(.noResult)
+                return
+            }
+            guard result.batch == proof, let grant = result.publicationGrant,
+                  !result.recognisedRanges.isEmpty, result.recognisedRanges.count <= 128 else {
+                proof.recordSave(.invalid)
+                return
+            }
+            guard self.activePendingRowID != id, self.activeRepairRowID != id,
+                  self.publishingLate[id] == nil, self.committingNative.insert(id).inserted else {
+                proof.recordSave(.staleRow)
+                return
+            }
+            defer { self.finishNativeWrite(id) }
+            let live = self.nativeDraftsRequested
+            let checked = grant.checkingLateOriginal {
+                !owner.isCancelled && ContinuousClock.now < expiry && live() && SavedAACVersion(url) == version
+            }
+            // The shared writer verifies the original digest and guarded row
+            // and reports any failure. CPU fallback retains an unchanged row.
+            _ = try? await self.commitNativeFirstPass(result, proof: proof, persisted: saved, url: url, grant: checked)
+        }
+        return true
+    }
+
+    private func finishNativeWrite(_ id: Int64) {
+        if committingNative.remove(id) != nil { nativeWriteRevision &+= 1 }
+    }
+
+    private func commitNativeFirstPass(_ result: NativeFirstPassText, proof: NativeFirstPassBatch,
+                                       persisted: PersistedAudioBatch, url: URL, grant: NativeFirstPassGrant?) async throws -> Bool {
+        var outcome: NativeDraftReceipt.Save? = .cancelled
+        defer { if let outcome { proof.recordSave(outcome) } }
+        try BackgroundProcessingContext.checkCancellation()
+        guard result.batch == proof else { outcome = .invalid; return false }
+        guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { outcome = .empty; return false }
+        guard result.text.utf8.count <= 32_768 else { outcome = .invalid; return false }
+        guard Self.nativeFileDigest(url) == proof.encodedSHA256 else { outcome = .mediaChanged; return false }
+        do {
+            try await updatePendingOutcome(persisted, text: result.text, transcriptStatus: "needs_repair",
+                detectedLanguage: nil, audioVariant: AudioEnhancementVariant.raw.rawValue,
+                qualityFlags: AudioPreparationMetadata.nativeFirstPassPending + "," + AudioPreparationMetadata.firstPassRepairPending,
+                nativeSpeechRanges: result.recognisedRanges, nativeUpdateRanges: result.nativeUpdateRanges,
+                nativePublicationGrant: grant, nativeDraft: proof)
+            outcome = nil // The writer has already reported its outcome.
+        } catch {
+            switch error {
+            case is CancellationError: outcome = .cancelled
+            case PendingAudioCompletionError.staleRow: outcome = .staleRow
+            default: outcome = .writeFailed
+            }
+            throw error
+        }
         return true
     }
 
     private func updatePendingOutcome(_ persisted: PersistedAudioBatch, text: String,
         transcriptStatus: String, detectedLanguage: String?, audioVariant: String, qualityFlags: String?,
         nativeSpeechRanges: [Range<Int64>] = [], nativeUpdateRanges: [Range<Int64>] = [],
-        nativePublicationGrant: NativeFirstPassGrant? = nil) async throws {
+        nativePublicationGrant: NativeFirstPassGrant? = nil, nativeDraft: NativeFirstPassBatch? = nil) async throws {
         try BackgroundProcessingContext.checkCancellation()
-        guard let pending = persisted.pendingRecord, let queries = transcriptionQueries else { return }
+        guard let pending = persisted.pendingRecord, let queries = transcriptionQueries else {
+            nativeDraft?.recordSave(.writeFailed)
+            return
+        }
         guard try await queries.updatePendingRawBatchOutcome(pending, text: text,
             transcriptStatus: transcriptStatus, detectedLanguage: detectedLanguage,
             audioVariant: audioVariant, qualityFlags: qualityFlags,
@@ -2170,6 +2369,10 @@ public actor AudioProcessingManager {
             nativeUpdateRanges: nativeUpdateRanges, nativePublicationGrant: nativePublicationGrant) else {
             throw PendingAudioCompletionError.staleRow
         }
+        // Optional companion enrichment happens after the durable commit.
+        // It must not hold the row away from the next quality pass.
+        if nativePublicationGrant?.requiresUntouchedRecording == true { finishNativeWrite(pending.id) }
+        nativeDraft?.recordSave(.committed)
         switch transcriptStatus {
         case "needs_repair", AudioTranscriptStatus.transcribed.rawValue, AudioTranscriptStatus.needsReview.rawValue,
              AudioTranscriptStatus.probableSilence.rawValue, AudioTranscriptStatus.probableJunk.rawValue,

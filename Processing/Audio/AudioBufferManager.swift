@@ -125,7 +125,17 @@ public actor AudioBufferManager {
             data.append(audio.audioData)
             if start == nil { start = audio.timestamp }
             end = audio.timestamp.addingTimeInterval(audio.duration)
-            duration += audio.duration
+            // Adding 1,500 ten-millisecond packets can leave the sum just
+            // below 15 s. A fully mapped native track has an exact frame
+            // clock, including its retained overlap. Never split a packet
+            // or infer continuous timing across an unknown range.
+            if canonical, invalidThrough == 0, omittedThrough == 0,
+               ranges.count == 1, let span = ranges.first, span.startByte == 0,
+               span.source.sampleCount == Int64(data.count / 2) {
+                duration = Double(span.source.sampleCount) / Double(span.source.sampleRate)
+            } else {
+                duration += audio.duration
+            }
             rate = audio.sampleRate
             channels = audio.channels
             return duration >= window ? take(source: source) : nil

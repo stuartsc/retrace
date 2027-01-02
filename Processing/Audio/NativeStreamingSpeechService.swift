@@ -31,7 +31,14 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
         while !Task.isCancelled, let session, session.id == id, let through = requestedThrough {
             requestedThrough = nil
             do { try await session.analyzer.finalize(through: CMTime(value: through, timescale: 16_000)) }
-            catch { break } // No acknowledgement: the durable worker retains CPU fallback.
+            catch {
+                // A failed analyser request is distinct from a successful one
+                // whose ordered result has not yet reached the saved window.
+                if !Task.isCancelled, !(error is CancellationError) {
+                    NativeDraftReceipt.finalisationFailed(source: audioSource)
+                }
+                break
+            }
         }
         if session?.id == id { finalizationTask = nil; requestedThrough = nil }
     }
@@ -212,30 +219,91 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
 
     private static func convertResult(_ result: SpeechTranscriber.Result,
                                       source: LiveAudioSampleIdentity) throws -> VoiceRecognitionUpdate {
+        try convertTranscript(result.text, range: result.range, source: source, isFinal: result.isFinal)
+    }
+
+    static func convertTranscript(_ transcript: AttributedString, range: CMTimeRange,
+                                  source: LiveAudioSampleIdentity, isFinal: Bool) throws -> VoiceRecognitionUpdate {
         func sample(_ time: CMTime) throws -> Int64 {
             guard time.isNumeric, time.timescale > 0 else { throw VoiceRecognitionError.invalidInput }
             let value = CMTimeConvertScale(time, timescale: 16_000, method: .roundHalfAwayFromZero).value
             guard value >= 0 else { throw VoiceRecognitionError.invalidInput }
             return value
         }
-        let start = try sample(result.range.start)
-        let end = try sample(CMTimeRangeGetEnd(result.range))
-        var tokens: [VoiceTimedToken] = []
-        for run in result.text.runs {
-            let text = String(result.text[run.range].characters)
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            if let range = run.audioTimeRange {
-                tokens.append(.init(text: text, startSample: try sample(range.start),
-                    endSample: try sample(CMTimeRangeGetEnd(range)), hasStartBoundary: true, hasEndBoundary: true))
+        let start = try sample(range.start)
+        let end = try sample(CMTimeRangeGetEnd(range))
+        var transcriptRuns = NativeSpeechRuns(start: start, end: end)
+        for run in transcript.runs {
+            let text = String(transcript[run.range].characters)
+            if !text.allSatisfy({ $0.isWhitespace }), let time = run.audioTimeRange {
+                try transcriptRuns.append(text, start: sample(time.start), end: sample(CMTimeRangeGetEnd(time)))
             } else {
-                // This span has only enclosing utterance timing; it cannot supply
-                // phrase edges even when its text happens to equal the trigger.
-                tokens.append(.init(text: text, startSample: start, endSample: end,
-                    hasStartBoundary: false, hasEndBoundary: false))
+                transcriptRuns.append(text)
             }
         }
         return .init(source: source, startSample: start, endSample: end,
-            text: String(result.text.characters), tokens: tokens, isFinal: result.isFinal)
+            text: String(transcript.characters), tokens: transcriptRuns.tokens, isFinal: isFinal)
+    }
+}
+
+/// Preserve the native text separately from its timing. A change in a Speech
+/// attribute need not indicate a new word or provide a new sample boundary.
+struct NativeSpeechRuns {
+    private let start: Int64
+    private let end: Int64
+    private struct Piece {
+        var text: String
+        var bounds: Range<Int64>?
+    }
+
+    private var pieces: [Piece] = []
+    private var spacing = ""
+
+    init(start: Int64, end: Int64) {
+        self.start = start
+        self.end = end
+    }
+
+    mutating func append(_ text: String, start lower: Int64? = nil, end upper: Int64? = nil) {
+        // Spaces can have a separate (even untimed) attribute run. Keep the
+        // original UTF-16 offsets without inventing a sample for a space.
+        if text.allSatisfy({ $0.isWhitespace }) {
+            spacing += text
+            return
+        }
+        var bounds: Range<Int64>?
+        if let lower, let upper, lower >= start, lower < upper, upper <= end {
+            bounds = lower..<upper
+        }
+        if let last = pieces.indices.last, spacing.isEmpty,
+           pieces[last].text.last?.isWhitespace == false, text.first?.isWhitespace == false {
+            // An attribute split inside a word must never allow that word's
+            // tail to become a standalone marker or a new recording's text.
+            // Equal ranges can represent two attributes on the same word.
+            let previous = pieces[last].bounds
+            if let previous, let bounds,
+               previous.upperBound <= bounds.lowerBound || previous == bounds {
+                pieces[last].bounds = previous.lowerBound..<bounds.upperBound
+            } else {
+                pieces[last].bounds = nil
+            }
+            pieces[last].text += text
+        } else {
+            pieces.append(Piece(text: spacing + text, bounds: bounds))
+            spacing = ""
+        }
+    }
+
+    var tokens: [VoiceTimedToken] {
+        pieces.indices.map { i in
+            let piece = pieces[i]
+            let text = i == pieces.count - 1 ? piece.text + spacing : piece.text
+            // Untimed speech has only enclosing utterance timing. It cannot
+            // supply a precise edge even when its text matches a trigger.
+            return VoiceTimedToken(text: text, startSample: piece.bounds?.lowerBound ?? start,
+                endSample: piece.bounds?.upperBound ?? end,
+                hasStartBoundary: piece.bounds != nil, hasEndBoundary: piece.bounds != nil)
+        }
     }
 }
 

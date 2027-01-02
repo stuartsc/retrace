@@ -45,9 +45,33 @@ struct NativeFirstPassCoverage {
         }
     }
 
+    /// Diagnose a missed lookup only. This never grants permission, advances
+    /// a boundary, or converts a late acknowledgement into a published draft.
+    func unavailableReason(for batch: NativeFirstPassBatch) -> NativeDraftReceipt.Lookup? {
+        let request = batch.range.source
+        guard let source else { return nil }
+        guard sameSource(source, request), request.startSample >= lowerBound else { return .intervalGap }
+        guard request.startSample + request.sampleCount <= finalizedThrough else { return nil }
+        return result(for: batch) == nil ? .unsliceable : nil
+    }
+
+    func covers(_ batch: NativeFirstPassBatch) -> Bool {
+        let request = batch.range.source
+        guard let source, sameSource(source, request) else { return false }
+        return request.startSample >= lowerBound && request.startSample + request.sampleCount <= finalizedThrough
+    }
+
     func result(for batch: NativeFirstPassBatch) -> NativeFirstPassText? {
+        result(for: batch, requiresTimedSpeech: false)
+    }
+
+    func lateResult(for batch: NativeFirstPassBatch) -> NativeFirstPassText? {
+        result(for: batch, requiresTimedSpeech: true)
+    }
+
+    private func result(for batch: NativeFirstPassBatch, requiresTimedSpeech: Bool) -> NativeFirstPassText? {
+        guard covers(batch) else { return nil }
         let request = batch.range.source, start = request.startSample, end = start + request.sampleCount
-        guard let source, sameSource(source, request), start >= lowerBound, end <= finalizedThrough else { return nil }
         var pieces: [String] = []
         var recognisedRanges: [Range<Int64>] = []
         var nativeUpdates: [Range<Int64>] = []
@@ -69,7 +93,7 @@ struct NativeFirstPassCoverage {
             } else {
                 // We can replace this exact native update but cannot say
                 // which part was speech, or safely split it across batches.
-                guard whole else { return nil }
+                guard whole, !requiresTimedSpeech else { return nil }
                 guard Self.hasSpeech(span.text, at: 0, excluding: cues) else { continue }
                 pieces.append(span.text)
                 nativeUpdates.append(span.startSample..<span.endSample)
@@ -77,10 +101,28 @@ struct NativeFirstPassCoverage {
         }
         let text = pieces.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 32_768 else { return nil }
+        if requiresTimedSpeech {
+            guard !text.isEmpty, !recognisedRanges.isEmpty, recognisedRanges.count <= 128 else { return nil }
+        }
         // Complete update identities are bounded by the ledger independently
         // of the number of timed runs supplied by the recogniser.
         return .init(batch: batch, text: text, recognisedRanges: recognisedRanges.count <= 128 ? recognisedRanges : [],
                      nativeUpdateRanges: nativeUpdates)
+    }
+
+    /// A recogniser handoff must obey the same text and timing boundaries
+    /// as a saved recording. Never make the tail of a sound label into words.
+    static func canCut(_ span: VoiceRecognitionUpdate, at boundary: Int64) -> Bool {
+        guard hasExactTiming(span) else { return false }
+        var offset = 0
+        for run in span.tokens {
+            if run.startSample >= boundary { break }
+            guard run.endSample <= boundary else { return false }
+            offset += run.text.utf16.count
+        }
+        return !soundLabels(in: span.text).rangeView.contains {
+            $0.lowerBound < offset && offset < $0.upperBound
+        }
     }
 
     private static func hasExactTiming(_ span: VoiceRecognitionUpdate) -> Bool {

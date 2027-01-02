@@ -124,6 +124,56 @@ final class SavedFollowingConfidenceTests: XCTestCase {
         }
     }
 
+    func testOnlyUntimedLiveTextCanKeepOneUncertainButAlignedOpeningWord() throws {
+        let saved = "We were very with our results, which were excellent."
+        let words = "We were very happy with our results, which were excellent."
+        let prompted = reading(words.replacingOccurrences(of: "results,", with: "results"),
+            scores: [0: 0.882, 1: 0.942, 2: 0.980, 3: 0.997, 4: 0.988, 5: 0.925,
+                     6: 0.986, 7: 0.396, 8: 0.985, 9: 0.986])
+        let scores = [0: 0.758, 1: 0.943, 2: 0.986, 3: 0.998, 4: 0.992,
+                      5: 0.931, 6: 0.992, 7: 0.926, 8: 0.988, 9: 0.991]
+        let plain = reading(words, scores: scores)
+        let start = try XCTUnwrap(prepared(prompted, saved: saved))
+        let end = try XCTUnwrap(prepared(plain, saved: saved))
+        XCTAssertEqual(start.transcription.text, words)
+        XCTAssertEqual(end.transcription.text, words)
+        XCTAssertFalse(start.support.admitsIndependent(end.support, wordingMatches: false, untimedLiveDraft: true))
+        XCTAssertFalse(start.support.admitsIndependent(end.support, wordingMatches: true))
+        XCTAssertTrue(start.support.admitsIndependent(end.support, wordingMatches: true, untimedLiveDraft: true))
+        XCTAssertTrue(end.support.admitsIndependent(start.support, wordingMatches: true, untimedLiveDraft: true))
+        // Replaying the same weak fields is not mutual support.
+        XCTAssertFalse(start.support.admitsIndependent(start.support, wordingMatches: true, untimedLiveDraft: true))
+
+        for (index, score) in [(0, 0.69), (2, 0.94), (3, 0.94), (4, 0.94), (7, 0.89)] {
+            var changed = scores
+            changed[index] = score
+            let second = try XCTUnwrap(prepared(reading(words, scores: changed), saved: saved))
+            XCTAssertFalse(start.support.admitsIndependent(second.support, wordingMatches: true, untimedLiveDraft: true))
+        }
+
+        // An identical spelling displaced in time is not the same word.
+        for index in [0, 2, 3, 4] {
+            var displaced = plain.words
+            let w = displaced[index]
+            displaced[index] = .init(word: w.word, start: w.start + 0.08, end: w.end,
+                                     confidence: w.confidence)
+            let shifted = DetailedTranscriptionResult(text: words, words: displaced, language: "en")
+            let second = try XCTUnwrap(prepared(shifted, saved: saved))
+            XCTAssertFalse(start.support.admitsIndependent(second.support, wordingMatches: true, untimedLiveDraft: true))
+        }
+    }
+
+    func testSharedWeakOpeningEvidenceCannotExcuseAnUncertainNameNumberOrNegation() throws {
+        for word in ["Iris", "Never", "Twelve", "Someone", "WE", "IT", "iT", "i", "They"] {
+            let saved = word + " were quite with the samples, which included invoices."
+            let proposed = word + " were quite careful with the samples, which included invoices."
+            let first = try XCTUnwrap(prepared(reading(proposed, scores: [0: 0.81, 7: 0.84]), saved: saved))
+            let next = try XCTUnwrap(prepared(reading(proposed, scores: [0: 0.78]), saved: saved))
+            XCTAssertEqual(first.support.admitsIndependent(next.support, wordingMatches: true, untimedLiveDraft: true),
+                           word == "They", word)
+        }
+    }
+
     func testSavedFollowingJointEvidenceRequiresTheSameWordingAndStrongSupportForEveryField() {
         let prompted = reading(scores: [0: 0.54, 7: 0.83], baseScore: 0.99)
         let otherWording = Self.repaired.replacingOccurrences(of: "recording", with: "working")

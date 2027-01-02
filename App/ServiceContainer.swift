@@ -361,11 +361,11 @@ public actor ServiceContainer {
         await audioProcessing.setWindowedQualityReader(windowedQualityReader())
         // Only an enabled Live preview can publish saved text. A prior explicit opt-out wins.
         if Self.nativeSavedDraftsEnabled() {
-            await audioProcessing.setNativeFirstPassProvider(when: {
+            await audioProcessing.setNativeDraftProvider(when: {
                 UserDefaults.standard.bool(forKey: "liveMicrophoneDraftTrialEnabled")
             }) { [weak self] batch in
-                guard let owner = await self?.liveTranscriptionOwner else { return nil }
-                return try await owner.firstPass(for: batch)
+                guard let owner = await self?.liveTranscriptionOwner else { return .immediate(nil) }
+                return try await owner.firstPassReply(for: batch)
             }
         }
         if let storeID = try? await database.activityStoreID() {

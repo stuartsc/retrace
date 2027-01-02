@@ -36,6 +36,16 @@ public actor LiveTranscriptionController {
         let expires: ContinuousClock.Instant
     }
 
+    private struct PendingFirstPass {
+        let id: UUID
+        let revision: UUID
+        let batch: NativeFirstPassBatch
+        let fence: NativeMutationFence
+        let expires: ContinuousClock.Instant
+        let continuation: AsyncStream<NativeFirstPassText>.Continuation
+        let expiryTask: Task<Void, Never>
+    }
+
     private final class Lane {
         let source: AudioSource
         let packets: LiveDraftPacketQueue
@@ -47,7 +57,7 @@ public actor LiveTranscriptionController {
         var retiring: [UUID: (task: Task<Void, Never>, native: Bool)] = [:]
         var recognizer: (any VoiceRecognitionProtocol)?
         var started = ContinuousClock.now
-        var awaitingPacketAfter: UInt64?
+        var needsFreshPacket = false
         var retryAfter = ContinuousClock.now
         var nextInvalidInputRecovery = ContinuousClock.now
         var fallbackReason: VoiceRecognitionError?
@@ -59,6 +69,7 @@ public actor LiveTranscriptionController {
         var coverage = NativeFirstPassCoverage()
         var coverageFence: NativeMutationFence?
         var coverageAcknowledged = false
+        var pendingFirstPass: PendingFirstPass?
         var retainedFirstPass: [RetainedFirstPass] = []
         var watchingRetainedFirstPass = false
         var painted = Set<UUID>()
@@ -228,13 +239,52 @@ public actor LiveTranscriptionController {
     }
 
     public func firstPass(for batch: NativeFirstPassBatch) async throws -> NativeFirstPassText? {
+        let reply = try await recordedFirstPassLookup(for: batch, reservesLate: false)
+        if case .immediate(let text) = reply { return text }
+        return nil
+    }
+
+    package func firstPassReply(for batch: NativeFirstPassBatch) async throws -> NativeDraftReply {
+        try await recordedFirstPassLookup(for: batch, reservesLate: true)
+    }
+
+    private func recordedFirstPassLookup(for batch: NativeFirstPassBatch, reservesLate: Bool) async throws
+        -> NativeDraftReply {
+        do {
+            let result = try await firstPassLookup(for: batch, reservesLate: reservesLate)
+            NativeDraftReceipt.lookup(result.outcome, source: batch.source)
+            return result.reply
+        } catch {
+            NativeDraftReceipt.lookup(error is CancellationError ? .cancelled : .interrupted, source: batch.source)
+            throw error
+        }
+    }
+
+    /// This reports recognition only. The independent file and SQLite
+    /// checks still have to pass before the words are saved or searchable.
+    func firstPassLookup(for batch: NativeFirstPassBatch) async throws
+        -> (text: NativeFirstPassText?, outcome: NativeDraftReceipt.Lookup) {
+        let result = try await firstPassLookup(for: batch, reservesLate: false)
+        if case .immediate(let text) = result.reply { return (text, result.outcome) }
+        return (nil, result.outcome)
+    }
+
+    private func firstPassLookup(for batch: NativeFirstPassBatch, reservesLate: Bool) async throws
+        -> (reply: NativeDraftReply, outcome: NativeDraftReceipt.Lookup) {
         try Task.checkCancellation()
         let lane = batch.source == .system ? mac : mic
+        guard nativeFirstPassEnabled, enabled, recording, !terminal else { return (.immediate(nil), .disabled) }
         guard let fence = lane.packets.firstPassAdmission(for: batch.range.source),
-              admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
-        if let text = firstPassText(for: batch, lane: lane, fence: fence) { return text }
+              admitsFirstPass(batch, lane: lane, fence: fence) else {
+            return (.immediate(nil), lookupUnavailable(lane, otherwise: .noAdmission))
+        }
+        if let text = firstPassText(for: batch, lane: lane, fence: fence) {
+            return (.immediate(text), text.text.isEmpty ? .empty : .covered)
+        }
         guard lane.snapshot.state == .listening, !pressure.stopNative,
-              let recognizer = lane.recognizer else { return nil }
+              let recognizer = lane.recognizer else {
+            return (.immediate(nil), lookupUnavailable(lane, otherwise: .unavailable))
+        }
         let version = lane.revision
         // Capturing and pulling the last packet are independent. Wait only for
         // that exact boundary. A successful request is not an acknowledgement.
@@ -254,12 +304,14 @@ public actor LiveTranscriptionController {
         while ContinuousClock.now < until {
             try Task.checkCancellation()
             guard stillOwnsFirstPass(lane, version: version, fence: fence),
-                  admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
+                  admitsFirstPass(batch, lane: lane, fence: fence) else { return (.immediate(nil), .interrupted) }
             if let text = firstPassText(for: batch, lane: lane, fence: fence) {
                 outcome = text.text.isEmpty ? "empty" : "covered"
-                return text
+                return (.immediate(text), text.text.isEmpty ? .empty : .covered)
             }
-            guard version == lane.revision, lane.snapshot.state == .listening, !pressure.stopNative else { return nil }
+            guard version == lane.revision, lane.snapshot.state == .listening, !pressure.stopNative else {
+                return (.immediate(nil), lookupUnavailable(lane, otherwise: .interrupted))
+            }
             if !requested {
                 do {
                     try await recognizer.requestFinalization(source: batch.range.source,
@@ -272,8 +324,12 @@ public actor LiveTranscriptionController {
                 } catch {
                     try Task.checkCancellation()
                     guard ContinuousClock.now < until, stillOwnsFirstPass(lane, version: version, fence: fence),
-                          admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
-                    return firstPassText(for: batch, lane: lane, fence: fence)
+                          admitsFirstPass(batch, lane: lane, fence: fence) else { return (.immediate(nil), .interrupted) }
+                    guard let text = firstPassText(for: batch, lane: lane, fence: fence) else {
+                        return (.immediate(nil), .requestFailed)
+                    }
+                    outcome = text.text.isEmpty ? "empty" : "covered"
+                    return (.immediate(text), text.text.isEmpty ? .empty : .covered)
                 }
             }
             let nextCheck = ContinuousClock.now.advanced(by: .milliseconds(20))
@@ -281,7 +337,33 @@ public actor LiveTranscriptionController {
         }
         try Task.checkCancellation()
         outcome = requested ? "ack_timeout" : "input_timeout"
-        return nil
+        guard requested else { return (.immediate(nil), .inputTimeout) }
+        guard stillOwnsFirstPass(lane, version: version, fence: fence),
+              admitsFirstPass(batch, lane: lane, fence: fence) else { return (.immediate(nil), .interrupted) }
+        if lane.coverageFence === fence, let reason = lane.coverage.unavailableReason(for: batch) {
+            outcome = reason.rawValue
+            return (.immediate(nil), reason)
+        }
+        if reservesLate, lane.revision == version, lane.snapshot.state == .listening,
+           lane.recognizer != nil, !pressure.stopNative {
+            discardInvalidLateFirstPass(lane)
+            let expires = until.advanced(by: .seconds(4))
+            if lane.pendingFirstPass == nil, expires > .now {
+                // The final event can arrive during the last sleep. Apply the
+                // late timing and write rules even in this narrow race, and
+                // anchor expiry to the request rather than actor resumption.
+                let reply = reserveLateFirstPass(batch, lane: lane, fence: fence, expires: expires)
+                resolveLateFirstPass(lane)
+                return (.pending(reply), .ackTimeout)
+            }
+        }
+        return (.immediate(nil), .ackTimeout)
+    }
+
+    private func lookupUnavailable(_ lane: Lane, otherwise: NativeDraftReceipt.Lookup) -> NativeDraftReceipt.Lookup {
+        if lane.snapshot.state == .resourcePressure || pressure.stopNative { return .pressure }
+        if lane.snapshot.state == .windowedPreview { return .windowed }
+        return otherwise
     }
 
     private func stillOwnsFirstPass(_ lane: Lane, version: UUID, fence: NativeMutationFence) -> Bool {
@@ -318,7 +400,75 @@ public actor LiveTranscriptionController {
         return lane.packets.authorisedFirstPassText(text, using: fence, until: deadline)
     }
 
-    private func resetLiveCoverage(_ lane: Lane) {
+    private func reserveLateFirstPass(_ batch: NativeFirstPassBatch, lane: Lane,
+                                      fence: NativeMutationFence, expires: ContinuousClock.Instant)
+        -> AsyncStream<NativeFirstPassText> {
+        let id = UUID()
+        let source = lane.source
+        let pair = AsyncStream<NativeFirstPassText>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let continuation = pair.continuation
+        continuation.onTermination = { [weak self] termination in
+            guard case .cancelled = termination else { return }
+            Task { await self?.discardLateFirstPass(source: source, id: id) }
+        }
+        let expiryTask = Task { [weak self] in
+            do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
+            if let self {
+                await self.discardLateFirstPass(source: source, id: id)
+            } else {
+                continuation.finish()
+            }
+        }
+        lane.pendingFirstPass = .init(id: id, revision: lane.revision, batch: batch, fence: fence,
+            expires: expires, continuation: continuation, expiryTask: expiryTask)
+        return pair.stream
+    }
+
+    private func discardLateFirstPass(source: AudioSource, id: UUID) {
+        let lane = source == .system ? mac : mic
+        guard lane.pendingFirstPass?.id == id else { return }
+        finishLateFirstPass(lane)
+    }
+
+    private func finishLateFirstPass(_ lane: Lane, with text: NativeFirstPassText? = nil) {
+        guard let pending = lane.pendingFirstPass else { return }
+        lane.pendingFirstPass = nil
+        pending.expiryTask.cancel()
+        // The packet route can be revoked concurrently with the analyser callback.
+        if let text, let grant = text.publicationGrant {
+            _ = try? grant.withPublicationAdmission { pending.continuation.yield(text) }
+        }
+        pending.continuation.finish()
+    }
+
+    private func discardInvalidLateFirstPass(_ lane: Lane) {
+        guard let pending = lane.pendingFirstPass else { return }
+        if pending.expires <= .now || pending.revision != lane.revision ||
+            lane.snapshot.state != .listening || pressure.stopNative ||
+            !admitsFirstPass(pending.batch, lane: lane, fence: pending.fence) {
+            finishLateFirstPass(lane)
+        }
+    }
+
+    private func resolveLateFirstPass(_ lane: Lane) {
+        guard let pending = lane.pendingFirstPass, lane.coverageFence === pending.fence,
+              lane.coverage.covers(pending.batch) else { return }
+        guard let text = lane.coverage.lateResult(for: pending.batch),
+              let last = lane.packets.packetActivity.time else {
+            finishLateFirstPass(lane)
+            return
+        }
+        let deadline = min(pending.expires, last.advanced(by: sourceIdleTimeout))
+        guard deadline > .now,
+              let candidate = lane.packets.authorisedFirstPassText(text, using: pending.fence, until: deadline) else {
+            finishLateFirstPass(lane)
+            return
+        }
+        finishLateFirstPass(lane, with: candidate)
+    }
+
+    private func resetLiveCoverage(_ lane: Lane, preservingPendingFor fence: NativeMutationFence? = nil) {
+        if fence == nil || lane.pendingFirstPass?.fence !== fence { finishLateFirstPass(lane) }
         lane.coverage.reset()
         lane.coverageFence = nil
         lane.coverageAcknowledged = false
@@ -455,7 +605,7 @@ public actor LiveTranscriptionController {
         }
         lane.task = nil
         lane.recognizer = nil
-        lane.awaitingPacketAfter = nil
+        lane.needsFreshPacket = false
         lane.fallbackReason = nil
         lane.nativePeerAtRefusal = nil
         resetLiveCoverage(lane)
@@ -505,6 +655,14 @@ public actor LiveTranscriptionController {
             setState(lane, .resourcePressure)
             return
         }
+        // A packet can be withdrawn between the queue notification and
+        // this point. Re-arm at the observed position without losing an
+        // arrival between checking the route and attaching the next wake.
+        if lane.needsFreshPacket, let serial = lane.packets.waitForInputAfter {
+            waitForNextPacket(lane, after: serial)
+            setState(lane, .waitingForMicrophone)
+            return
+        }
         // Routes and Apple refusals may arrive while old borrowers are unwinding.
         // Keep only the latest original refusal per lane until the shared decoder is free.
         if let reason, decoderReload != nil {
@@ -538,7 +696,7 @@ public actor LiveTranscriptionController {
             let stream = packets.install(savesWindows: savedWindows?.isEnabled == true, nativeStreaming: !lane.windowed)
             lane.watchingRetainedFirstPass = false
             lane.recognizer = recognizer
-            lane.awaitingPacketAfter = nil
+            lane.needsFreshPacket = false
             lane.started = .now
             setState(lane, .preparing)
             // Untimed short-window guesses must never settle or trigger a spoken action.
@@ -561,8 +719,10 @@ public actor LiveTranscriptionController {
                         if let newSpeech { await scheduler?.livePreviewSpeechWindowArrived(requiring: newSpeech) }
                     }
                 } catch { failure = error }
+                await self?.recognitionInputEnded(source: source, version: version)
                 await relay?.close(discardPending: failure != nil || Task.isCancelled)
-                await self?.finished(source: source, version: version, error: failure)
+                let overflow = await (recognizer as? RollingLiveSpeechRecognizer)?.overflowedAt
+                await self?.finished(source: source, version: version, error: failure, overflowedAt: overflow)
             }
         } catch {
             lane.failure = Self.failureKind(error)
@@ -571,10 +731,19 @@ public actor LiveTranscriptionController {
         }
     }
 
+    private func recognitionInputEnded(source: AudioSource, version: UUID) {
+        let lane = source == .system ? mac : mic
+        guard lane.revision == version else { return }
+        lane.recognizer = nil
+        finishLateFirstPass(lane)
+    }
+
     private func receive(_ event: VoiceRecognitionEvent, source: AudioSource, version: UUID) async throws -> NativeMutationFence? {
         let lane = source == .system ? mac : mic
         try Task.checkCancellation()
-        guard !terminal, lane.revision == version, lane.task != nil, !lane.packets.didDrop else { throw CancellationError() }
+        guard !terminal, lane.revision == version, lane.task != nil else { throw CancellationError() }
+        discardInvalidLateFirstPass(lane)
+        guard !lane.packets.didDrop else { throw CancellationError() }
         switch event {
         case .update(let value) where !lane.packets.mayPublish(generation: value.source.recordingGeneration, continuity: value.source.continuityID):
             if lane === mic { throw VoiceRecognitionError.discontinuity }
@@ -657,13 +826,22 @@ public actor LiveTranscriptionController {
         if case .update(let update) = event {
             guard let fence = lane.packets.firstPassAdmission(for: update.source) else { return }
             if lane.coverageFence !== fence {
-                resetLiveCoverage(lane)
+                // The first words can arrive after the request deadline.
+                resetLiveCoverage(lane, preservingPendingFor: fence)
                 lane.coverageFence = fence
             }
         }
         guard lane.coverageFence != nil else { return }
-        try lane.coverage.receive(event)
-        if case .finalized = event { lane.coverageAcknowledged = true }
+        do {
+            try lane.coverage.receive(event)
+        } catch {
+            finishLateFirstPass(lane)
+            throw error
+        }
+        if case .finalized = event {
+            lane.coverageAcknowledged = true
+            resolveLateFirstPass(lane)
+        }
     }
 
     public func didPaint(_ id: UUID, continuousNanos paint: UInt64) {
@@ -692,7 +870,8 @@ public actor LiveTranscriptionController {
         }
     }
 
-    private func finished(source: AudioSource, version: UUID, error: Error?) async {
+    private func finished(source: AudioSource, version: UUID, error: Error?,
+                          overflowedAt: LiveAudioSampleIdentity?) async {
         let lane = source == .system ? mac : mic
         guard !terminal else { return }
         guard lane.revision == version else {
@@ -743,24 +922,25 @@ public actor LiveTranscriptionController {
             if recoverInput { lane.nextInvalidInputRecovery = now.advanced(by: retryInterval) }
             if recoverInput || reason == .discontinuity || reason == .droppedInput || lane.packets.didDrop {
                 lane.retryAfter = .now
-                waitForNextPacket(lane, after: stoppedAt)
+                waitForNextPacket(lane, after: stoppedAt, overflowedAt: overflowedAt)
             }
         }
         if lane === mic { await startMacWhenReady() }
     }
 
-    private func waitForNextPacket(_ lane: Lane, after serial: UInt64) {
+    private func waitForNextPacket(_ lane: Lane, after serial: UInt64, overflowedAt: LiveAudioSampleIdentity? = nil) {
         let version = lane.revision
         let source = lane.source
-        lane.awaitingPacketAfter = serial
-        lane.packets.wakeAfter(serial) { [weak self] in Task { await self?.wake(source, version: version) } }
+        lane.needsFreshPacket = true
+        lane.packets.wakeAfter(serial, overflowedAt: overflowedAt) { [weak self] in
+            Task { await self?.wake(source, version: version) }
+        }
     }
 
     private func wake(_ source: AudioSource, version: UUID) async {
         let lane = source == .system ? mac : mic
         guard !terminal, enabled, recording, lane.permitted, lane.task == nil, lane.revision == version,
-              lane.awaitingPacketAfter != nil else { return }
-        lane.awaitingPacketAfter = nil
+              lane.needsFreshPacket else { return }
         await configure(lane, token: version)
     }
 
@@ -785,6 +965,7 @@ public actor LiveTranscriptionController {
         for lane in stopNative { setState(lane, .resourcePressure) }
         var installed: Bool?
         for lane in [mic, mac] where lane.permitted {
+            discardInvalidLateFirstPass(lane)
             if decoderReload != nil, pendingFallback[lane.source]?.revision == lane.revision { continue }
             let prior = lane.snapshot.spans.count
             lane.snapshot.spans.removeAll { span in
@@ -828,7 +1009,7 @@ public actor LiveTranscriptionController {
                 await join(lane)
             } else if !pressured, ContinuousClock.now >= lane.retryAfter,
                       (lane.task == nil || lane.windowed),
-                      lane.awaitingPacketAfter == nil || lane.awaitingPacketAfter != activity.serial {
+                      !lane.needsFreshPacket || lane.snapshot.state == .resourcePressure {
                 if lane === mac && mic.permitted && mic.snapshot.state == .preparing { continue }
                 if lane.task == nil, lane.snapshot.state == .resourcePressure, let reason = lane.fallbackReason {
                     start(lane, fallback: reason)
@@ -851,7 +1032,8 @@ public actor LiveTranscriptionController {
                     if installed == nil { installed = await nativeSpeechAssetsInstalled() }
                     guard installed == true, lane.revision == version, !terminal, recording, enabled, lane.permitted else { continue }
                 }
-                let version = lane.snapshot.state == .resourcePressure && !lane.retainedFirstPass.isEmpty
+                let pendingWake = lane.needsFreshPacket || !lane.retainedFirstPass.isEmpty
+                let version = lane.snapshot.state == .resourcePressure && pendingWake
                     ? lane.revision : invalidate(lane, watch: true)
                 await configure(lane, token: version)
             }

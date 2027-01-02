@@ -70,6 +70,9 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
     private var target: Int64?
     private var targetSource: LiveAudioSampleIdentity?
     private var inputEnded = false
+    // The native task may take time to join. Keep the rejected boundary, not
+    // the arrival time of the last packet when cancellation eventually ends.
+    private(set) var overflowedAt: LiveAudioSampleIdentity?
     private let forwarded: (@Sendable (Int64) -> Void)?
     private var output: AsyncThrowingStream<VoiceRecognitionEvent, Error>.Continuation?
 
@@ -92,6 +95,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
              receive: @escaping @Sendable (VoiceRecognitionEvent) async throws -> Void) async throws {
         guard output == nil else { throw VoiceRecognitionError.alreadyRunning }
         let events = AsyncThrowingStream<VoiceRecognitionEvent, Error>.makeStream(bufferingPolicy: .bufferingOldest(64))
+        overflowedAt = nil
         let primary = try launch()
         current = primary
         inputEnded = false
@@ -175,6 +179,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
         let end = source.startSample + source.sampleCount
         if nextWarm == nil { nextWarm = Self.advance(source.startSample, interval) }
         if !primary.inlet.offer(packet, frames: source.sampleCount) {
+            overflowedAt = source
             Log.warning("[LiveDraft] Preview overflow phase=recogniser packetFrames=\(source.sampleCount)", category: .processing)
             throw VoiceRecognitionError.droppedInput
         }
@@ -288,11 +293,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
     static func suffix(_ update: VoiceRecognitionUpdate, from boundary: Int64?) throws -> VoiceRecognitionUpdate? {
         guard let boundary, update.startSample < boundary else { return update }
         guard update.endSample > boundary else { return nil }
-        guard !update.tokens.isEmpty, update.tokens.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines) ==
-                update.text.trimmingCharacters(in: .whitespacesAndNewlines),
-              update.tokens.allSatisfy({ $0.hasStartBoundary && $0.hasEndBoundary &&
-                  $0.startSample >= update.startSample && $0.endSample <= update.endSample && $0.endSample > $0.startSample &&
-                  ($0.endSample <= boundary || $0.startSample >= boundary) }) else {
+        guard NativeFirstPassCoverage.canCut(update, at: boundary) else {
             throw VoiceRecognitionError.discontinuity
         }
         let tokens = update.tokens.filter { $0.startSample >= boundary }

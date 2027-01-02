@@ -6,6 +6,11 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Live can save words that arrive shortly after the original recording closes. The next recording continues while Retrace waits for the answer. Manual edits and completed text stay protected.
+- Keep recent recordings moving when continuous Apple previews hold up the queue. A short, single-thread attempt yields to dictation, shared local preview and pressure. The older recording keeps its next turn when speech pauses.
+- Recover a missed interior word when two independent readings of the same audio agree on the wording and position. Keep whole-recording playback when the original draft had no word times.
+- Check older recovery recordings that missed their next review. Track why a draft was unavailable without logging its text.
+
 - When the Mac recognises new speech on either permitted audio track, give Live priority over a Dashboard refresh and interruptible saved recordings. Corrections to the same words leave background work alone.
 
 - Keep the microphone or Mac audio draft when speech recognition is still reading the last part of a saved recording. Wait up to one second for the matching result before falling back to background transcription.
