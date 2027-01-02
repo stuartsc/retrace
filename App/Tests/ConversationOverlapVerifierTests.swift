@@ -1,6 +1,6 @@
 import Database
 import Foundation
-import Processing
+@testable import Processing
 import Shared
 @testable import Storage
 import XCTest
@@ -85,6 +85,66 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         fence.invalidate()
         XCTAssertThrowsError(try verdict.reuse(for: replacement, evidence: current, fence: fence)) {
             XCTAssertTrue($0 is CancellationError)
+        }
+    }
+
+    func testHeldPageReadIsCancelledAndJoinedForDictationPrivacyAndClose() async throws {
+        let candidate = try shortReading()
+        enum Transition: CaseIterable { case dictation, privacy, close }
+        for transition in Transition.allCases {
+            let verifier = ConversationOverlapVerifier()
+            let fence = NativeMutationFence()
+            let identity = CheckedRecordingEnding.Identity(earlier: UUID(), later: UUID())
+            let (held, opened) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            let cancelled = expectation(description: "page read cancelled")
+            let (events, event) = AsyncStream<String>.makeStream()
+            let page = Task {
+                try await verifier.withRequest(candidate, fence: fence, page: identity) {
+                    // Hold the read after cancellation, just like synchronous file IO.
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { opened.yield($0) }
+                    } onCancel: {
+                        cancelled.fulfill()
+                    }
+                    event.yield("exited")
+                    return nil
+                }
+            }
+            var reads = held.makeAsyncIterator()
+            let next = await reads.next()
+            let read = try XCTUnwrap(next)
+            do {
+                _ = try await verifier.withRequest(candidate, fence: fence, page: nil) {
+                    XCTFail("A separate decoder must not start during a page check")
+                    return nil
+                }
+                XCTFail("Background verification must not join a different request")
+            } catch ConversationOverlapVerificationError.deferred {}
+            let completion = Task {
+                switch transition {
+                case .dictation: await verifier.yieldToDictation()
+                case .privacy: await verifier.invalidate()
+                case .close: await verifier.invalidate(close: true)
+                }
+                event.yield("joined")
+                event.finish()
+            }
+            await fulfillment(of: [cancelled], timeout: 3)
+            read.resume()
+            await completion.value
+            do {
+                _ = try await page.value
+                XCTFail("Cancelled page published a result")
+            } catch is CancellationError {}
+            var order: [String] = []
+            for await value in events { order.append(value) }
+            XCTAssertEqual(order, ["exited", "joined"])
+            do {
+                _ = try await verifier.withRequest(candidate, fence: fence, page: identity) { nil }
+                XCTAssertNotEqual(transition, .close)
+            } catch is CancellationError {
+                XCTAssertEqual(transition, .close)
+            }
         }
     }
 
@@ -264,6 +324,77 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         XCTAssertNil(try checked("(2.5)"))
     }
 
+    func testIdenticalEndingAudioRequiresTheWholeVoicedSuffixAndDigitalSilence() throws {
+        let candidate = try shortReading()
+        let before = tone(330, count: 160_085)
+        let ending = tone(600, count: 16_000)
+        let shared = ending + Data(count: 64_000 * 2)
+        let silentTail = Data(count: 38_615 * 2)
+        let later = shared + silentTail
+        func matches(_ earlier: Data, _ later: Data) throws -> Bool {
+            try ConversationOverlapVerifier.verifyIdenticalEndingAudio(candidate,
+                earlierAAC: RecordingPCM.encode(earlier), laterAAC: RecordingPCM.encode(later))
+        }
+        XCTAssertTrue(try matches(before + shared, later))
+        XCTAssertFalse(try matches(shared + before, later), "The shared interval must be at the end of the earlier audio")
+        let silentShared = Data(count: shared.count)
+        XCTAssertFalse(try matches(before + silentShared, silentShared + silentTail))
+        for byte in [0, shared.count - 1] {
+            var mismatch = later
+            mismatch[byte] ^= 1
+            XCTAssertFalse(try matches(before + shared, mismatch), "Every byte of the shared interval must agree")
+        }
+        for byte in [shared.count, later.count - 1] {
+            var faint = later
+            faint[byte] = 1
+            XCTAssertFalse(try matches(before + shared, faint), "One nonzero byte rules out a silent tail")
+        }
+        let repeated = shared + ending + Data(count: silentTail.count - ending.count)
+        XCTAssertFalse(try matches(before + shared, repeated))
+    }
+
+    func testIdenticalEndingAudioRequiresShortReadingAndExactMonoFrameCounts() throws {
+        let candidate = try shortReading()
+        let shared = tone(600, count: 80_000)
+        let before = tone(330, count: 160_085) + shared
+        let later = shared + Data(count: 38_615 * 2)
+        let earlierWAV = try RecordingPCM.encode(before)
+        let laterWAV = try RecordingPCM.encode(later)
+        XCTAssertFalse(try ConversationOverlapVerifier.verifyIdenticalEndingAudio(makeCandidate(["silver", "lantern"]),
+            earlierAAC: earlierWAV, laterAAC: laterWAV))
+        XCTAssertThrowsError(try ConversationOverlapVerifier.verifyIdenticalEndingAudio(candidate,
+            earlierAAC: RecordingPCM.encode(Data(before.dropLast(2))), laterAAC: laterWAV)) { error in
+            XCTAssertEqual(error as? ExactAudioDecodeError, .frameCountMismatch)
+        }
+        XCTAssertThrowsError(try ConversationOverlapVerifier.verifyIdenticalEndingAudio(candidate,
+            earlierAAC: earlierWAV, laterAAC: RecordingPCM.encode(later + Data(count: 2)))) { error in
+            XCTAssertEqual(error as? ExactAudioDecodeError, .frameCountMismatch)
+        }
+        var stereo = laterWAV
+        stereo[22] = 2 // WAVE fmt channel count.
+        XCTAssertThrowsError(try ConversationOverlapVerifier.verifyIdenticalEndingAudio(candidate,
+            earlierAAC: earlierWAV, laterAAC: stereo)) { error in
+            XCTAssertEqual(error as? ExactAudioDecodeError, .unsupportedFormat)
+        }
+    }
+
+    func testIdenticalEndingAudioHonoursTaskCancellation() async throws {
+        let candidate = try shortReading()
+        let shared = tone(600, count: 80_000)
+        let earlierWAV = try RecordingPCM.encode(tone(330, count: 160_085) + shared)
+        let laterWAV = try RecordingPCM.encode(shared + Data(count: 38_615 * 2))
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try ConversationOverlapVerifier.verifyIdenticalEndingAudio(candidate,
+                earlierAAC: earlierWAV, laterAAC: laterWAV)
+        }
+        do {
+            _ = try await task.value
+            XCTFail("A cancelled audio check must not return a verdict")
+        } catch is CancellationError {
+        }
+    }
+
     func testShortReadingRequiresAllTheWordsAndChecksTheEntireAdditionalAudio() async throws {
         let candidate = try shortReading()
         let spoken = "estimate. Two and a half million units are due."
@@ -362,6 +493,143 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         let missed = try await ConversationOverlapVerifier.verifyRecordedAudio(candidate,
             earlierAAC: bytesA, laterAAC: bytesC) { try await fixture.recognise($0) }
         XCTAssertNil(missed)
+    }
+
+    func testSavedPageRechecksAACWithBothOriginalPCMInputs() async throws {
+        let candidate = try shortReading()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeID = candidate.storeID
+        let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { storeID })
+        let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { storeID })
+        let writer = AudioSegmentWriter(storageRoot: root)
+        let earlierIdentity = candidate.earlierFile, laterIdentity = candidate.laterFile
+        let sharedPCM = tone(600, count: 70_000) + Data(count: 2 * 10_000)
+        let earlierPCM = tone(330, count: 160_085) + sharedPCM
+        let laterPCM = sharedPCM + Data(count: 2 * 38_615)
+
+        func save(_ original: Data, identity: LiveAudioSampleIdentity, batchID: Int64) async throws
+            -> (manifest: AudioMediaManifest, witness: NativeFirstPassBatch, bytes: Data, decoded: Data) {
+            let start = identity.approximateOrigin + Double(identity.startSample) / 16_000
+            let end = start + Double(identity.sampleCount) / 16_000
+            let file = try await writer.writeFullBatch(audioData: original, timestamp: start, source: .microphone)
+            let receipt = PersistedAudioBatchReceipt(rawBatchID: batchID, relativePath: file.filePath,
+                fileURL: root.appendingPathComponent(file.filePath), fileSize: file.fileSize, frameCount: identity.sampleCount,
+                sampleRate: 16_000, channels: 1, source: .microphone, startTimestamp: start, endTimestamp: end,
+                sourceRanges: [.init(source: identity, batchStartSample: 0)])
+            let manifest = try await media.register(receipt)
+            let bytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
+            let decoded = try ExactAudioDecoder.decodeRegisteredAAC(bytes, expectedFrames: identity.sampleCount)
+            let witness = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: batchID, relativePath: manifest.relativePath,
+                encodedSHA256: manifest.sha256, frameCount: manifest.frameCount, source: manifest.source,
+                sampleRate: manifest.sampleRate, channels: 1, ranges: manifest.sourceRanges, mappingIncomplete: false))
+            return (manifest, witness, bytes, decoded)
+        }
+
+        let earlier = try await save(earlierPCM, identity: earlierIdentity, batchID: candidate.earlierRowID)
+        let later = try await save(laterPCM, identity: laterIdentity, batchID: 3)
+        let sharedByteCount = sharedPCM.count
+        XCTAssertEqual(earlierPCM.suffix(sharedByteCount), laterPCM.prefix(sharedByteCount))
+        XCTAssertNotEqual(earlier.decoded.suffix(sharedByteCount), later.decoded.prefix(sharedByteCount))
+        XCTAssertFalse(try ConversationOverlapVerifier.verifyIdenticalEndingAudio(candidate,
+            earlierAAC: earlier.bytes, laterAAC: later.bytes))
+
+        let opening = "Check the estimate."
+        let ending = "2.5 million units are due."
+        let laterText = "estimate. Two and a half million units are due."
+        let earlierText = opening + " " + ending
+        let origin = earlierIdentity.approximateOrigin
+        let earlierEnd = origin + Double(earlierIdentity.sampleCount) / 16_000
+        let laterStart = origin + Double(laterIdentity.startSample) / 16_000
+        let laterEnd = laterStart + Double(laterIdentity.sampleCount) / 16_000
+        let before = AudioTranscription(id: candidate.earlierRowID, sessionID: nil, text: earlierText,
+            startTime: origin, endTime: earlierEnd, source: .microphone, confidence: nil, createdAt: earlierEnd,
+            audioPath: earlier.manifest.relativePath, transcriptStatus: "needs_review",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let after = AudioTranscription(id: candidate.laterRowID, sessionID: nil, text: laterText,
+            startTime: laterStart, endTime: laterEnd, source: .microphone, confidence: nil, createdAt: laterEnd,
+            audioPath: later.manifest.relativePath, batchAudioPath: later.manifest.relativePath,
+            transcriptStatus: "transcribed", detectedLanguage: "en")
+        let fence = NativeMutationFence()
+        let authority = NativeMutationFence()
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: fence, feature: NativeMutationFence())
+        let earlierSamples = 0..<candidate.samples.upperBound
+        let laterSamples = laterIdentity.startSample..<(laterIdentity.startSample + laterIdentity.sampleCount)
+        let anchors = [
+            before.id: try XCTUnwrap(ConversationAudioAnchor(storeID: storeID, source: .microphone, identity: earlierIdentity,
+                samples: earlierSamples, recognisedRanges: [0..<168_000, 168_000..<earlierSamples.upperBound],
+                requiresExactPreviewRange: true, excerptGrant: grant, recognisedUTF8Lengths: [opening.utf8.count, ending.utf8.count])),
+            after.id: try XCTUnwrap(ConversationAudioAnchor(storeID: storeID, source: .microphone, identity: laterIdentity,
+                samples: laterSamples, recognisedRanges: [], sentencePosition: .only))
+        ]
+        let spokenEnding = laterText.split(separator: " ").enumerated().map { index, word in
+            let start = 10.6 + Double(index) * 0.3
+            return TranscriptionWord(word: String(word), start: start, end: start + 0.2, confidence: 0.95)
+        }
+        let openingWords = [TranscriptionWord(word: "Check", start: 7, end: 7.4, confidence: 0.98),
+                            TranscriptionWord(word: "the", start: 7.5, end: 7.8, confidence: 0.94)]
+        let earlierRead = DetailedTranscriptionResult(text: "Check the " + laterText, words: openingWords + spokenEnding,
+            language: "en", duration: Double(earlierIdentity.sampleCount) / 16_000, wordTimingCoverage: .complete,
+            whisperArchitecture: .small, hasUnpromptedSmallSpeech: true)
+        let laterRead = DetailedTranscriptionResult(text: laterText, words: [], language: "en",
+            duration: Double(laterIdentity.sampleCount) / 16_000, wordTimingCoverage: .unavailable,
+            whisperArchitecture: .small, hasUnpromptedSmallSpeech: true)
+        let agreement = ExcerptReadingAgreement()
+        func rememberEarlierRead() {
+            let receipt = UntranscribedBatch.VerifiedMedia(rowID: earlier.witness.rawBatchID, manifest: earlier.manifest,
+                privacyFence: fence, isCurrent: { true })
+            agreement.endings.remember(earlierRead, pcm: earlier.decoded, rowID: before.id, saved: before.text,
+                media: receipt, authority: authority, excerptGrant: grant)
+        }
+        func rememberLaterRead() {
+            let receipt = UntranscribedBatch.VerifiedMedia(rowID: later.witness.rawBatchID, manifest: later.manifest,
+                privacyFence: fence, isCurrent: { true })
+            agreement.endings.remember(laterRead, pcm: later.decoded, rowID: after.id, saved: after.text,
+                media: receipt, authority: nil)
+        }
+
+        let verifier = ConversationOverlapVerifier()
+        func checkedPage() async -> ConversationOverlapCandidate? {
+            let result = await verifier.checkingSavedEndings(rows: [before, after], anchors: anchors,
+                agreement: agreement, fence: fence, evidence: { proposed in
+                    guard ConversationOverlapVerifier.recordingPath(before, candidate: proposed, earlier: true) == earlier.manifest.relativePath,
+                          ConversationOverlapVerifier.recordingPath(after, candidate: proposed, earlier: false) == later.manifest.relativePath
+                    else { return nil }
+                    return .init(earlier: before, later: after, earlierMedia: earlier.manifest, laterMedia: later.manifest)
+                }, bytes: { try await media.verifiedBytes(for: $0, recordMetrics: false) })
+            return result[after.id]?.checkedEnding?.candidate
+        }
+
+        rememberEarlierRead()
+        rememberLaterRead()
+        let withoutOriginals = await checkedPage()
+        XCTAssertNil(withoutOriginals)
+        agreement.endings.rememberOriginal(earlier.witness, manifest: earlier.manifest, pcm: earlierPCM, fence: fence)
+        rememberEarlierRead()
+        let withOneOriginal = await checkedPage()
+        XCTAssertNil(withOneOriginal)
+        agreement.endings.rememberOriginal(later.witness, manifest: later.manifest, pcm: laterPCM, fence: fence)
+        rememberLaterRead()
+        let withBothOriginals = await checkedPage()
+        XCTAssertEqual(withBothOriginals, candidate)
+
+        let earlierURL = root.appendingPathComponent(earlier.manifest.relativePath)
+        try later.bytes.write(to: earlierURL, options: .atomic)
+        let swapped = await checkedPage()
+        XCTAssertNil(swapped, "An earlier successful comparison cannot authorise swapped recordings")
+        try earlier.bytes.write(to: earlierURL, options: .atomic)
+
+        let laterURL = root.appendingPathComponent(later.manifest.relativePath)
+        var mutated = later.bytes
+        mutated[mutated.count - 1] ^= 1
+        try mutated.write(to: laterURL, options: .atomic)
+        let changed = await checkedPage()
+        XCTAssertNil(changed, "An earlier successful comparison cannot authorise changed recording bytes")
+        try later.bytes.write(to: laterURL, options: .atomic)
+        let restored = await checkedPage()
+        XCTAssertEqual(restored, candidate)
+        try await markers.close()
     }
 
     func testNativeAACChecksDisjointPaddedIntervalsAndVetoesAnExclusiveRepeat() async throws {

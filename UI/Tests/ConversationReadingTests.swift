@@ -1314,7 +1314,8 @@ final class ConversationReadingTests: XCTestCase {
             XCTAssertNil(model.comparingNewEnding(in: rows))
             let final = model.conversationReading.rows(live: [])
             if outcome == "confirmed" {
-                XCTAssertEqual(final.map(\.text), [original.text])
+                XCTAssertEqual(final.map(\.text), ["View the summary. We have the project estimate. Two and a half million units are due."])
+                XCTAssertEqual(final.first?.originalRecordingWording, original.text)
                 XCTAssertEqual(final.first?.alternatives.first?.passage.actionItem?.recording?.id, closing.id)
             } else {
                 XCTAssertEqual(final.map(\.text), [closing.text, original.text])
@@ -1379,7 +1380,8 @@ final class ConversationReadingTests: XCTestCase {
         revalidation.continuation.finish()
         try await waitUntil { model.conversationReading.rows(live: []).count == 1 }
         let verified = try XCTUnwrap(model.conversationReading.rows(live: []).only)
-        XCTAssertEqual(verified.text, earlier.row.text)
+        XCTAssertEqual(verified.text, "View the summary. We have the project estimate. Two and a half million units are due.")
+        XCTAssertEqual(verified.originalRecordingWording, earlier.row.text)
         XCTAssertEqual(verified.actionItem?.recording, earlier.row)
         XCTAssertEqual(verified.alternatives.first?.passage.actionItem?.recording, later.row)
         XCTAssertEqual(verified.id, pinned)
@@ -1414,7 +1416,8 @@ final class ConversationReadingTests: XCTestCase {
         for previous in [nil, pending] {
             let verified = readWindows(originals, previous: previous, proofs: [checked])
             let reading = try XCTUnwrap(verified.rows(live: []).only)
-            XCTAssertEqual(reading.text, earlier.row.text)
+            XCTAssertEqual(reading.text, "View the summary. We have the project estimate. Two and a half million units are due.")
+            XCTAssertEqual(reading.originalRecordingWording, earlier.row.text)
             XCTAssertEqual(reading.actionItem?.recording, earlier.row)
             let alternate = try XCTUnwrap(reading.alternatives.only)
             XCTAssertEqual(alternate.passage.text, later.row.text)
@@ -1426,6 +1429,59 @@ final class ConversationReadingTests: XCTestCase {
             let stale = readWindows(replaced, previous: verified, proofs: [checked])
             XCTAssertEqual(stale.rows(live: []).map(\.text), replaced.map(\.row.text))
         }
+    }
+
+    func testCheckedEndingOnPageKeepsBothActionsAndDisappearsWithThePageReceipt() throws {
+        let first = try shortTailDraft()
+        let last = try shortTailSentence()
+        let original = readWindows([last, first])
+        var verified = last
+        let candidate = try XCTUnwrap(original.overlapCandidates.only)
+        let permission = NativeMutationFence()
+        let identity = CheckedRecordingEnding.Identity(earlier: UUID(), later: UUID())
+        let copy = CheckedRecordingEnding(try proof(candidate), identity: identity) { true }
+        verified.anchor.checkedEnding = CheckedRecordingEnding(try proof(candidate), identity: identity) {
+            (try? permission.withAdmission { true }) == true
+        }
+        XCTAssertEqual(verified.anchor.checkedEnding, copy)
+        XCTAssertNotEqual(copy, CheckedRecordingEnding(try proof(candidate), identity: .init(earlier: UUID(), later: UUID())) { true })
+        for previous in [nil, original] {
+            let projected = readWindows([verified, first], previous: previous)
+            XCTAssertTrue(projected.overlapCandidates.isEmpty)
+            let one = try XCTUnwrap(projected.rows(live: []).only)
+            XCTAssertEqual(one.text, "View the summary. We have the project estimate. Two and a half million units are due.")
+            XCTAssertEqual(one.originalRecordingWording, first.row.text)
+            XCTAssertEqual(one.actionItem?.recording, first.row)
+            XCTAssertEqual(one.alternatives.only?.passage.actionItem?.recording, last.row)
+            let revoked = readWindows([last, first], previous: projected)
+            XCTAssertEqual(revoked.rows(live: []).map(\.text), [last.row.text, first.row.text])
+            XCTAssertEqual(revoked.overlapCandidates, [candidate])
+            let changed = try shortTailDraft(opening: "Here is another summary.")
+            let other = readWindows([verified, changed], previous: projected)
+            XCTAssertEqual(other.rows(live: []).map(\.text), [last.row.text, changed.row.text])
+        }
+        let shown = readWindows([verified, first])
+        permission.invalidate()
+        XCTAssertEqual(shown.rows(live: []).map(\.text), [last.row.text, first.row.text])
+        let expired = readWindows([verified, first], previous: shown)
+        XCTAssertEqual(expired.rows(live: []).map(\.text), [last.row.text, first.row.text])
+    }
+
+    func testCheckedHalfUsesTheExactSpokenPhraseWithoutRewritingEitherSource() throws {
+        let earlier = try shortTailDraft(amount: "1.5")
+        let later = try shortTailSentence("estimate. One  and a half million units are due.")
+        let rows = [later, earlier]
+        let original = readWindows(rows)
+        let checked = try proof(XCTUnwrap(original.overlapCandidates.only))
+        let reading = readWindows(rows, previous: original, proofs: [checked])
+        let shown = try XCTUnwrap(reading.rows(live: []).only)
+        XCTAssertEqual(shown.text, "View the summary. We have the project estimate. One  and a half million units are due.")
+        XCTAssertEqual(shown.originalRecordingWording, earlier.row.text)
+        XCTAssertEqual(shown.actionItem?.recording, earlier.row)
+        XCTAssertEqual(shown.alternatives.only?.passage.actionItem?.recording, later.row)
+        let changed = try shortTailDraft(amount: "2.5")
+        let mismatch = readWindows([later, changed], previous: reading, proofs: [checked])
+        XCTAssertEqual(mismatch.rows(live: []).map(\.text), [later.row.text, changed.row.text])
     }
 
     func testShortUntimedFirstPassKeepsBothRowsWhenTheReadingOrCaptureEvidenceDiffers() throws {

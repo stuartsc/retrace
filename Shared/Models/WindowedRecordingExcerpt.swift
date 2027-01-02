@@ -15,8 +15,11 @@ public struct WindowedRecordingExcerpt: Sendable {
     private let lane: NativeMutationFence
     private let output: NativeMutationFence?
     private let feature: NativeMutationFence?
+    package var savedComparison: NativeMutationFence?
     public var conversationGrant: ConversationExcerptGrant {
-        .init(lane: lane, output: output, feature: feature)
+        var grant = ConversationExcerptGrant(lane: lane, output: output, feature: feature)
+        grant.savedComparison = savedComparison
+        return grant
     }
 
     public init?(storeID: UUID, recording: NativeFirstPassBatch, text: String, expiresAt: Date,

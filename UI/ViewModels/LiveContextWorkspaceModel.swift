@@ -491,7 +491,8 @@ final class LiveContextWorkspaceModel: ObservableObject {
         active = value
         presentationReady = false
         if !value {
-            let hadProofs = overlapResults.contains { $0.result.proof != nil }
+            let hadProofs = overlapResults.contains { $0.result.proof != nil } || conversationReading.hasPageEndings
+            if conversationReading.hasPageEndings { clearPageEndings() }
             clearOverlapVerification()
             if hadProofs { projectConversation() }
             conversation.setActive(false)
@@ -637,6 +638,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
 
     private func refresh(now: Date, continuation: Continuation?, forceAfterJoin: Bool = false) async {
         guard active, !Task.isCancelled else { return }
+        if conversationReading.needsEndingRefresh {
+            clearPageEndings()
+            projectConversation()
+        }
         let loadOlder = continuation != nil
         let wordsOnly = continuation == .conversation
         let generation = generation
@@ -1287,6 +1292,12 @@ final class LiveContextWorkspaceModel: ObservableObject {
               match.matchesShortReading(later.text, earlier: false),
               match.matchesShortReading(earlier.text, earlier: true) else { return nil }
         return id
+    }
+
+    private func clearPageEndings() {
+        for id in Array(conversationAnchors.keys) where conversationAnchors[id]?.checkedEnding != nil {
+            conversationAnchors[id]?.checkedEnding = nil
+        }
     }
 
     private func projectConversation() {

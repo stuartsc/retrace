@@ -10,6 +10,37 @@ import Shared
 @testable import Storage
 
 final class WhisperModelResidencyTests: XCTestCase {
+    func testUnpromptedSmallSpeechRequiresPlainEnglishAndMeasuredSpeechInEverySegment() {
+        func qualifies(_ probabilities: [Float?], text: String = "Bring the folder.", language: String? = "en") -> Bool {
+            WhisperCppTranscriptionService.hasPlainEnglishSpeech(
+                text: text, language: language, segmentCount: Int32(probabilities.count)
+            ) { probabilities[Int($0)] }
+        }
+
+        XCTAssertTrue(qualifies([0]))
+        XCTAssertTrue(qualifies([0.2, Float(0.6).nextDown]))
+        let invalidProbabilities: [Float?] = [nil, .nan, .infinity, -.infinity, -0.1, 0.6, 0.9, 1, 2]
+        for invalid in invalidProbabilities {
+            XCTAssertFalse(qualifies([0.1, invalid]))
+        }
+        XCTAssertFalse(qualifies([]))
+        let otherLanguages: [String?] = [nil, "", "unknown", "fr"]
+        for language in otherLanguages {
+            XCTAssertFalse(qualifies([0.1], language: language))
+        }
+        for text in ["", "   ", "...", "♪", "[Music]", "[Applause] Bring the folder.",
+                     "(Bring the folder.)", "Thanks for watching."] {
+            XCTAssertFalse(qualifies([0.1], text: text), text)
+        }
+    }
+
+    func testManuallyConstructedSmallResultHasNoNativeSpeechReceipt() {
+        let result = DetailedTranscriptionResult(
+            text: "Bring the folder.", words: [], language: "en", whisperArchitecture: .small
+        )
+        XCTAssertFalse(result.hasUnpromptedSmallSpeech)
+    }
+
     func testRecallFirstDecodingPreservesNativeRepetitionFallback() {
         for strategy in [WHISPER_SAMPLING_GREEDY, WHISPER_SAMPLING_BEAM_SEARCH] {
             let defaults = whisper_full_default_params(strategy)
@@ -447,6 +478,7 @@ final class WhisperModelResidencyTests: XCTestCase {
         let result = try await service.transcribeWithTimestamps(
             audio.pcm, wordLevel: true, initialPrompt: nil, languageHint: nil
         )
+        XCTAssertFalse(result.hasUnpromptedSmallSpeech, "Automatic language detection cannot produce the receipt")
         if let expected = ProcessInfo.processInfo.environment["RETRACE_WHISPER_WORD_TEST_TIMESTAMP_COVERAGE"] {
             XCTAssertEqual(result.wordTimingCoverage, try XCTUnwrap(TranscriptionWordTimingCoverage(rawValue: expected)))
         }
@@ -456,6 +488,7 @@ final class WhisperModelResidencyTests: XCTestCase {
         let contextual = try await concreteService.transcribeWithContext(
             audio.pcm, wordLevel: true, initialPrompt: "The blue proposal and the green proposal."
         )
+        XCTAssertFalse(contextual.hasUnpromptedSmallSpeech, "Prompted decoding cannot produce the receipt")
         if let expected = ProcessInfo.processInfo.environment["RETRACE_WHISPER_WORD_TEST_CONTEXT_COVERAGE"] {
             let coverage = try XCTUnwrap(TranscriptionWordTimingCoverage(rawValue: expected))
             XCTAssertEqual(contextual.wordTimingCoverage, coverage)

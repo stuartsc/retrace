@@ -6,11 +6,25 @@ public struct ConversationExcerptGrant: Sendable, Equatable {
     private let lane: NativeMutationFence
     private let output: NativeMutationFence?
     private let feature: NativeMutationFence?
+    // This never authorises a live publication. Only an exact, committed
+    // excerpt can be looked up by the saved-page reader. Its authority is
+    // separate because the capture lane closes before the last AAC is saved.
+    package var savedComparison: NativeMutationFence?
 
     public init(lane: NativeMutationFence, output: NativeMutationFence?, feature: NativeMutationFence?) {
         self.lane = lane
         self.output = output
         self.feature = feature
+    }
+
+    package var allowsEndingCheck: Bool {
+        // A grant can share its underlying fence with the privacy or lane
+        // owner. Never recursively acquire a lock to check those identities.
+        let read = feature == nil ? lane : savedComparison ?? lane
+        for fence in [read, output, feature].compactMap({ $0 }) {
+            guard (try? fence.withJoinedAdmission { true }) == true else { return false }
+        }
+        return true
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -29,6 +43,33 @@ public struct ConversationExcerptLink: Equatable, Sendable {
         self.lastInputID = lastInputID
         self.extendsInputID = extendsInputID
     }
+}
+
+/// Page-bound, never serialised. Recheck the in-memory grants at projection
+/// as they can retire between loading the audio and drawing the updated page.
+package final class CheckedRecordingEnding: Equatable, Sendable {
+    package struct Identity: Hashable, Sendable {
+        package let earlier: UUID
+        package let later: UUID
+
+        package init(earlier: UUID, later: UUID) { self.earlier = earlier; self.later = later }
+    }
+
+    private let proof: ConversationOverlapProof
+    private let identity: Identity
+    private let available: @Sendable () -> Bool
+
+    package init(_ proof: ConversationOverlapProof, identity: Identity, available: @escaping @Sendable () -> Bool) {
+        self.identity = identity
+        self.proof = proof
+        self.available = available
+    }
+
+    package static func == (lhs: CheckedRecordingEnding, rhs: CheckedRecordingEnding) -> Bool {
+        lhs === rhs || (lhs.identity == rhs.identity && lhs.proof == rhs.proof)
+    }
+
+    package var candidate: ConversationOverlapCandidate? { available() ? proof.candidate : nil }
 }
 
 /// Presentation lineage only. Navigation still resolves the original action reference.
@@ -66,6 +107,9 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let sentencePosition: SentencePosition
     /// Lengths of the decoder results joined with one space when the draft was saved.
     public let recognisedUTF8Lengths: [Int]
+    /// A page-local verification for exactly these rows. It never changes a
+    /// playback anchor or the stored words. A new page rechecks both originals.
+    package var checkedEnding: CheckedRecordingEnding?
 
     public init?(storeID: UUID, source: AudioSource, identity: LiveAudioSampleIdentity, samples: Range<Int64>,
                  recognisedRanges: [Range<Int64>]? = nil, nativeUpdateRanges: [Range<Int64>] = [],

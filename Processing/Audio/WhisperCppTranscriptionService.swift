@@ -329,21 +329,30 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
             throw TranscriptionError.transcriptionFailed
         }
 
-        return Self.readResult(ctx, sampleCount: samples.count, wordLevel: wordLevel)
+        return Self.readResult(
+            ctx, sampleCount: samples.count, wordLevel: wordLevel,
+            checkSmallSpeech: !livePreview && initialPrompt == nil && Self.normalizedLanguageHint(languageHint) == "en"
+        )
     }
 
     /// Read timing and wording from the same completed native call. In
     /// particular the overlap check must never start an additional decode.
-    private static func readResult(_ ctx: OpaquePointer, sampleCount: Int, wordLevel: Bool) -> DetailedTranscriptionResult {
+    private static func readResult(
+        _ ctx: OpaquePointer, sampleCount: Int, wordLevel: Bool, checkSmallSpeech: Bool = false
+    ) -> DetailedTranscriptionResult {
         var words: [TranscriptionWord] = []
         var fullText = ""
+        var allSegmentTextAvailable = true
         var withheldTiming = false
         var previousSegmentEnd: Int64 = 0
         let timestampLimit = Int64(sampleCount / 160) // native centiseconds at 16 kHz
         let endOfText = whisper_token_eot(ctx)
         let segmentCount = whisper_full_n_segments(ctx)
         for segment in 0..<segmentCount {
-            guard let nativeText = whisper_full_get_segment_text(ctx, segment) else { continue }
+            guard let nativeText = whisper_full_get_segment_text(ctx, segment) else {
+                allSegmentTextAvailable = false
+                continue
+            }
             let text = String(cString: nativeText)
             fullText += text
             guard wordLevel else { continue }
@@ -382,7 +391,8 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
 
         // Get detected language
         let langId = whisper_full_lang_id(ctx)
-        let language = String(cString: whisper_lang_str(langId))
+        let nativeLanguage: UnsafePointer<CChar>? = whisper_lang_str(langId)
+        let language = nativeLanguage.map { String(cString: $0) }
 
         let cleaned = Self.stripControlTokens(fullText)
         let coverage = TranscriptionWordTimingCoverage.comparing(cleaned, with: words)
@@ -392,14 +402,34 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         case (32, 4): architecture = .largeV3Turbo
         default: architecture = nil
         }
+        // The existing architecture label only checks layer counts. This receipt also
+        // requires both Small widths and inspects the text before captions are stripped.
+        let hasUnpromptedSmallSpeech = checkSmallSpeech && allSegmentTextAvailable && architecture == .small
+            && whisper_model_n_audio_state(ctx) == 768 && whisper_model_n_text_state(ctx) == 768
+            && hasPlainEnglishSpeech(text: fullText, language: language, segmentCount: segmentCount) {
+                whisper_full_get_segment_no_speech_prob(ctx, $0)
+            }
         return DetailedTranscriptionResult(
             text: cleaned,
             words: words,
             language: language,
             duration: Double(sampleCount) / 16000.0,
             wordTimingCoverage: withheldTiming && coverage == .complete ? .partial : coverage,
-            whisperArchitecture: architecture
+            whisperArchitecture: architecture,
+            hasUnpromptedSmallSpeech: hasUnpromptedSmallSpeech
         )
+    }
+
+    static func hasPlainEnglishSpeech(
+        text: String, language: String?, segmentCount: Int32, noSpeechProbability: (Int32) -> Float?
+    ) -> Bool {
+        guard language == "en", segmentCount > 0, text.contains(where: \.isLetter),
+              !text.contains(where: { "[]()*♪♫".contains($0) }),
+              AudioTranscriptQualityPolicy.canReviewRetainedWords(text, flags: []) else { return false }
+        return (0..<segmentCount).allSatisfy { segment in
+            guard let probability = noSpeechProbability(segment) else { return false }
+            return (0..<Float(0.6)).contains(probability)
+        }
     }
 
     /// Check this installed decoder and retain it only for its normal idle lifetime.

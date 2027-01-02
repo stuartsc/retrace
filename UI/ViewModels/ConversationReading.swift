@@ -164,6 +164,13 @@ final class ConversationReading {
     private var byItem = [String: Int]()
     private var byRecording = [ConversationBounds: [Int]]()
     private var bySample = [Bucket: [Int]]()
+    private var currentEndings = [CheckedRecordingEnding]()
+    private var withoutEndingChecks: (() -> ConversationReading)?
+    private var fallback: ConversationReading?
+
+    var hasPageEndings: Bool { !currentEndings.isEmpty }
+    var needsEndingRefresh: Bool { currentEndings.contains { $0.candidate == nil } }
+
     private let overlapCache: ConversationRecordingOverlap.Cache
     let overlapCandidates: [ConversationOverlapCandidate]
     private var candidatesByPassageID = [String: [ConversationOverlapCandidate]]()
@@ -171,6 +178,20 @@ final class ConversationReading {
     init(feed: LiveTranscriptFeed = .init(), anchors: [Int64: ConversationAudioAnchor] = [:],
          previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:],
          overlapProofs: [ConversationOverlapProof] = [], preferredPassageID: String? = nil) {
+        currentEndings = anchors.values.compactMap(\.checkedEnding)
+        if !currentEndings.isEmpty {
+            // A pinned page can outlive its grant. Keep the same immutable
+            // input, not an unbounded chain of former readings.
+            withoutEndingChecks = {
+                let cleared = anchors.mapValues { anchor in
+                    var copy = anchor
+                    copy.checkedEnding = nil
+                    return copy
+                }
+                return ConversationReading(feed: feed, anchors: cleared, restoredPassageIDs: restoredPassageIDs,
+                    overlapProofs: overlapProofs, preferredPassageID: preferredPassageID)
+            }
+        }
         recentPreviews = previous?.recentPreviews ?? []
         let overlaps = Self.groupOverlappingRecordings(Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) }),
             previous: previous?.overlapCache, proofs: overlapProofs)
@@ -545,6 +566,10 @@ final class ConversationReading {
     }
 
     func rows(live: [LiveConversationLine], includeSaved: Bool = true) -> ConversationPassages {
+        if needsEndingRefresh, let makeReading = withoutEndingChecks {
+            if fallback == nil { fallback = makeReading() }
+            if let fallback { return fallback.rows(live: live, includeSaved: includeSaved) }
+        }
         var pending: [(passage: ConversationPassage, span: ConversationSpan?, covered: Int?, growing: Int?)] = []
         for line in live {
             let update = line.update, identity = update.source

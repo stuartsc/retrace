@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2701.3.2"
+VERIFIED_TRANSCRIPTION_BUILD = "2701.3.3"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "471f572d281331c2b037b5368962792e81d5195a969a5e6d0dfc5632664a9aae"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "ce43e03e5ccbc4877cd7ae7515da26e1b6e465c6e5c6714f0edaee89ffa27923"
 VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY = "libwhisper.1.dylib"
 _REVIEWED_WHISPER_DYLIB_SHA256 = "ad9745629c9063c89af1320b2cf45cbf73df739aabcaba775b75b2d6cf8fadc6"
 # Each entry pins the change status, Git mode and bytes independently of Swift.
@@ -545,6 +545,9 @@ VERIFIED_TRANSCRIPTION_WHISPER_SHA256 = {
     path: digest for path, (_, _, digest) in VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()
 }
 VERIFIED_TRANSCRIPTION_SOURCES = {
+    "App/AudioSessionOwner.swift",
+    "Database/Context/AudioSessionSettingsPersistence.swift",
+    "Shared/Models/AudioSessionSettings.swift",
     "Database/AudioPrivacyCleanup.swift",
     "Storage/Audio/RegisteredAACEncoder.swift",
     "UI/ViewModels/SimpleTimelineViewModel.swift",
@@ -626,6 +629,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "Processing/Audio/AudioTranscriptionRetryPipeline.swift",
     "Processing/Audio/CheckedContextWords.swift",
     "Processing/Audio/ExcerptReadingAgreement.swift",
+    "Processing/Audio/RecordingEndingAgreement.swift",
     "Processing/Audio/LocalWordingProposals.swift",
     "Processing/Audio/NativeStreamingSpeechService.swift",
     "Processing/Audio/TranscriptRevisionQuality.swift",
@@ -667,6 +671,8 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 VERIFIED_TRANSCRIPTION_TESTS = {
+    "App/Tests/AudioSessionOwnerTests.swift",
+    "Database/Tests/AudioSessionSettingsPersistenceTests.swift",
     "Storage/Tests/RegisteredAACEncoderTests.swift",
     "UI/Tests/TranscriptPanelViewportTests.swift",
     "UI/Tests/TranscriptCommandLifecycleTests.swift",
@@ -737,6 +743,7 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "Processing/Tests/PublicTranscriptReplayTests.swift",
     "Processing/Tests/RecordingLevelTimingTests.swift",
     "Processing/Tests/RecoveryRecordingRestartTests.swift",
+    "Processing/Tests/RecordingEndingAgreementTests.swift",
     "Processing/Tests/RecoverySuccessorFirstPassTests.swift",
     "Processing/Tests/RetainedDraftReviewIntegrationTests.swift",
     "Processing/Tests/TranscriptRevisionQualityTests.swift",
@@ -799,12 +806,14 @@ VERIFIED_TRANSCRIPTION_NEW_FILES = {
     "Database/Tests/RecoveryReviewReconciliationTests.swift",
     "Processing/Audio/CheckedContextWords.swift",
     "Processing/Audio/ExcerptReadingAgreement.swift",
+    "Processing/Audio/RecordingEndingAgreement.swift",
     "Processing/Audio/LocalWordingProposals.swift",
     "Processing/Tests/AnchoredLocalChoiceTests.swift",
     "Processing/Tests/CheckedContextWordsTests.swift",
     "Processing/Tests/LocalWordingSuggestionTests.swift",
     "Processing/Tests/PublicTranscriptReplayTests.swift",
     "Processing/Tests/RecoveryRecordingRestartTests.swift",
+    "Processing/Tests/RecordingEndingAgreementTests.swift",
     "Processing/Tests/RecoverySuccessorFirstPassTests.swift",
     "Processing/Tests/RetainedDraftReviewIntegrationTests.swift",
     "Processing/Tests/TranscriptRevisionQualityTests.swift",

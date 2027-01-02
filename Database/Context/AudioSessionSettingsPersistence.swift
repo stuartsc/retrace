@@ -32,18 +32,26 @@ extension ContextDatabase {
     }
 
     public func applyAudioSessionSettings(_ command: AudioSessionSettingsCommand,
-                                         fences: [NativeMutationFence] = []) throws -> AudioSessionSettingsReceipt {
+                                         fences: [NativeMutationFence] = [],
+                                         restrictBeforeCommit: @Sendable (AudioSessionSettings) -> Void = { _ in }) throws
+        -> AudioSessionSettingsReceipt {
         try requireInitialized()
         guard !command.clientID.isEmpty, command.clientID.utf8.count <= 128,
               !command.clientID.contains("\0"), fences.count <= 3,
               Set(fences.map(ObjectIdentifier.init)).count == fences.count else { throw ContextStoreError.invalidInput }
         let digest = Data(SHA256.hash(data: try encode(command)))
         return try withAudioSettingsAdmission(fences, index: 0) {
-            try transaction {
+            try transaction(beforeCommit: { outcome in
+                guard outcome.fresh else { return }
+                for fence in fences { try fence.checkDeadline() }
+                restrictBeforeCommit(outcome.receipt.settings)
+                // The ledger lock may have contended past the caller's deadline.
+                for fence in fences { try fence.checkDeadline() }
+            }) { () -> (receipt: AudioSessionSettingsReceipt, fresh: Bool) in
                 // Separate finalized reads avoid retaining a live statement over writes/COMMIT.
                 if let retained = try audioSettingsReceipt(clientID: command.clientID, requestID: command.requestID) {
                     guard retained.0 == digest else { throw ContextStoreError.requestConflict }
-                    return retained.1
+                    return (retained.1, false)
                 }
                 let current = try audioSessionSettings()
                 guard current.revision == command.expectedRevision else { throw ContextStoreError.revisionConflict }
@@ -53,9 +61,8 @@ extension ContextDatabase {
                 try run("UPDATE audio_session_settings SET payload=? WHERE singleton=1", [.blob(try encode(changed))])
                 try run("INSERT INTO audio_session_settings_commands(client_id,request_id,payload_digest,outcome) VALUES(?,?,?,?)",
                     [.text(command.clientID), .text(command.requestID.uuidString), .blob(digest), .blob(try encode(receipt))])
-                for fence in fences { try fence.checkDeadline() }
-                return receipt
-            }
+                return (receipt, true)
+            }.receipt
         }
     }
 

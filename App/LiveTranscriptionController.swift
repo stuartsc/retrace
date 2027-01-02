@@ -495,6 +495,7 @@ public actor LiveTranscriptionController {
 
     public func setEnabled(_ enabled: Bool) async {
         guard !terminal else { return }
+        if !enabled { savedWindows?.revokeSavedComparisons(for: [.microphone, .system]) }
         self.enabled = enabled
         await configureBoth()
     }
@@ -544,6 +545,7 @@ public actor LiveTranscriptionController {
 
     private func setPermission(_ lane: Lane, _ permitted: Bool) async {
         guard !terminal, lane.permitted != permitted else { return }
+        if !permitted { savedWindows?.revokeSavedComparisons(for: [lane.source]) }
         lane.permitted = permitted
         spellingHints?.invalidateContext()
         updateSpellingAdmission()
@@ -661,6 +663,7 @@ public actor LiveTranscriptionController {
 
     private func start(_ lane: Lane, fallback reason: VoiceRecognitionError? = nil) {
         guard !terminal, recording, enabled, lane.permitted, lane.task == nil else { return }
+        savedWindows?.beginSavedComparisons(for: lane.source)
         if pressure.deferWork {
             lane.fallbackReason = reason
             lane.retryAfter = .now
@@ -1055,6 +1058,7 @@ public actor LiveTranscriptionController {
 
     public func close() async {
         if let closing { await closing.value; return }
+        savedWindows?.revokeSavedComparisons(for: [.microphone, .system])
         terminal = true
         updateSpellingAdmission()
         _ = invalidate(mic)

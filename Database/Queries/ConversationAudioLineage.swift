@@ -669,6 +669,29 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         savedSentences(ids, records, replacing: batch, retaining: nil)
     }
 
+    func excerptGrant(for rowID: Int64, manifest: AudioMediaManifest, saved: String) -> ConversationExcerptGrant? {
+        guard saved.utf8.count <= 2048 else { return nil }
+        let signature = HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
+        return lock.withLock {
+            guard let item = byPath[manifest.relativePath], !item.conflicted,
+                  item.manifest == manifest, item.rawID == rowID, item.sentencePass == 0,
+                  let excerpt = item.excerpt, excerpt.signature == signature else { return nil }
+            return excerpt.grant
+        }
+    }
+
+    /// Only the original transaction may bind an unpositioned closing read.
+    /// A restored recording clock alone cannot identify the row it created.
+    func firstUntimedSentence(replacing rawID: Int64, manifest: AudioMediaManifest) -> Int64? {
+        lock.withLock {
+            guard let item = byPath[manifest.relativePath], !item.conflicted,
+                  item.manifest == manifest, item.rawID == rawID, item.excerpt == nil,
+                  item.sentencePass == 1, item.sentences.count == 1, let only = item.sentences.first,
+                  !only.value.timed, only.value.position == .only else { return nil }
+            return only.key
+        }
+    }
+
     func savedSentences(_ ids: [Int64], _ records: [AudioTranscriptionQueries.TranscriptionBatchRecord],
                         replacing batch: UntranscribedBatch?, retaining original: String?) {
         guard ids.count == records.count, records.count <= 128, let first = records.first,

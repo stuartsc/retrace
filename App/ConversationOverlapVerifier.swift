@@ -135,6 +135,7 @@ actor ConversationOverlapVerifier {
         let id = UUID()
         let candidate: ConversationOverlapCandidate
         let fence: NativeMutationFence
+        let page: CheckedRecordingEnding.Identity?
         let task: Task<ConversationOverlapProof?, Error>
         var waiters: Set<UUID>
     }
@@ -142,29 +143,41 @@ actor ConversationOverlapVerifier {
     private var active: Request?
     private var cache: [Verdict] = []
     private var cacheGeneration = UUID()
+    private var pageGeneration = UUID()
+    private var pageCache: [CheckedRecordingEnding.Identity: ConversationOverlapProof] = [:]
     private var ownedDecoder: Decoder?
     private var metalFailure: (url: URL, retryAfter: ContinuousClock.Instant)?
     private var closed = false
 
     func verify(_ candidate: ConversationOverlapCandidate, services: ServiceContainer,
                 fence: NativeMutationFence, start: StartDelay) async throws -> ConversationOverlapProof? {
+        try await withRequest(candidate, fence: fence, page: nil) {
+            try await self.verifyCurrent(candidate, services: services, fence: fence, start: start)
+        }
+    }
+
+    /// Both the display-time check and background recognition own this same
+    /// slot. Dictation and shutdown can therefore interrupt and join either.
+    func withRequest(_ candidate: ConversationOverlapCandidate, fence: NativeMutationFence,
+                     page: CheckedRecordingEnding.Identity?,
+                     work: @escaping @Sendable () async throws -> ConversationOverlapProof?) async throws -> ConversationOverlapProof? {
+        try Task.checkCancellation()
         try fence.withAdmission {}
         guard !closed else { throw CancellationError() }
         let caller = UUID()
         let generation = cacheGeneration
         let request: Request
         if var current = active {
-            guard current.candidate == candidate, current.fence === fence, !current.task.isCancelled else {
+            guard current.candidate == candidate, current.fence === fence, current.page == page,
+                  !current.task.isCancelled else {
                 throw ConversationOverlapVerificationError.deferred
             }
             current.waiters.insert(caller)
             active = current
             request = current
         } else {
-            let task = Task(priority: .utility) {
-                try await self.verifyCurrent(candidate, services: services, fence: fence, start: start)
-            }
-            request = Request(candidate: candidate, fence: fence, task: task, waiters: [caller])
+            let task = Task(priority: .utility) { try await work() }
+            request = Request(candidate: candidate, fence: fence, page: page, task: task, waiters: [caller])
             active = request
         }
         defer { if active?.id == request.id { active = nil } }
@@ -173,6 +186,7 @@ actor ConversationOverlapVerifier {
         } onCancel: {
             Task { await self.removeWaiter(caller, from: request.id) }
         }
+        try Task.checkCancellation()
         guard generation == cacheGeneration, !request.task.isCancelled else { throw CancellationError() }
         return try fence.withAdmission { proof }
     }
@@ -184,6 +198,7 @@ actor ConversationOverlapVerifier {
     }
 
     func yieldToDictation() async {
+        pageGeneration = UUID()
         let request = active
         request?.task.cancel()
         _ = await request?.task.result
@@ -192,6 +207,8 @@ actor ConversationOverlapVerifier {
     func invalidate(close: Bool = false) async {
         closed = closed || close
         cacheGeneration = UUID()
+        pageGeneration = UUID()
+        pageCache.removeAll()
         cache.removeAll()
         let request = active
         request?.task.cancel()
@@ -259,6 +276,75 @@ actor ConversationOverlapVerifier {
             cache.append(verdict)
             return proof
         }
+    }
+
+    /// Most pages have no matching receipts and perform no extra reads. Even
+    /// when timing and words agree, check both rows, the actual audio and the
+    /// current privacy decision before projection. No recogniser is started.
+    func checkingSavedEndings(rows: [AudioTranscription], anchors: [Int64: ConversationAudioAnchor],
+                              services: ServiceContainer, fence: NativeMutationFence) async -> [Int64: ConversationAudioAnchor] {
+        await checkingSavedEndings(rows: rows, anchors: anchors, agreement: services.audioPrivacyOutput.readingAgreement,
+            fence: fence, evidence: { try await self.evidence(for: $0, services: services) }, bytes: { manifest in
+                try await services.registeredAudioReader().verifiedBytes(for: manifest, recordMetrics: false)
+            })
+    }
+
+    func checkingSavedEndings(rows: [AudioTranscription], anchors: [Int64: ConversationAudioAnchor],
+                              agreement: ExcerptReadingAgreement, fence: NativeMutationFence,
+                              evidence: @escaping @Sendable (ConversationOverlapCandidate) async throws -> Evidence?,
+                              bytes: @escaping @Sendable (AudioMediaManifest) async throws -> Data) async
+        -> [Int64: ConversationAudioAnchor] {
+        guard !closed, !Task.isCancelled else { return anchors }
+        let generation = pageGeneration
+        var result = anchors
+        let pairs = agreement.endings.pairs(rows: rows, anchors: anchors, fence: fence)
+        for pair in pairs {
+            guard generation == pageGeneration, !closed, !Task.isCancelled else { return anchors }
+            let candidate = pair.candidate
+            guard pair.isCurrent() else { continue }
+            do {
+                let proof = try await withRequest(candidate, fence: fence, page: pair.identity) {
+                    try await self.currentEnding(pair, rows: rows, evidence: evidence, bytes: bytes)
+                }
+                guard generation == pageGeneration, !closed, !Task.isCancelled else { return anchors }
+                guard let proof, pair.isCurrent() else { continue }
+                result[candidate.laterRowID]?.checkedEnding = CheckedRecordingEnding(proof,
+                    identity: pair.identity, available: pair.permitsPresentation)
+            } catch {
+                // Keep all words and both playback links. Normal governed
+                // verification can still make a fresh comparison later.
+                continue
+            }
+        }
+        return generation == pageGeneration && !closed && !Task.isCancelled ? result : anchors
+    }
+
+    private func currentEnding(_ pair: RecordingEndingAgreement.Pair, rows: [AudioTranscription],
+                               evidence: @Sendable (ConversationOverlapCandidate) async throws -> Evidence?,
+                               bytes: @Sendable (AudioMediaManifest) async throws -> Data) async throws -> ConversationOverlapProof? {
+        let candidate = pair.candidate
+        guard pair.isCurrent(), let current = try await evidence(candidate), pair.isCurrent(),
+              rows.contains(current.earlier), rows.contains(current.later),
+              pair.earlierMedia == current.earlierMedia, pair.laterMedia == current.laterMedia else { return nil }
+        // Revalidate both original files on every read, even when a matching
+        // receipt lets us skip two decodes. Do not retain either audio buffer.
+        let earlier = try await bytes(current.earlierMedia)
+        guard pair.isCurrent() else { return nil }
+        let later = try await bytes(current.laterMedia)
+        guard pair.isCurrent() else { return nil }
+        let proof: ConversationOverlapProof
+        if let cached = pageCache[pair.identity], cached.candidate == candidate {
+            proof = cached
+        } else {
+            guard try Self.verifyIdenticalEndingAudio(candidate, earlierAAC: earlier, laterAAC: later, pair: pair),
+                  let checked = ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                    checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive) else { return nil }
+            proof = checked
+        }
+        guard pair.isCurrent(), try await evidence(candidate) == current, pair.isCurrent() else { return nil }
+        if pageCache.count >= 8, pageCache[pair.identity] == nil { pageCache.removeAll() }
+        pageCache[pair.identity] = proof
+        return proof
     }
 
     private func evidence(for candidate: ConversationOverlapCandidate, services: ServiceContainer) async throws -> Evidence? {
@@ -378,6 +464,41 @@ actor ConversationOverlapVerifier {
             modelResidency: .onDemand(idleTimeout: .seconds(45)))
         ownedDecoder = Decoder(url: url, usesMetal: useMetal, service: service)
         return service
+    }
+
+    /// Checks sample correspondence only. Fold authorization also requires independent
+    /// evidence that the saved words belong to this exact shared interval.
+    static func verifyIdenticalEndingAudio(_ candidate: ConversationOverlapCandidate,
+                                           earlierAAC: Data, laterAAC: Data,
+                                           pair: RecordingEndingAgreement.Pair? = nil) throws -> Bool {
+        try BackgroundProcessingContext.checkCancellation()
+        guard candidate.shortReading != nil else { return false }
+        // The short-reading initializer guarantees a five-second suffix/prefix at
+        // 16 kHz. The exact decoder requires mono output and the full frame count.
+        let earlier = try ExactAudioDecoder.decodeRecording(earlierAAC, expectedFrames: candidate.earlierFile.sampleCount)
+        try BackgroundProcessingContext.checkCancellation()
+        let later = try ExactAudioDecoder.decodeRecording(laterAAC, expectedFrames: candidate.laterFile.sampleCount)
+        try BackgroundProcessingContext.checkCancellation()
+        let bytesPerFrame = MemoryLayout<Int16>.size
+        guard earlier.count == Int(candidate.earlierFile.sampleCount) * bytesPerFrame,
+              later.count == Int(candidate.laterFile.sampleCount) * bytesPerFrame else {
+            throw ExactAudioDecodeError.frameCountMismatch
+        }
+        let sharedBytes = candidate.samples.count * bytesPerFrame
+        let shared = later.prefix(sharedBytes)
+        // For AAC, compare the original sample signatures at registration
+        // and independently require both complete current decodes to match
+        // their own reviewed input. No approximate comparison or noise floor.
+        let sameAudio: Bool
+        if let pair {
+            sameAudio = pair.candidate == candidate && pair.isCurrent() && pair.matchesDecodes(earlier, later)
+        } else {
+            sameAudio = earlier.suffix(sharedBytes) == shared
+        }
+        let matches = sameAudio && hasVoiceEnergy(shared) && hasVoiceEnergy(earlier.suffix(sharedBytes)) &&
+            later.dropFirst(sharedBytes).allSatisfy { $0 == 0 }
+        try BackgroundProcessingContext.checkCancellation()
+        return matches
     }
 
     /// Shared by production and the local recorded-audio audit. The caller verifies
@@ -538,25 +659,7 @@ actor ConversationOverlapVerifier {
 
     /// Reject DC shifts and short clicks. Whisper independently assesses whether the signal is speech.
     static func hasVoiceEnergy(_ pcm: Data) -> Bool {
-        guard pcm.count.isMultiple(of: 2) else { return false }
-        return pcm.withUnsafeBytes { data in
-            let frame = 320 // 20 ms at 16 kHz
-            var consecutive = 0
-            for begin in stride(from: 0, to: data.count / 2 - frame + 1, by: frame) {
-                var sum: Double = 0
-                var squares: Double = 0
-                for index in begin..<(begin + frame) {
-                    let sample = Double(Int16(littleEndian: data.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)))
-                    sum += sample
-                    squares += sample * sample
-                }
-                let mean = sum / Double(frame)
-                let variance = squares / Double(frame) - mean * mean
-                consecutive = variance >= 24 * 24 ? consecutive + 1 : 0
-                if consecutive >= 4 { return true }
-            }
-            return false
-        }
+        RecordingEndingAgreement.hasVoiceEnergy(pcm)
     }
 
     private enum SharedOccurrence { case confirmed, uncertain, ambiguous }

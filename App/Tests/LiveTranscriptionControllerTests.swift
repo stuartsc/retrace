@@ -1295,6 +1295,107 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         try await assertConcurrentStop(windowed: true)
     }
 
+    func testLiveDisableClosesBothSavedChecksBeforeWaitingForMicrophoneCommit() async throws {
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let owner = LiveTranscriptionController(savedWindows: ledger, changed: {}, makeRecognizer: { MissingDraftRecognizer() })
+        await owner.setEnabled(true)
+        await owner.setSystemAudioEnabled(true)
+        let mic = owner.input.microphone, mac = owner.input.system
+        let subscriptions = [mic.install(savesWindows: true), mac.install(savesWindows: true)]
+        defer { withExtendedLifetime(subscriptions) {} }
+        func saved(_ source: AudioSource, input: LiveDraftPacketQueue) throws -> WindowedRecordingExcerpt {
+            let first = packet(source: source, route: NativeMutationFence())
+            let identity = try XCTUnwrap(first.sampleIdentity)
+            input.offer(first)
+            let lane = try XCTUnwrap(input.windowAdmission(identity, samples: 0..<160,
+                                                          output: first.systemAudioAdmission))
+            let commit = try XCTUnwrap(ledger.submit(identity: identity, samples: 0..<160, pcm: first.audioData,
+                source: source, lane: lane, output: first.systemAudioAdmission))
+            commit(.init(source: identity, startSample: 0, endSample: 160,
+                         text: "only these words", tokens: [], isFinal: false))
+            let batch = try firstPassBatch(first, rowID: source == .microphone ? 1 : 2)
+            return try XCTUnwrap(ledger.take(for: batch, originalPCM: first.audioData))
+        }
+        let first = try saved(.microphone, input: mic)
+        let second = try saved(.system, input: mac)
+        XCTAssertTrue(first.conversationGrant.allowsEndingCheck)
+        XCTAssertTrue(second.conversationGrant.allowsEndingCheck)
+        let held = expectation(description: "Live publication has database admission")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let committing = Task.detached {
+            try first.withPublicationAdmission {
+                held.fulfill()
+                return release.wait(timeout: .now() + 5) == .success
+            }
+        }
+        await fulfillment(of: [held], timeout: 1)
+        let disabling = Task { await owner.setEnabled(false) }
+        try await wait { !mic.needsPackets }
+        XCTAssertFalse(first.conversationGrant.allowsEndingCheck)
+        XCTAssertFalse(second.conversationGrant.allowsEndingCheck)
+        release.signal()
+        let finished = try await committing.value
+        XCTAssertTrue(finished)
+        await disabling.value
+        await owner.close()
+    }
+
+    func testSavedComparisonSurvivesOnlyTheCaptureDrainAndHonoursEachExplicitRevocation() async throws {
+        for source in [AudioSource.microphone, .system] {
+            for end in ["live", "feature", "track", "close", "output"] {
+                let owner = LiveTranscriptionController(changed: {}, makeRecognizer: { MissingDraftRecognizer() })
+                let ledger = WindowedRecordingExcerpts(storeID: UUID())
+                await owner.useSavedWindows(ledger)
+                await owner.setEnabled(true)
+                await owner.setSystemAudioEnabled(true)
+                await owner.setMicrophoneEnabled(true)
+                let input = LiveDraftPacketQueue(source: source)
+                let route = NativeMutationFence()
+                let stream = input.install(savesWindows: true)
+                defer { input.stop(); withExtendedLifetime(stream) {} }
+                let first = packet(source: source, route: route)
+                let clock = try XCTUnwrap(first.sampleIdentity)
+                input.offer(first)
+                let lane = try XCTUnwrap(input.windowAdmission(clock, samples: 0..<160, output: first.systemAudioAdmission))
+                let complete = try XCTUnwrap(ledger.submit(identity: clock, samples: 0..<160, pcm: first.audioData,
+                    source: source, lane: lane, output: first.systemAudioAdmission))
+                complete(.init(source: clock, startSample: 0, endSample: 160, text: "keep these closing words",
+                               tokens: [], isFinal: false))
+                let batch = try firstPassBatch(first, rowID: 1)
+                let saved = try XCTUnwrap(ledger.take(for: batch, originalPCM: first.audioData))
+                XCTAssertTrue(try saved.withPublicationAdmission { true })
+                input.stop()
+                ledger.discardWindows(source: source)
+                XCTAssertThrowsError(try saved.withPublicationAdmission { true })
+                XCTAssertTrue(saved.conversationGrant.allowsEndingCheck, end)
+                switch end {
+                case "live":
+                    await owner.setEnabled(false)
+                    await owner.setEnabled(true)
+                case "feature":
+                    ledger.setEnabled(false)
+                    ledger.setEnabled(true)
+                case "track":
+                    if source == .microphone { await owner.setMicrophoneEnabled(false) }
+                    else { await owner.setSystemAudioEnabled(false) }
+                case "output":
+                    route.invalidate()
+                    if source == .microphone {
+                        // A saved microphone file no longer consumes the closed input.
+                        XCTAssertTrue(saved.conversationGrant.allowsEndingCheck)
+                        await owner.close()
+                    }
+                default:
+                    await owner.close()
+                }
+                XCTAssertFalse(saved.conversationGrant.allowsEndingCheck, end)
+                XCTAssertThrowsError(try saved.withPublicationAdmission { true })
+                await owner.close()
+            }
+        }
+    }
+
     func testLateWindowAndMicrophonePreviewCannotSurvivePhysicalDetachment() throws {
         let input = LiveDraftPacketQueue(source: .microphone)
         let route = NativeMutationFence()

@@ -67,6 +67,13 @@ public struct WindowedExcerptQualityReader: Sendable {
         self.read = read
     }
 
+    /// Capture the existing privacy generation before suspending for a save.
+    /// Refusal suppresses comparison only. Recording never depends on a grant.
+    fileprivate func originalPermit() -> NativeMutationFence? {
+        guard agreement != nil else { return nil }
+        return try? privacyPermit()
+    }
+
     /// An AAC can be registered before any words arrive. A lookup failure is
     /// distinct from a confirmed legacy recording with no registration.
     func shouldVerify(_ batch: UntranscribedBatch) async throws -> Bool {
@@ -1231,6 +1238,9 @@ public actor AudioProcessingManager {
         var hasSpeechPriority = true
         var windowedExcerpt: RegisteredWindowedExcerpt?
         var awaitingWindow: AwaitingWindowedExcerpt?
+        let originalReader = windowedDraftsRequested() ? windowedQualityReader : nil
+        let originalPermit = originalReader?.originalPermit()
+        var original: (NativeFirstPassBatch, AudioMediaManifest)?
         if let writer = audioWriter {
             do {
                 let shouldPrioritise = AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
@@ -1333,6 +1343,7 @@ public actor AudioProcessingManager {
                 // failed registration leaves the original queued.
                 if let manifest = media, windowedDraftsRequested(),
                    let recorded = Self.makeNativeFirstPassProof(for: batch, id: rawBatchID, path: path, digest: manifest.sha256) {
+                    if originalPermit != nil { original = (recorded, manifest) }
                     if governor != nil, let version = SavedAACVersion(fileURL), version.size == fileSize,
                        let arrival = awaitWindowedExcerpt?(recorded, batch.audioData) {
                         awaitingWindow = .init(recording: recorded, manifest: manifest, version: version, arrival: arrival)
@@ -1366,6 +1377,12 @@ public actor AudioProcessingManager {
                 }
                 Log.warning("[Audio] Recording registration receipt remains pending", category: .processing)
             }
+        }
+
+        if pendingRecord != nil, let (recorded, manifest) = original, let originalPermit,
+           let agreement = originalReader?.agreement, windowedDraftsRequested(),
+           windowedQualityReader?.agreement === agreement, windowedQualityReader?.originalPermit() === originalPermit {
+            agreement.endings.rememberOriginal(recorded, manifest: manifest, pcm: batch.audioData, fence: originalPermit)
         }
 
         return PersistedAudioBatch(
@@ -2158,6 +2175,13 @@ public actor AudioProcessingManager {
                                            windows: windows, reading: transcription,
                                            waiting: !direct && !excerpt.rawAttempted && state == .warming,
                                            interiorReading: excerptReading, reviewAuthority: authority)
+                        if let authority, let excerptReading, decision.languageHint == .english,
+                           excerptReading.text.utf8.elementsEqual(transcription.text.utf8),
+                           let grant = queries.excerptGrant(for: pending.id, manifest: media.manifest, saved: excerpt.text) {
+                            agreement.endings.remember(excerptReading, pcm: batch.audioData, rowID: pending.id,
+                                saved: excerpt.text,
+                                media: media, authority: authority, excerptGrant: grant)
+                        }
                     }
                     if direct {
                         NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
@@ -2327,6 +2351,19 @@ public actor AudioProcessingManager {
                 let approved = overlap ?? FirstPassOverlap(pending, queries: queries)
                 try await approved.complete(pending, with: transcriptionsBatch,
                     media: persistedBatch.verifiedQualityMedia, queries: queries)
+                // Only after the real commit. Never manufacture an ID from
+                // the pending row or reuse an enhanced or prompted read.
+                if profile == .liveFirstPass, decision.attempts == 1, decision.status == .transcribed,
+                   decision.audioVariant == .raw, decision.languageHint == .english, decision.qualityFlags.isEmpty,
+                   transcription.hasUnpromptedSmallSpeech, transcriptionsBatch.count == 1,
+                   let row = transcriptionsBatch.first, row.words.isEmpty, pending.windowedExcerpt == nil,
+                   let media = persistedBatch.verifiedQualityMedia, media.rowID == pending.id,
+                   (80_001..<224_000).contains(media.manifest.frameCount),
+                   let endings = windowedQualityReader?.agreement?.endings,
+                   let id = queries.firstUntimedSentence(replacing: pending.id, manifest: media.manifest) {
+                    endings.remember(transcription, pcm: batch.audioData, rowID: id, saved: row.text,
+                                     media: media, authority: nil)
+                }
             } else {
                 _ = try await queries.insertTranscriptionsBatch(transcriptionsBatch)
             }

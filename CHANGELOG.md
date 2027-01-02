@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- Keep checked closing speech together after a normal stop. Preserve the spoken amount, both originals and their playback actions. Retire saved comparisons when a track is disabled, including when settings are still being written. This is a source candidate pending installation and hardware checks.
+
 - Recent speech can keep moving while both preview streams are busy. After a break of up to seven days, Retrace returns to missed quiet recordings without displacing the oldest work.
 - A correction inside a Live passage requires three readings of the original audio to locate the same word. The rest of the passage and its playback links stay intact.
 - Apple Accelerate now converts the audio samples and measures their levels before recognition. Routine screen text work can wait briefly when an audio check repeatedly runs out of time.

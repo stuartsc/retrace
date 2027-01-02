@@ -1063,6 +1063,16 @@ class LiveReaderInstallTests(unittest.TestCase):
         with patch.dict(installer.INTEGRATED_RELEASES, {"2612.7.2": self.integrated()}):
             self.assertApfsRehearsalPreservesSourceAndHistory("heldAndErasedIntervalsPreventedRollback")
 
+    def testVerifiedTranscriptionRehearsalKeepsBothOriginalsAndPrivateHistory(self):
+        self.requireExchange()
+        packages, receipts = self.author_verified_transcription_pair()
+        source = installer.digest(self.candidate / "Contents/MacOS/Retrace")
+        with (patch.dict(installer.VERIFIED_TRANSCRIPTION_RELEASES, packages, clear=True),
+              patch.dict(installer.VERIFIED_TRANSCRIPTION_SIGNING_RECEIPTS, receipts, clear=True)):
+            self.assertApfsRehearsalPreservesSourceAndHistory(
+                "heldAndErasedIntervalsPreservedThroughCompatibleRollback")
+        self.assertEqual(installer.digest(self.candidate / "Contents/MacOS/Retrace"), source)
+
     def testSavedSpeechContentionRehearsalPreservesSourceAndPrivacyHistory(self):
         self.requireExchange()
         self.december_pair(saved_speech_contention=True)

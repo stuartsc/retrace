@@ -400,13 +400,16 @@ public actor ContextDatabase: ContextStoreProtocol, AudioSessionSettingsStorePro
         }
     }
 
-    func transaction<T>(_ body: () throws -> T) throws -> T {
+    func transaction<T>(beforeCommit: (T) throws -> Void = { _ in }, _ body: () throws -> T) throws -> T {
         try Task.checkCancellation()
         try execute("BEGIN IMMEDIATE")
         do {
             let result = try body()
             try Task.checkCancellation()
-            try MarkerPrivacyAdmission.commit { try execute("COMMIT") }
+            try MarkerPrivacyAdmission.commit {
+                try beforeCommit(result)
+                try execute("COMMIT")
+            }
             return result
         } catch { try? execute("ROLLBACK"); throw error }
     }

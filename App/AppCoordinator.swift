@@ -1153,6 +1153,13 @@ public actor AppCoordinator {
                 anchors[row.id] = try? await queries.localWordingAnchor(row, manifest: manifest)
             }
         }
+        if !reviewingAudio, !audioPrivacyReviewInProgress, endingDictationCount == 0 {
+            let checked = await conversationOverlapVerifier.checkingSavedEndings(rows: rows, anchors: anchors,
+                services: services, fence: fence)
+            if !reviewingAudio, !audioPrivacyReviewInProgress, endingDictationCount == 0 {
+                anchors = checked
+            }
+        }
         guard !commandAccessClosed else { throw RetraceCommandError.unavailable }
         try Task.checkCancellation()
         return try fence.withAdmission { (store, anchors) }
