@@ -194,6 +194,60 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             allowedStarts: 12_800...16_000, quietSample: { (16_000..<19_200).contains($0) ? 80 : 0 })
     }
 
+    func testQuietCadenceRetainsAnEntireFaintSyllableOnBothTracks() async throws {
+        // At RMS 150 for 200 ms, this syllable never trips the activity
+        // gate. The usual 400 ms lookback would cut off its first 160 ms.
+        for source in [AudioSource.microphone, .system] {
+            try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800, source: source,
+                allowedStarts: 6_400...10_240, expectedFirstSavedEnd: 38_400, quietLeadingCadence: true,
+                quietSample: Self.faintSyllable)
+        }
+    }
+
+    func testQuietCadenceKeepsTheUsualLookbackForAClickOrRoomNoise() async throws {
+        try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800, source: .microphone,
+            expectedFirstSavedEnd: 38_400, quietLeadingCadence: true,
+            quietSample: { (10_240..<10_560).contains($0) ? 150 : 0 })
+        try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800, source: .system,
+            expectedFirstSavedEnd: 38_400, quietLeadingCadence: true,
+            quietSample: { sample in
+                let syllable = Self.faintSyllable(sample)
+                return syllable != 0 ? syllable : (sample.isMultiple(of: 2) ? 80 : -80)
+            })
+    }
+
+    func testQuietContextPreservesASyllableStraddlingTheLookbackEdge() async throws {
+        // The first 135 frames alone are below the level of an entire hop.
+        try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800, source: .microphone,
+            allowedStarts: 12_480...12_665, expectedFirstSavedEnd: 38_400, quietLeadingCadence: true,
+            quietSample: { frame in
+                guard (12_665..<15_225).contains(frame) else { return 0 }
+                return (frame / 40).isMultiple(of: 2) ? 150 : -150
+            })
+    }
+
+    func testAlternatingInterferenceDoesNotExtendTheQuietLead() async throws {
+        try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800, source: .system,
+            expectedFirstSavedEnd: 38_400, quietLeadingCadence: true,
+            quietSample: { frame in
+                guard (10_240..<11_840).contains(frame) else { return 0 }
+                return frame.isMultiple(of: 2) ? 150 : -150
+            })
+    }
+
+    func testRetainedFaintContextDoesNotCrossRecordingGrants() async throws {
+        for source in [AudioSource.microphone, .system] {
+            try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800, source: source,
+                allowedStarts: 19_200...19_200, expectedFirstSavedEnd: 38_400, quietLeadingCadence: true,
+                newGrantAtSpeech: true, quietSample: Self.faintSyllable)
+        }
+    }
+
+    private static func faintSyllable(_ sample: Int64) -> Int16 {
+        guard (10_240..<13_440).contains(sample) else { return 0 }
+        return (sample / 40).isMultiple(of: 2) ? 150 : -150
+    }
+
     func testAQuietTailAloneDoesNotStartTheNextSpokenPhrase() async throws {
         // The last 400 ms has more energy than the preceding quiet. Taken
         // alone it crosses the full-input floor, but the native block has
@@ -241,6 +295,7 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
     private func assertOnsetContext(speechStart: Int64, speechFrames: Int64, source: AudioSource,
                                     allowedStarts: ClosedRange<Int64>? = nil, packetFrames: Int64 = 800,
                                     firstReadBy: Int64? = nil, expectedFirstSavedEnd: Int64? = nil,
+                                    quietLeadingCadence: Bool = false, newGrantAtSpeech: Bool = false,
                                     quietSample: ((Int64) -> Int16)? = nil) async throws {
         let shortEnd = speechStart + 3_200
         let minimumOpeningEnd = speechStart + 8_800 // 550 ms of the spoken input
@@ -287,7 +342,14 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let recognizer = LocalWindowedPreviewRecognizer(service: model, governor: governor, source: source)
         let saves = AsyncStream<Range<Int64>>.makeStream()
         let events = AsyncStream<VoiceRecognitionUpdate>.makeStream()
-        await recognizer.observeWindows { _, range, pcm, _ in
+        let grant: LocalWindowedPreviewRecognizer.WindowGrant?
+        if newGrantAtSpeech {
+            let before = NativeMutationFence(), after = NativeMutationFence()
+            grant = { identity, _ in identity.startSample < speechStart ? before : after }
+        } else {
+            grant = nil
+        }
+        await recognizer.observeWindows(grant: grant) { _, range, pcm, _ in
             XCTAssertEqual(pcm, original.subdata(in: Int(range.lowerBound * 2)..<Int(range.upperBound * 2)))
             saves.continuation.yield(range)
             return nil
@@ -298,6 +360,14 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let input = AsyncStream(unfolding: {
             let packet = await feed.next()
             let nextSample = packet?.sampleIdentity?.startSample ?? end
+            if quietLeadingCadence && nextSample == speechStart {
+                let metrics = await recognizer.metrics
+                let decoded = await model.windows
+                XCTAssertEqual(metrics.quietWindows, 1)
+                XCTAssertEqual(metrics.onsetPreviews, 0)
+                XCTAssertEqual(metrics.speechLikeWindows, 0)
+                XCTAssertTrue(decoded.isEmpty)
+            }
             if nextSample == shortEnd {
                 // The recognizer is asking for more audio, so it has assembled all
                 // 200 ms. Check admission before it sees later speech or EOF.
@@ -362,6 +432,12 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         XCTAssertEqual(inputs.first, openingPCM)
         XCTAssertEqual(inputs.last, completePCM)
         XCTAssertEqual(inputs.filter { $0 == completePCM }.count, 1)
+        if quietLeadingCadence {
+            XCTAssertLessThanOrEqual(inputs.count, 3, "At most one quick read, one cadence read and one final revision")
+            XCTAssertEqual(inputs, updates.map { update in
+                original.subdata(in: Int(update.startSample * 2)..<Int(update.endSample * 2))
+            })
+        }
 
         var saved = [Range<Int64>]()
         for await range in saves.stream { saved.append(range) }
@@ -1247,7 +1323,12 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 16_000)
     }
 
-    private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0, lead: Int = 0) async throws {
+    func testFiveSecondPassageWithFaintContextKeepsEveryFollowingSample() async throws {
+        try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 19_200, faintContext: true)
+    }
+
+    private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0, lead: Int = 0,
+                                     faintContext: Bool = false) async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let model = RecordingWindowModel()
@@ -1256,10 +1337,10 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let events = AsyncStream<VoiceRecognitionUpdate>.makeStream()
         let firstClock: UInt64 = 10_000_000_000
         let origin = Date(), generation = UUID(), continuity = UUID()
-        let start = max(0, lead - 6_400)
+        let start = faintContext ? 9_920 : max(0, lead - 6_400)
         let quiet = (start + 72_000)..<(start + 75_200), length = 112_370, packetFrames = 517
         let samples = (0..<length).map { index -> Int16 in
-            if index < lead { return 0 }
+            if index < lead { return faintContext ? Self.faintSyllable(Int64(index)) : 0 }
             if dropout?.contains(index) == true { return 0 }
             if (quiet.lowerBound - ramp..<quiet.lowerBound).contains(index)
                 || (quiet.upperBound..<(quiet.upperBound + ramp)).contains(index) {

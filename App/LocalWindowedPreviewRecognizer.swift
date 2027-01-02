@@ -395,6 +395,52 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
             return false
         }
 
+        func quietLookback(after ending: Int) -> Window? {
+            let lookbackFrames = Int(LiveDraftLookback.frameLimit)
+            let usualStart = max(ending, frames - lookbackFrames)
+            guard usualStart < frames else { return nil }
+            let earliest = max(ending, usualStart - lookbackFrames)
+            let step = 320 // 20 ms at 16 kHz
+            let sustained = 4 * step
+            let minimumPower = Double(98 * 98)
+
+            // A quiet activity block can still contain one syllable split
+            // across its RMS bins. Keep a sustained rise as context for
+            // later speech without admitting this block for recognition.
+            for candidate in stride(from: earliest, through: usualStart, by: step) {
+                let prior = max(ending, candidate - sustained)
+                guard prior < candidate, candidate + sustained <= frames,
+                      power(candidate..<(candidate + step)) >= minimumPower else { continue }
+                let threshold = max(minimumPower, 4 * power(prior..<candidate))
+                let rise = stride(from: candidate, to: candidate + sustained, by: step)
+                guard rise.allSatisfy({ power($0..<($0 + step)) >= threshold }),
+                      hasVaryingSignal(candidate..<(candidate + sustained)) else { continue }
+                // A rise on the seam can begin part-way through the
+                // previous hop. Only extend into it if it contains signal.
+                let start = max(earliest, candidate - step)
+                if candidate < usualStart || (start < candidate && power(start..<candidate) > 40 * 40) {
+                    return slice(start..<frames)
+                }
+            }
+            return slice(usualStart..<frames)
+        }
+
+        // On a possible extension only, check for variation after removing
+        // DC and alternating-sample interference. Never filter decoder input.
+        private func hasVaryingSignal(_ range: Range<Int>) -> Bool {
+            pcm.withUnsafeBytes { bytes in
+                let samples = bytes.bindMemory(to: Int16.self)
+                var sum = 0.0, squares = 0.0
+                for i in stride(from: range.lowerBound, to: range.upperBound - 1, by: 2) {
+                    let value = (Double(samples[i]) + Double(samples[i + 1])) / 2
+                    sum += value
+                    squares += value * value
+                }
+                let count = Double(range.count / 2)
+                return squares - sum * sum / count > count * 40 * 40
+            }
+        }
+
         func slice(_ range: Range<Int>) -> Window {
             let first = positions[0]
             let sample = first.sample + Int64(range.lowerBound)
@@ -782,8 +828,7 @@ actor LocalWindowedPreviewRecognizer: VoiceRecognitionProtocol {
                 if ending > 0 { append(block.slice(0..<ending), quiet: true) }
                 submitPassage()
                 passage = nil
-                let retained = min(block.frames - ending, Int(LiveDraftLookback.frameLimit))
-                quietTail = retained > 0 ? block.slice((block.frames - retained)..<block.frames) : nil
+                quietTail = block.quietLookback(after: ending)
                 return
             }
             if !block.detectedSpeech && !activity.isProbablySilence {
