@@ -283,9 +283,33 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             expectKept: true, draft: draft)
     }
 
+    func testTwoStrongReadingsRepairAnUntimedDraftWithoutMovingAnUncertainOpening() async throws {
+        // Real confidence pattern from a pair of independent decodes with
+        // and without a prompt. Only the interior adjective was missing.
+        try await checkSavedFollowingContext(
+            reading: "We were quite careful with the samples which included invoices.",
+            independent: "We were quite careful with the samples, which included invoices.",
+            firstScores: [0: 0.882, 1: 0.942, 2: 0.980, 3: 0.997, 4: 0.988, 5: 0.925,
+                          6: 0.986, 7: 0.396, 8: 0.985, 9: 0.986],
+            independentScores: [0: 0.758, 1: 0.943, 2: 0.986, 3: 0.998, 4: 0.992,
+                                5: 0.931, 6: 0.992, 7: 0.926, 8: 0.988, 9: 0.991],
+            draft: "We were quite with the samples, which included invoices.",
+            expectedProjection: "We were quite careful with the samples, which included invoices.")
+    }
+
+    func testUntimedDraftStaysIntactIfTheIndependentReadingIsWeak() async throws {
+        try await checkSavedFollowingContext(
+            reading: "We were quite careful with the samples which included invoices.",
+            independent: "We were quite careful with the samples, which included invoices.",
+            firstScores: [0: 0.882, 3: 0.997, 4: 0.988, 7: 0.396],
+            independentScores: [0: 0.758, 3: 0.94], expectKept: true,
+            draft: "We were quite with the samples, which included invoices.")
+    }
+
     private func checkSavedFollowingContext(reading: String = AutomaticReviewBacklogTests.regression,
                                             independent: String? = nil, invalidFirst: Bool = false,
                                             replaceFile: Bool = false,
+                                            firstScores: [Int: Double] = [:],
                                             independentScores: [Int: Double] = [:], expectKept: Bool = false,
                                             issue: FollowingContextIssue? = nil,
                                             draft: String = AutomaticReviewBacklogTests.original,
@@ -363,7 +387,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
                     systemFiveSecondCPUPercent: 25,
                     oneMinute: .init(cpuPercent: 12, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)))
         }
-        await fixture.model.returnConfidentReading(reading)
+        await fixture.model.returnConfidentReading(reading, scores: firstScores)
 
         let gate = AsyncStream<Void>.makeStream()
         if issue?.occursDuringInference == true { await fixture.model.holdNextResult(until: gate.stream) }
@@ -429,6 +453,10 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             if (independent == reading || expectedProjection != nil) && !expectKept {
                 let revised = try await fixture.queries.searchTranscriptions(query: "invoices")
                 XCTAssertEqual(revised.map(\.text), [expectedProjection ?? Self.expanded])
+                if !firstScores.isEmpty {
+                    XCTAssertEqual(revised.first?.startTime, retained.startTime, "Keep whole-recording playback")
+                    XCTAssertEqual(revised.first?.endTime, retained.endTime)
+                }
                 XCTAssertEqual(revised.map(\.transcriptionPass), [3])
                 XCTAssertEqual(revised.map(\.audioPath), [target.relativePath])
                 XCTAssertEqual(try Data(contentsOf: target.fileURL), targetBytes)

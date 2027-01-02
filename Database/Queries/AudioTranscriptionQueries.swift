@@ -920,6 +920,17 @@ public actor AudioTranscriptionQueries {
             }
         }
 
+        /// A complete native draft retained after the raw repair finished
+        /// has no word times. Do not infer this from empty word rows alone.
+        package var isUntimedNativeContextDraft: Bool {
+            guard retainedDraftID != nil, !isOlderMixedCaption, let row = rows.first,
+                  row.sessionID == nil, row.confidence == nil, row.audioVariant == "raw",
+                  row.detectedLanguage == nil, let flags = row.qualityFlags else { return false }
+            let parts = flags.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            return parts.count == 3 && Set(parts) == [AudioPreparationMetadata.nativeFirstPassPending,
+                AudioPreparationMetadata.wordReview, AudioPreparationMetadata.contextRequested]
+        }
+
         /// These replies have no explicit handoff or word locations. They
         /// can receive local check receipts, never a rewritten reading.
         package var isUnmarkedShortReply: Bool {

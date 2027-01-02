@@ -123,13 +123,28 @@ public actor AudioContextualRefinementManager {
         let weakFields: Set<Int>
         let locations: [Range<TimeInterval>]
 
-        func corroborates(_ other: Self) -> Bool {
-            position == other.position && weakFields.isDisjoint(with: other.weakFields) &&
-                zip(locations, other.locations).allSatisfy { a, b in
-                    let aMiddle = a.lowerBound + (a.upperBound - a.lowerBound) / 2
-                    let bMiddle = b.lowerBound + (b.upperBound - b.lowerBound) / 2
-                    return a.overlaps(b) && abs(aMiddle - bMiddle) <= 0.15
-                }
+        // Optional timing evidence for an unchanged, distant grammatical
+        // opener. Retain no words in the in-memory confirmation.
+        let opener: Range<TimeInterval>?
+
+        func corroborates(_ other: Self, untimedLiveDraft: Bool) -> Bool {
+            guard position == other.position, zip(locations, other.locations).allSatisfy({ a, b in
+                let aMiddle = a.lowerBound + (a.upperBound - a.lowerBound) / 2
+                let bMiddle = b.lowerBound + (b.upperBound - b.lowerBound) / 2
+                return a.overlaps(b) && abs(aMiddle - bMiddle) <= 0.15
+            }) else { return false }
+            let shared = weakFields.intersection(other.weakFields)
+            if shared.isEmpty { return true }
+            // Both reads must place the same opener and the entire local
+            // edit at the same time. The stored opener is never re-timed.
+            guard untimedLiveDraft, shared == [0], let opener, let second = other.opener else { return false }
+            func aligned(_ a: Range<TimeInterval>, _ b: Range<TimeInterval>) -> Bool {
+                a.overlaps(b) && abs(a.lowerBound - b.lowerBound) <= 0.05 &&
+                    abs(a.upperBound - b.upperBound) <= 0.05
+            }
+            guard aligned(opener, second) else { return false }
+            for (a, b) in zip(locations, other.locations) where !aligned(a, b) { return false }
+            return true
         }
     }
 
@@ -137,11 +152,11 @@ public actor AudioContextualRefinementManager {
         fileprivate let standard: Bool
         fileprivate let insertion: FollowingInsertion?
 
-        func admitsIndependent(_ other: Self, wordingMatches: Bool) -> Bool {
+        func admitsIndependent(_ other: Self, wordingMatches: Bool, untimedLiveDraft: Bool = false) -> Bool {
             guard wordingMatches else { return false }
             if standard && other.standard { return true }
             guard let insertion, let confirmed = other.insertion else { return false }
-            return insertion.corroborates(confirmed)
+            return insertion.corroborates(confirmed, untimedLiveDraft: untimedLiveDraft)
         }
     }
 
@@ -274,11 +289,20 @@ public actor AudioContextualRefinementManager {
         guard !before.isEmpty, !after.isEmpty,
               zip(original, original.dropFirst()).filter({ $0.0 == before && $0.1 == after }).count == 1 else { return nil }
 
-        // Store only the field positions still needing support and the three
-        // local intervals. The caller binds those fields to the exact wording.
+        // The first article or subject pronoun can be less certain in
+        // both readings even when every byte of it agrees with the saved
+        // draft. This never authorises adding an opener or editing one.
+        let opener: Range<TimeInterval>?
+        if i >= 3, weakFields.contains(0), validation.scores[0] >= 0.70,
+           anchors.allSatisfy({ validation.scores[$0] >= 0.95 }),
+           ["a", "A", "an", "An", "the", "The", "I", "we", "We", "you", "You",
+            "he", "He", "she", "She", "it", "It", "they", "They"]
+                .contains(String(validation.proposed[0])) {
+            opener = reading.words[0].start..<reading.words[0].end
+        } else { opener = nil }
         return .init(position: i, weakFields: weakFields, locations: anchors.map {
             reading.words[$0].start..<reading.words[$0].end
-        })
+        }, opener: opener)
     }
 
     // Throttling — more conservative than pass-2 since this is idle-only
@@ -900,15 +924,19 @@ public actor AudioContextualRefinementManager {
         }
 
         var writerContext = contextSnapshot
+        var preserveWholeRecording = false
         if let input, let privacyFence, let authority = AudioTranscriptionQueries.automaticReviewAdmission {
             guard let following, let contextSnapshot,
                   candidate.utf8.elementsEqual(following.transcription.text.utf8) else {
                 return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
             }
             if let confirmation {
+                // Restrict the shared-opener exception to whole-recording
+                // playback. A timed reading must meet the original rule.
+                let untimed = recording.isUntimedNativeContextDraft && windows == nil
                 let matches: @Sendable (String) -> Bool = { [support = following.support] wording in
                     confirmation.support.admitsIndependent(support,
-                        wordingMatches: contextSnapshot.supportsWording(wording))
+                        wordingMatches: contextSnapshot.supportsWording(wording), untimedLiveDraft: untimed)
                 }
                 guard matches(candidate),
                       let confirmedContext = contextSnapshot.verifyingSavedFollowing(media: {
@@ -916,6 +944,11 @@ public actor AudioContextualRefinementManager {
                       }, matches: matches) else {
                     return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
                 }
+                // Revised text may be clear even if the timestamps of
+                // unchanged words are not. Keep the original playback extent
+                // when agreement depended on this exception.
+                preserveWholeRecording = untimed &&
+                    !confirmation.support.admitsIndependent(following.support, wordingMatches: true)
                 writerContext = confirmedContext
             } else {
                 guard !BackgroundProcessingContext.isCancelled, contextSnapshot.admitsMedia(),
@@ -939,8 +972,11 @@ public actor AudioContextualRefinementManager {
 
         // 10. Build pass-3 records
         func makeRecords() -> [AudioTranscriptionQueries.TranscriptionBatchRecord] {
-            LocalAudioRefinementDecode.playbackSentences(sentences, candidate: candidate,
-                for: recording, windows: windows, duration: decoded.duration).map { sentence in
+            let playback = preserveWholeRecording
+                ? SentenceSegmenter.segment(words: [], fullText: candidate, fallbackDuration: decoded.duration)
+                : LocalAudioRefinementDecode.playbackSentences(sentences, candidate: candidate,
+                    for: recording, windows: windows, duration: decoded.duration)
+            return playback.map { sentence in
                 (sessionID: nil, text: sentence.text,
                  startTime: recording.startTime.addingTimeInterval(sentence.startTime),
                  endTime: recording.startTime.addingTimeInterval(sentence.endTime),
