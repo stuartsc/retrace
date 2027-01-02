@@ -101,3 +101,40 @@ The tool emits aggregate JSON and reads public experiment files only. The
 experiment leaves the live wording, history and shipping code untouched.
 These clips provide development evidence and do not establish how a change
 would behave on independent speakers or in the installed app.
+
+## Single-word comparison on pinned public replays
+
+The follow-up recorded individual and two-file MLX readings on the companion
+using the same locked decoder and public AAC exports. On the test laptop,
+`python3 -I -B scripts/product_quality/public_consensus.py` scores the
+hash-checked private lab receipts named in that script. It needs the public
+reference folders and the frozen replay and decoder logs beside the checkout.
+These receipts are external to Git. Normal tests need none of those files.
+
+Each possible change needs two words either side, unique anchors in the
+draft and both readings, a score of at least 0.95 on the disputed word and
+0.85 on its neighbours. The five intervals must overlap between readings
+with no boundary differing by more than 50 ms. All five must fit the part
+of the original recording used by both reads and the draft input window
+for each word. Unpaired endings supply only one reading. Matching the same
+text elsewhere in a recording cannot replace a missing time check.
+
+| Public speech | Initial edits | Hypothetical edits | Lost certain matches |
+| --- | ---: | ---: | ---: |
+| 24 clips with no extra pauses | 35 | 33 | 0 |
+| Same 24 clips with pauses | 22 | 20 | 0 |
+| Separate 23 clips with pauses | 28 | 25 | 0 |
+
+One of eight initial suggestions fell outside the draft's own input window.
+The first two rows reuse the same 218 reference words. The third has 283.
+The 24-clip recording edges differ from the AAC crops by up to 480 samples
+(30 ms), and the first replay lacks a PCM digest. The frozen model arrays
+contain the words and timings but lack a signed recording manifest. The
+comparison assumes their measured order and crop layout. It establishes
+neither the exact timing of each draft word nor an independent vote on the
+wording. A pair of wrong readings can agree. There is no automatic promotion.
+
+Exit 2 indicates unavailable or invalid evidence. Exit 3 flags increased
+word errors, any selected or definite reference loss, or a previously
+certain match becoming ambiguous across optimal alignments. Exit 0 describes
+only these frozen tests. The command never reads a personal library.
