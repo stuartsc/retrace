@@ -1362,6 +1362,85 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         await governor.close()
     }
 
+    func testShortReviewRecoveryWaitsBehindFreshOCRAlreadyInTheQueue() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                     monotonicNow: { clock.now })
+        try await deferSubmittedShortReviews(governor, clock: clock)
+        clock.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+        for _ in 0..<2 {
+            let ocr = try await governor.acquire(.freshOCR)
+            await governor.release(ocr)
+        }
+        let held = try await governor.acquire(.freshOCR)
+        let review = Task { try await governor.acquire(.localAudioRefinement) }
+        defer { review.cancel() }
+        try await waitForQueue(governor, count: 1)
+        let freshOCR = Task { try await governor.acquire(.freshOCR) }
+        defer { freshOCR.cancel() }
+        try await waitForQueue(governor, count: 2)
+        await governor.release(held)
+
+        let next = await governor.snapshot()
+        XCTAssertEqual(next.activeKind, .freshOCR, "Queued fresh OCR stays ahead of a recovery that has not started")
+        if next.activeKind == .freshOCR {
+            let ocr = try await freshOCR.value
+            await governor.release(ocr)
+        }
+        let afterOCR = await governor.snapshot()
+        XCTAssertEqual(afterOCR.activeKind, .localAudioRefinement)
+        if afterOCR.activeKind == .localAudioRefinement {
+            let recovery = try await review.value
+            await governor.release(recovery)
+        }
+        await governor.close()
+    }
+
+    func testFreshOCRWaitsForAdmittedShortReviewRecoveryWithinItsOriginalBudget() async throws {
+        for completed in [true, false] {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                         monotonicNow: { clock.now })
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let offer = try await governor.tryAcquire(.localAudioRefinement)
+            let recovery = try XCTUnwrap(offer)
+
+            let freshOCR = Task { try await governor.acquire(.freshOCR) }
+            defer { freshOCR.cancel() }
+            try await waitForQueue(governor, count: 1)
+            XCTAssertFalse(recovery.cancellation.isCancelled, "Fresh OCR must leave the admitted review time to submit")
+            await governor.noteAutomaticReviewSubmitted(recovery)
+
+            let elapsed = completed ? 23.0 : 29.0
+            clock.advance(elapsed)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60 + elapsed))
+            XCTAssertFalse(recovery.cancellation.isCancelled, "A later resource sample must let recovery continue")
+            let waiting = await governor.snapshot()
+            XCTAssertEqual(waiting.activeKind, .localAudioRefinement)
+            XCTAssertEqual(waiting.waitingCount, 1)
+            if completed {
+                await governor.noteDurableReviewCommitted(recovery)
+            } else {
+                clock.advance(1)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 90))
+                XCTAssertTrue(recovery.cancellation.isCancelled, "Return the slot while a new frame is still current")
+            }
+            _ = await governor.finishAutomaticReview(recovery)
+
+            let next = await governor.snapshot()
+            XCTAssertEqual(next.activeKind, .freshOCR)
+            XCTAssertEqual(next.waitingCount, 0)
+            if next.activeKind == .freshOCR {
+                let ocr = try await freshOCR.value
+                await governor.release(ocr)
+            }
+            await governor.close()
+        }
+    }
+
     func testShortReviewRecoveryFencesNativeAndSQLiteChecksAcrossSleepWithoutASamplerTick() async throws {
         let awake = QuietGrantClock(), asleep = QuietGrantClock()
         let events = AutomaticReviewEvents()
@@ -1412,7 +1491,7 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
 
     func testShortReviewRecoveryImmediatelyYieldsToNewWorkAndUnsafeConditions() async throws {
         enum Interruption: CaseIterable {
-            case quietPreview, live, fresh, freshOCR, recent, urgent, manual, input, heat, battery
+            case quietPreview, live, dictation, fresh, explicitOCR, recent, urgent, manual, input, heat, battery
             case lowPower, hardPressure, spool, hostPressure, stale, missing
         }
         for interruption in Interruption.allCases {
@@ -1430,7 +1509,11 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
             clock.advance(1)
             switch interruption {
             case .fresh: queued = Task { try await governor.acquire(.freshTranscription) }
-            case .freshOCR: queued = Task { try await governor.acquire(.freshOCR) }
+            case .explicitOCR: queued = Task {
+                try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                    try await governor.acquire(.freshOCR)
+                }
+            }
             case .recent: queued = Task { try await governor.acquire(.recentTranscription) }
             case .urgent: queued = Task { try await governor.acquire(.conversationOverlap) }
             case .manual: queued = Task {
@@ -1453,6 +1536,7 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
                     await governor.livePreviewSpeechWindowArrived()
                 }
                 if interruption == .live { await governor.livePreviewSpeechWindowArrived() }
+                if interruption == .dictation { await governor.yieldToDictation() }
                 if interruption == .spool { await governor.setOriginalSpoolPressure(true) }
                 let sample = interruption == .missing ? nil :
                     cpuSample(cpu: 12, system: interruption == .hostPressure ? 90 : 25,

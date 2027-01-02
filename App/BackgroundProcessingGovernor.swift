@@ -451,7 +451,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
                 if explicitRequest && !activeExplicitRequest {
                     revokeActive(reason: .explicit)
                 } else if automaticReview?.admission == .shortPauseRecovery,
-                          kind != .livePreview, takesPriorityOverShortReviewRecovery(waiter) {
+                          kind != .livePreview, interruptsActiveShortReviewRecovery(waiter) {
                     revokeActive(reason: .deferral)
                 }
                 if kind.isFirstPass && automaticReview?.usedShortRest == true {
@@ -1004,6 +1004,17 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
             waiter.kind == .freshOCR || waiter.kind == .conversationOverlap
     }
 
+    private func interruptsActiveShortReviewRecovery(_ waiter: Waiter) -> Bool {
+        guard takesPriorityOverShortReviewRecovery(waiter) else { return false }
+        guard waiter.kind == .freshOCR, !waiter.explicitRequest else { return true }
+        // A recovery often needs longer than the 15 s that just failed.
+        // Protect up to 30 s from its start. At the next resource update,
+        // return the slot before new frames normally age out of current OCR
+        // at 60 s. The shorter continuation already expires within 30 s.
+        guard let start = automaticReview?.recoveryStartedAt else { return false }
+        return !(0..<(Self.shortReviewRecoveryBudget / 2)).contains(reviewSampleTime() - start)
+    }
+
     private func canRecoverShortReview(deferralAge: TimeInterval, standalone: NativeMutationFence?) -> Bool {
         guard let deferral = shortReviewDeferral else { return false }
         if deferral.usedRecovery {
@@ -1207,7 +1218,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
             if waiters.contains(where: { $0.kind == .livePreview && takesPriorityOverShortReviewRecovery($0) }) {
                 return .liveSpeech
             }
-            if waiters.contains(where: takesPriorityOverShortReviewRecovery) { return .deferral }
+            if waiters.contains(where: interruptsActiveShortReviewRecovery) { return .deferral }
             return nil
         }
         if review.usedShortRest && (environment.lowPowerMode || !reviewOnMains()) { return .deferral }
