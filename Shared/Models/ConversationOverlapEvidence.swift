@@ -114,7 +114,7 @@ public struct ConversationOverlapCandidate: Equatable, Sendable {
     /// Compare literal fields before punctuation normalisation. A decimal
     /// half can expand at a sentence start. Never strip a sign, unit or
     /// differing word to make the readings agree.
-    private static func sameTerminalPhrase(_ a: [Substring], _ b: [Substring]) -> Bool {
+    package static func sameTerminalPhrase(_ a: [Substring], _ b: [Substring]) -> Bool {
         guard (a + b).allSatisfy({ $0.utf8.count <= 128 && $0.utf8.allSatisfy { $0 < 128 } }),
               b.allSatisfy({ field in
                   let label = field.last == "." || field.last == "," ? field.dropLast() : field

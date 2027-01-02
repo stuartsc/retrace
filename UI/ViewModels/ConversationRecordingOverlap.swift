@@ -707,8 +707,10 @@ enum ConversationRecordingOverlap {
             }
             guard let match = comparison.match else { continue }
             if let candidate = match.candidate {
-                candidates.append(candidate)
-                guard verified[pair]?.contains(where: { $0.candidate == candidate }) == true else { continue }
+                if candidate.shortReading == nil || later.anchor.checkedEnding?.candidate != candidate {
+                    candidates.append(candidate)
+                    guard verified[pair]?.contains(where: { $0.candidate == candidate }) == true else { continue }
+                }
             }
             guard !folded.contains(earlier.index), !folded.contains(later.index),
                   match.earlierWords.lowerBound >= (printedFrom[earlier.index] ?? 0) else { continue }
@@ -717,11 +719,33 @@ enum ConversationRecordingOverlap {
                 continuations[later.index] = Continuation(text: String(later.text[start...]))
                 printedFrom[later.index] = match.laterCount
             } else if growth.alternatives[later.index] == nil {
+                if match.candidate?.shortReading != nil,
+                   let spoken = spokenEnding(earlier, later, shared: match.earlierWords,
+                                             printedFrom: printedFrom[earlier.index] ?? 0) {
+                    continuations[earlier.index] = Continuation(text: spoken)
+                }
                 growth.alternatives[earlier.index, default: []].append(.init(index: later.index, otherEnding: match.alternateEnding))
                 folded.insert(later.index)
             }
         }
         return Projection(candidates: candidates, continuations: continuations, cache: cache)
+    }
+
+    /// Only a checked, fully folded closing recording can supply the speaker's
+    /// own wording here. Keep any earlier overlap cut and both original rows.
+    private static func spokenEnding(_ earlier: Recording, _ later: Recording,
+                                     shared: Range<Int>, printedFrom: Int) -> String? {
+        guard later.words.count == shared.count + 3, printedFrom <= shared.lowerBound else { return nil }
+        let left = earlier.spelling(of: shared)
+        let right = later.spelling(of: later.words.indices)
+        guard left.count == shared.count, right.count == later.words.count,
+              ConversationOverlapCandidate.sameTerminalPhrase(left, right),
+              let offset = left.firstIndex(where: { $0.hasSuffix(".5") }) else { return nil }
+        let token = earlier.wordRanges[shared.lowerBound + offset]
+        let phrase = later.wordRanges[offset].lowerBound..<later.wordRanges[offset + 3].upperBound
+        let start = printedFrom == 0 ? earlier.text.startIndex : earlier.wordRanges[printedFrom].lowerBound
+        return String(earlier.text[start..<token.lowerBound]) + String(later.text[phrase])
+            + String(earlier.text[token.upperBound...])
     }
 
     private static func neighbours(in recordings: [Recording]) -> [Neighbour] {

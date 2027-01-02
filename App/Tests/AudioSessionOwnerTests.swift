@@ -2,6 +2,7 @@ import Foundation
 import Database
 import Processing
 import Shared
+import SQLCipher
 import Storage
 import XCTest
 @testable import App
@@ -53,6 +54,165 @@ final class AudioSessionOwnerTests: XCTestCase {
         let starts = await native.starts
         XCTAssertEqual(starts, 0, "Reading and configuring a paused audio owner must not open capture")
         await dispatcher.close(); try await owner.close()
+    }
+
+    func testPausedTrackRestrictionPrecedesRereadAndSurvivesLiveRestart() async throws {
+        let native = SessionNativeBoundary()
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let settingsStore = HeldAudioSettingsStore(store)
+        let owner = makeOwner(native, ledger: ledger, settingsStore: settingsStore)
+        try await owner.initialize()
+        let initial = await owner.snapshot()
+        let settings = try XCTUnwrap(initial.configured)
+        XCTAssertEqual(initial.phase, .paused)
+        let grant = try makeComparisonGrant(ledger)
+        XCTAssertTrue(grant.allowsEndingCheck)
+
+        let readEntered = expectation(description: "Settings reread is held after disable commits")
+        let readHold = AudioOwnerHold()
+        await settingsStore.beforeNextRead { readEntered.fulfill(); await readHold.wait() }
+        let disable = AudioSessionSettingsCommand(expectedRevision: settings.revision,
+            microphoneEnabled: false, systemAudioEnabled: false)
+        let disabling = Task { try await owner.update(disable) }
+        await fulfillment(of: [readEntered], timeout: 3)
+        let durableDisable = try? await store.audioSessionSettings()
+        XCTAssertEqual(durableDisable?.microphoneEnabled, false)
+        XCTAssertFalse(grant.allowsEndingCheck)
+        ledger.beginSavedComparisons(for: .microphone)
+        let duringDisable = try? makeComparisonGrant(ledger)
+        XCTAssertEqual(duringDisable?.allowsEndingCheck, false)
+        await readHold.release()
+        let disabled = try await disabling.value
+
+        let enableEntered = expectation(description: "Settings reread is held after enable commits")
+        let enableHold = AudioOwnerHold()
+        await settingsStore.beforeNextRead { enableEntered.fulfill(); await enableHold.wait() }
+        let enabling = Task {
+            try await owner.update(.init(expectedRevision: disabled.settings.revision,
+                                        microphoneEnabled: true, systemAudioEnabled: false))
+        }
+        await fulfillment(of: [enableEntered], timeout: 3)
+        ledger.beginSavedComparisons(for: .microphone)
+        let duringEnable = try? makeComparisonGrant(ledger)
+        XCTAssertEqual(duringEnable?.allowsEndingCheck, false)
+        // This accepted window may still finish saving its text after the next
+        // Live start. Its saved comparison must retain the authority of its input.
+        let pending = try? submitComparisonWindow(ledger)
+        await enableHold.release()
+        let enabled = try await enabling.value
+        ledger.beginSavedComparisons(for: .microphone)
+        let completedOldGrant = try XCTUnwrap(pending)()
+        XCTAssertFalse(completedOldGrant.allowsEndingCheck)
+        let resumedGrant = try makeComparisonGrant(ledger)
+        XCTAssertTrue(resumedGrant.allowsEndingCheck)
+        XCTAssertFalse(grant.allowsEndingCheck)
+
+        let retryEntered = expectation(description: "Historical retry is held before the current settings read")
+        let retryHold = AudioOwnerHold()
+        await settingsStore.beforeNextRead { retryEntered.fulfill(); await retryHold.wait() }
+        let retry = Task { try await owner.update(disable) }
+        await fulfillment(of: [retryEntered], timeout: 3)
+        XCTAssertTrue(resumedGrant.allowsEndingCheck)
+        await retryHold.release()
+        let retried = try await retry.value
+        XCTAssertEqual(retried, disabled)
+        let afterRetry = await owner.snapshot()
+        XCTAssertEqual(afterRetry.configured, enabled.settings)
+        XCTAssertTrue(resumedGrant.allowsEndingCheck)
+        let starts = await native.starts
+        XCTAssertEqual(starts, 0)
+        try await owner.close()
+    }
+
+    func testFailedCommittedSettingsRereadClosesPriorGrantsUntilFreshSettingsLoad() async throws {
+        let native = SessionNativeBoundary()
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let settingsStore = HeldAudioSettingsStore(store)
+        let owner = makeOwner(native, ledger: ledger, settingsStore: settingsStore)
+        try await owner.initialize()
+        let initial = await owner.snapshot()
+        let settings = try XCTUnwrap(initial.configured)
+        let grant = try makeComparisonGrant(ledger)
+        XCTAssertTrue(grant.allowsEndingCheck)
+        await settingsStore.beforeNextRead { throw AudioSessionError.settingsUnavailable }
+
+        let receipt = try await owner.update(.init(expectedRevision: settings.revision,
+            microphoneEnabled: true, systemAudioEnabled: false))
+        let actual = try await store.audioSessionSettings()
+        XCTAssertEqual(actual, receipt.settings)
+        let afterFailure = await owner.snapshot()
+        XCTAssertEqual(afterFailure.issue, .settingsUnavailable)
+        XCTAssertNil(afterFailure.configured)
+        XCTAssertFalse(grant.allowsEndingCheck)
+        ledger.beginSavedComparisons(for: .microphone)
+        let deniedGrant = try makeComparisonGrant(ledger)
+        XCTAssertFalse(deniedGrant.allowsEndingCheck)
+
+        try await owner.initialize()
+        ledger.beginSavedComparisons(for: .microphone)
+        let resumedGrant = try makeComparisonGrant(ledger)
+        XCTAssertTrue(resumedGrant.allowsEndingCheck)
+        XCTAssertFalse(deniedGrant.allowsEndingCheck)
+        XCTAssertFalse(grant.allowsEndingCheck)
+        try await owner.close()
+    }
+
+    func testFailedCommitDoesNotReopenAnAlreadyRetiredComparison() async throws {
+        let ledger = WindowedRecordingExcerpts(storeID: UUID())
+        let owner = makeOwner(SessionNativeBoundary(), ledger: ledger)
+        try await owner.initialize()
+        let initial = await owner.snapshot()
+        let settings = try XCTUnwrap(initial.configured)
+        let grant = try makeComparisonGrant(ledger)
+        XCTAssertTrue(grant.allowsEndingCheck)
+        try contextSQL("""
+            CREATE TABLE test_commit_parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE test_commit_child(parent_id INTEGER REFERENCES test_commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER test_reject_commit AFTER INSERT ON audio_session_settings_commands
+            BEGIN INSERT INTO test_commit_child(parent_id) VALUES(1); END;
+            """)
+        do {
+            _ = try await owner.update(.init(expectedRevision: settings.revision,
+                microphoneEnabled: false, systemAudioEnabled: false))
+            XCTFail("Deferred foreign key must veto the commit")
+        } catch is DatabaseError { }
+        let afterRollback = try await store.audioSessionSettings()
+        XCTAssertEqual(afterRollback, settings)
+        ledger.beginSavedComparisons(for: .microphone)
+        let afterRestart = try makeComparisonGrant(ledger)
+        XCTAssertTrue(afterRestart.allowsEndingCheck, "A failed write must not require another settings change")
+        XCTAssertFalse(grant.allowsEndingCheck, "A retired authorisation must never be restored")
+        try contextSQL("DROP TRIGGER test_reject_commit")
+        try await owner.close()
+    }
+
+    private func contextSQL(_ query: String) throws {
+        let path = directory.appendingPathComponent("context.db").path
+        var handle: OpaquePointer?
+        let result = sqlite3_open(path, &handle)
+        defer { if let handle { sqlite3_close(handle) } }
+        guard result == SQLITE_OK, let handle,
+              sqlite3_exec(handle, query, nil, nil, nil) == SQLITE_OK else { throw ContextStoreError.incompatibleDatabase }
+    }
+
+    private func makeComparisonGrant(_ ledger: WindowedRecordingExcerpts) throws -> ConversationExcerptGrant {
+        try submitComparisonWindow(ledger)()
+    }
+
+    private func submitComparisonWindow(_ ledger: WindowedRecordingExcerpts) throws -> () throws -> ConversationExcerptGrant {
+        let clock = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 160, sampleRate: 16_000, approximateOrigin: Date())
+        let pcm = Data(repeating: 3, count: 320)
+        let completion = try XCTUnwrap(ledger.submit(identity: clock, samples: 0..<160, pcm: pcm,
+            source: .microphone, lane: NativeMutationFence(), output: nil))
+        let batch = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 1, relativePath: "audio/test.m4a",
+            encodedSHA256: String(repeating: "a", count: 64), frameCount: 160, source: .microphone,
+            sampleRate: 16_000, channels: 1, ranges: [.init(source: clock, batchStartSample: 0)], mappingIncomplete: false))
+        return {
+            completion(.init(source: clock, startSample: 0, endSample: 160, text: "words saved",
+                             tokens: [], isFinal: false))
+            return try XCTUnwrap(ledger.take(for: batch, originalPCM: pcm)?.conversationGrant)
+        }
     }
 
     func testSettingsCommitWaitsForOldDrainAndRetryDoesNotRepeatNativeStart() async throws {
@@ -187,17 +347,45 @@ final class AudioSessionOwnerTests: XCTestCase {
         try await database.close()
     }
 
-    private func makeOwner(_ boundary: SessionNativeBoundary) -> AudioSessionOwner {
-        AudioSessionOwner(store: store, baseConfig: .init(microphoneEnabled: true, systemAudioEnabled: false), pipeline: .init(
+    private func makeOwner(_ boundary: SessionNativeBoundary, ledger: WindowedRecordingExcerpts? = nil,
+                           settingsStore: (any AudioSessionSettingsStoreProtocol)? = nil) -> AudioSessionOwner {
+        AudioSessionOwner(store: settingsStore ?? store, baseConfig: .init(microphoneEnabled: true, systemAudioEnabled: false), pipeline: .init(
             start: { try await boundary.start($0) }, stopAndDrain: { try await boundary.drain() },
             runtime: { await boundary.runtime() }, revokeMarkers: { await boundary.revoke() },
-            setMicrophoneAllowed: { await boundary.allowMicrophone($0) }))
+            setMicrophoneAllowed: { await boundary.allowMicrophone($0) }),
+            restrictSavedReads: { settings in ledger?.applySourceRestrictions(settings) })
     }
     private func waitUntil(_ condition: () async -> Bool) async {
         let limit = ContinuousClock.now.advanced(by: .seconds(3))
         while !(await condition()), ContinuousClock.now < limit { await Task.yield() }
         let completed = await condition()
         XCTAssertTrue(completed)
+    }
+}
+
+private actor HeldAudioSettingsStore: AudioSessionSettingsStoreProtocol {
+    private let database: ContextDatabase
+    private var beforeRead: (@Sendable () async throws -> Void)?
+
+    init(_ database: ContextDatabase) { self.database = database }
+
+    func beforeNextRead(_ operation: @escaping @Sendable () async throws -> Void) { beforeRead = operation }
+
+    func initializeAudioSessionSettings(microphoneEnabled: Bool, systemAudioEnabled: Bool) async throws -> AudioSessionSettings {
+        try await database.initializeAudioSessionSettings(microphoneEnabled: microphoneEnabled, systemAudioEnabled: systemAudioEnabled)
+    }
+
+    func audioSessionSettings() async throws -> AudioSessionSettings {
+        let operation = beforeRead
+        beforeRead = nil
+        try await operation?()
+        return try await database.audioSessionSettings()
+    }
+
+    func applyAudioSessionSettings(_ command: AudioSessionSettingsCommand, fences: [NativeMutationFence],
+                                   restrictBeforeCommit: @Sendable (AudioSessionSettings) -> Void) async throws
+        -> AudioSessionSettingsReceipt {
+        try await database.applyAudioSessionSettings(command, fences: fences, restrictBeforeCommit: restrictBeforeCommit)
     }
 }
 

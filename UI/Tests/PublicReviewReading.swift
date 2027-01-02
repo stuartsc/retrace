@@ -32,6 +32,7 @@ final class QuietGrantClock: @unchecked Sendable {
 /// like Live. A clean rebuild must agree with the updated page on every word.
 @MainActor
 final class PublicReviewReading {
+    private let pageVerifier = ConversationOverlapVerifier()
     private let interval: DateInterval
     private let store: UUID
     private let sequence: String
@@ -44,6 +45,7 @@ final class PublicReviewReading {
     private let decoder: WhisperCppTranscriptionService
     private var feed = LiveTranscriptFeed()
     private var reading = ConversationReading()
+    private var rendered = ConversationReading()
     private var verifiedReading = ConversationReading()
     private var verdicts: [ConversationOverlapVerifier.Verdict] = []
 
@@ -210,6 +212,27 @@ final class PublicReviewReading {
         let evidence = try evidenceReceipt(stage: stage, rows: currentRows, anchors: anchors, lines: lines)
         print("PUBLIC_REVIEW_EVIDENCE " + (try JSONEncoder().encode(evidence)).base64EncodedString())
         fflush(stdout)
+        // Keep the unassisted reading above. Measure the actual first page
+        // before running the separate full model audit. Both controls must
+        // survive when a shorter recording becomes an alternate reading.
+        let checked = await pageVerifier.checkingSavedEndings(rows: rows, anchors: anchors,
+            agreement: output.readingAgreement, fence: try output.permit(),
+            evidence: { try await self.currentEvidence(for: $0, rows: currentRows) },
+            bytes: { [media] in try await media.verifiedBytes(for: $0, recordMetrics: false) })
+        rendered = ConversationReading(feed: feed, anchors: checked, previous: rendered)
+        let fresh = ConversationReading(feed: LiveTranscriptFeed(items: projection.items), anchors: checked)
+        let visible = try self.lines(in: rendered)
+        XCTAssertEqual(visible, try self.lines(in: fresh))
+        XCTAssertEqual(actions(in: rendered), actions(in: fresh))
+        let checkedIndices = reading.overlapCandidates.indices.filter {
+            let item = reading.overlapCandidates[$0]
+            return checked[item.laterRowID]?.checkedEnding?.candidate == item
+        }
+        let immediate = Receipt(sequence: sequence, stage: stage, recordings: verified.count,
+            indexed: indexed, checkedAnchors: anchors.count, overlapsToVerify: reading.overlapCandidates.count,
+            lines: visible, verifiedPairs: checkedIndices.count, proofs: checkedIndices)
+        print("PUBLIC_REVIEW_FIRST_PAGE " + (try JSONEncoder().encode(immediate)).base64EncodedString())
+        fflush(stdout)
         var proofs: [ConversationOverlapProof] = []
         var proofIndices: [Int] = []
         for (index, candidate) in reading.overlapCandidates.enumerated() {
@@ -218,6 +241,14 @@ final class PublicReviewReading {
                 proofIndices.append(index)
             }
         }
+        XCTAssertTrue(Set(checkedIndices).isSubset(of: Set(proofIndices)),
+                      "A shortcut disagreed with the independent acoustic audit")
+        let firstPage = ConversationReading(feed: feed, anchors: anchors,
+            overlapProofs: checkedIndices.compactMap { index in
+                proofs.first { $0.candidate == reading.overlapCandidates[index] }
+            })
+        XCTAssertEqual(visible, try self.lines(in: firstPage))
+        XCTAssertEqual(actions(in: rendered), actions(in: firstPage))
         verifiedReading = ConversationReading(feed: feed, anchors: anchors,
             previous: verifiedReading, overlapProofs: proofs)
         let rebuilt = ConversationReading(feed: LiveTranscriptFeed(items: projection.items),
@@ -234,6 +265,7 @@ final class PublicReviewReading {
     }
 
     func close() async {
+        await pageVerifier.invalidate(close: true)
         await decoder.cleanup()
     }
 

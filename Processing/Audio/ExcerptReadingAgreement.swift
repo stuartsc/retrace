@@ -76,6 +76,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
 
     /// Separate, expiring listener choices. Never feed these back into corroboration.
     package let proposals: LocalWordingProposals
+    package let endings: RecordingEndingAgreement
     private let lock = NSLock()
     private let key = SymmetricKey(size: .bits256)
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -84,11 +85,13 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
     public init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.now = now
         proposals = LocalWordingProposals(now: now)
+        endings = RecordingEndingAgreement(now: now)
     }
 
     public func clear() {
         lock.withLock { recent.removeAll() }
         proposals.clear()
+        endings.clear()
     }
 
     private func fingerprint(saved: String, full: String, spelling: Bool = false) -> HashedAuthenticationCode<SHA256>? {

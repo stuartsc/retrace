@@ -84,6 +84,11 @@ public protocol AudioSessionSettingsStoreProtocol: Actor {
     /// Atomic insert-if-absent. Existing malformed data fails; it is never reset to defaults.
     func initializeAudioSessionSettings(microphoneEnabled: Bool, systemAudioEnabled: Bool) async throws -> AudioSessionSettings
     func audioSessionSettings() async throws -> AudioSessionSettings
+    /// Once per fresh write, after validation and immediately before COMMIT.
+    /// The synchronous hook may only restrict in-memory access. COMMIT may
+    /// still fail, so restoring access requires a separate committed read.
     func applyAudioSessionSettings(_ command: AudioSessionSettingsCommand,
-                                   fences: [NativeMutationFence]) async throws -> AudioSessionSettingsReceipt
+                                   fences: [NativeMutationFence],
+                                   restrictBeforeCommit: @Sendable (AudioSessionSettings) -> Void) async throws
+        -> AudioSessionSettingsReceipt
 }

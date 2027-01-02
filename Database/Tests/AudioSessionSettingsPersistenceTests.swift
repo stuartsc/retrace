@@ -25,45 +25,77 @@ final class AudioSessionSettingsPersistenceTests: XCTestCase {
         let original = try await database.initializeAudioSessionSettings(microphoneEnabled: true, systemAudioEnabled: false)
         let unchanged = try await database.initializeAudioSessionSettings(microphoneEnabled: false, systemAudioEnabled: true)
         XCTAssertEqual(original, unchanged)
+        let probe = AudioSettingsRestrictionProbe()
         let command = AudioSessionSettingsCommand(expectedRevision: original.revision, microphoneEnabled: false, systemAudioEnabled: false)
-        let disabled = try await database.applyAudioSessionSettings(command)
+        let disabled = try await database.applyAudioSessionSettings(command, restrictBeforeCommit: probe.record)
         let enabled = try await database.applyAudioSessionSettings(.init(expectedRevision: disabled.settings.revision,
-            microphoneEnabled: true, systemAudioEnabled: false))
+            microphoneEnabled: true, systemAudioEnabled: false), restrictBeforeCommit: probe.record)
+        XCTAssertEqual(probe.settings, [disabled.settings, enabled.settings])
         try await database.close()
         database = ContextDatabase(databasePath: path, nativeStoreID: nativeID)
         try await database.initialize()
-        let retry = try await database.applyAudioSessionSettings(command)
+        let retry = try await database.applyAudioSessionSettings(command, restrictBeforeCommit: probe.record)
         XCTAssertEqual(retry, disabled)
         let current = try await database.audioSessionSettings()
         XCTAssertEqual(current, enabled.settings)
         do {
             _ = try await database.applyAudioSessionSettings(.init(expectedRevision: original.revision,
-                microphoneEnabled: false, systemAudioEnabled: false))
+                microphoneEnabled: false, systemAudioEnabled: false), restrictBeforeCommit: probe.record)
             XCTFail("A stale revision cannot change recording settings")
         } catch ContextStoreError.revisionConflict { }
         do {
             _ = try await database.applyAudioSessionSettings(.init(clientID: command.clientID, requestID: command.requestID,
-                expectedRevision: command.expectedRevision, microphoneEnabled: true, systemAudioEnabled: false))
+                expectedRevision: command.expectedRevision, microphoneEnabled: true, systemAudioEnabled: false),
+                restrictBeforeCommit: probe.record)
             XCTFail("A request cannot change its meaning")
         } catch ContextStoreError.requestConflict { }
+        XCTAssertEqual(probe.settings, [disabled.settings, enabled.settings])
     }
 
     func testFailedReceiptRevokedGrantAndExpiredAdmissionLeaveSettingsUnchanged() async throws {
         let original = try await database.initializeAudioSessionSettings(microphoneEnabled: true, systemAudioEnabled: false)
         let command = AudioSessionSettingsCommand(expectedRevision: original.revision, microphoneEnabled: false, systemAudioEnabled: false)
+        let probe = AudioSettingsRestrictionProbe()
         try sql("CREATE TRIGGER reject_audio_receipt BEFORE INSERT ON audio_session_settings_commands BEGIN SELECT RAISE(ABORT,'injected'); END")
-        do { _ = try await database.applyAudioSessionSettings(command); XCTFail("Receipt failure must roll back settings") }
+        do {
+            _ = try await database.applyAudioSessionSettings(command, restrictBeforeCommit: probe.record)
+            XCTFail("Receipt failure must roll back settings")
+        }
         catch { }
         let afterFailure = try await database.audioSessionSettings()
         XCTAssertEqual(afterFailure, original)
         try sql("DROP TRIGGER reject_audio_receipt")
         let revoked = NativeMutationFence(); revoked.invalidate()
         for fence in [revoked, NativeMutationFence(expiresAt: .distantPast)] {
-            do { _ = try await database.applyAudioSessionSettings(command, fences: [fence]); XCTFail("Denied admission cannot commit") }
+            do {
+                _ = try await database.applyAudioSessionSettings(command, fences: [fence], restrictBeforeCommit: probe.record)
+                XCTFail("Denied admission cannot commit")
+            }
             catch is CancellationError { }
         }
         let afterDenied = try await database.audioSessionSettings()
         XCTAssertEqual(afterDenied, original)
+        XCTAssertTrue(probe.settings.isEmpty)
+    }
+
+    func testGrantExpiringWhileRestrictingComparisonsRollsBackTheSettingsAndReceipt() async throws {
+        let seed = try await database.initializeAudioSessionSettings(microphoneEnabled: true, systemAudioEnabled: false)
+        let command = AudioSessionSettingsCommand(expectedRevision: seed.revision,
+            microphoneEnabled: false, systemAudioEnabled: false)
+        let probe = AudioSettingsRestrictionProbe()
+        let fence = NativeMutationFence(expiresAt: Date(timeIntervalSince1970: 5)) {
+            probe.settings.isEmpty ? .distantPast : .distantFuture
+        }
+        do {
+            _ = try await database.applyAudioSessionSettings(command, fences: [fence], restrictBeforeCommit: probe.record)
+            XCTFail("Expiry while waiting for the ledger must prevent a settings change")
+        } catch is CancellationError { }
+        let after = try await database.audioSessionSettings()
+        XCTAssertEqual(after, seed)
+        XCTAssertEqual(probe.settings.count, 1)
+        let retry = try await database.applyAudioSessionSettings(command, restrictBeforeCommit: probe.record)
+        XCTAssertEqual(probe.settings.count, 2)
+        XCTAssertEqual(probe.settings.last, retry.settings)
     }
 
     func testIndependentWriterCASAndMalformedSettingsFailClosed() async throws {
@@ -101,4 +133,12 @@ final class AudioSessionSettingsPersistenceTests: XCTestCase {
         defer { sqlite3_close(handle) }
         guard sqlite3_exec(handle, query, nil, nil, nil) == SQLITE_OK else { throw ContextStoreError.incompatibleDatabase }
     }
+}
+
+private final class AudioSettingsRestrictionProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var observed: [AudioSessionSettings] = []
+
+    func record(_ settings: AudioSessionSettings) { lock.withLock { observed.append(settings) } }
+    var settings: [AudioSessionSettings] { lock.withLock { observed } }
 }

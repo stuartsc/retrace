@@ -89,6 +89,9 @@ public struct DetailedTranscriptionResult: Sendable {
     public let wordTimingCoverage: TranscriptionWordTimingCoverage
     public let whisperArchitecture: WhisperModelArchitecture?
 
+    /// Evidence from the completed native decode. The caller still owns the input variant.
+    package private(set) var hasUnpromptedSmallSpeech = false
+
     public init(text: String, words: [TranscriptionWord], language: String? = nil, duration: Double? = nil,
                 wordTimingCoverage: TranscriptionWordTimingCoverage? = nil,
                 whisperArchitecture: WhisperModelArchitecture? = nil) {
@@ -98,5 +101,13 @@ public struct DetailedTranscriptionResult: Sendable {
         self.duration = duration
         self.wordTimingCoverage = wordTimingCoverage ?? (words.isEmpty ? .unavailable : .complete)
         self.whisperArchitecture = whisperArchitecture
+    }
+
+    package init(text: String, words: [TranscriptionWord], language: String?, duration: Double?,
+                 wordTimingCoverage: TranscriptionWordTimingCoverage, whisperArchitecture: WhisperModelArchitecture?,
+                 hasUnpromptedSmallSpeech: Bool) {
+        self.init(text: text, words: words, language: language, duration: duration,
+                  wordTimingCoverage: wordTimingCoverage, whisperArchitecture: whisperArchitecture)
+        self.hasUnpromptedSmallSpeech = hasUnpromptedSmallSpeech
     }
 }

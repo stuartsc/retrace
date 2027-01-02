@@ -169,6 +169,203 @@ final class WindowedRecordingExcerptTests: XCTestCase {
         await preview.close(); await dispatcher.close(); try await registeredAudio.markers.close(); await adapter.shutdown(); try await db.close()
     }
 
+    func testAACClosingFlushAfterStoppingLiveCanCheckTheSavedExcerpt() async throws {
+        try await verifyClosingFlushAfterStoppingLive(forceRecoveryPCM: false)
+    }
+
+    #if DEBUG
+    func testRecoveryPCMClosingFlushAfterStoppingLiveCanCheckTheSavedExcerpt() async throws {
+        try await verifyClosingFlushAfterStoppingLive(forceRecoveryPCM: true)
+    }
+    #endif
+
+    private func verifyClosingFlushAfterStoppingLive(forceRecoveryPCM: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("retrace-closing-flush-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let database = DatabaseManager(databasePath: root.appendingPathComponent("fixture.db").path)
+        try await database.initialize()
+        addTeardownBlock { try await database.close() }
+        let connection = await database.getConnection()
+        let lineage = ConversationAudioLineage()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection), conversationLineage: lineage)
+        let storeID = try await database.activityStoreID()
+        let registered = ExcerptRegisteredAudio(root: root, storeID: storeID, database: database)
+        addTeardownBlock { try await registered.markers.close() }
+        let agreement = registered.privacy.readingAgreement
+        let fence = try registered.privacy.permit()
+        let reviewAuthority = NativeMutationFence()
+
+        let opening = "We expect a big crowd."
+        let ending = "2.5 million people have died."
+        let saved = opening + " " + ending
+        let short = "crowd. Two and a half million people have died."
+        let small = ClosingExcerptSmall(fullText: "We expect a big " + short, shortText: short)
+        let previewModel = ExcerptModel(opening, recognize: { pcm in
+            let hasEndingTone = pcm.withUnsafeBytes {
+                $0.bindMemory(to: Int16.self).contains(where: { $0 > 5_000 })
+            }
+            return hasEndingTone ? ending : opening
+        })
+        let local = LocalWindowedPreviewRecognizer(service: previewModel, governor: ExcerptGovernor(open: true),
+            source: .microphone, windowFrames: 8_000)
+        let ledger = WindowedRecordingExcerpts(storeID: storeID)
+        let live = LiveTranscriptionController(savedWindows: ledger, sourceIdleTimeout: .seconds(30), changed: {},
+            makeMicrophoneWindowedRecognizer: { local }, makeRecognizer: { ExcerptRefused() })
+        addTeardownBlock { await live.close() }
+        let writer = AudioSegmentWriter(storageRoot: root)
+        #if DEBUG
+        if forceRecoveryPCM { await writer.simulateUnsupportedAACForTesting() }
+        #endif
+        let governor = ExcerptGovernor(open: false)
+        let manager = AudioProcessingManager(transcriptionService: small, transcriptionQueries: queries,
+            audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15))
+        await manager.setWindowedQualityReader(registered.qualityReader(queries))
+        await manager.setStandaloneExcerptReviewAccess { _ in (.ready, reviewAuthority) }
+        let registeredMedia = await manager.setPersistedBatchRegistration { receipt in
+            let manifest = try await registered.media.register(receipt)
+            lineage.register(manifest, rawID: receipt.rawBatchID)
+            return manifest
+        }
+        XCTAssertTrue(registeredMedia)
+        let submitted = OSAllocatedUnfairLock<WindowedRecordingExcerpt?>(initialState: nil)
+        let registeredExcerpt = await manager.setWindowedExcerptProvider(when: { ledger.isEnabled }) { proof, pcm in
+            let excerpt = ledger.take(for: proof, originalPCM: pcm)
+            if let excerpt { submitted.withLock { $0 = excerpt } }
+            return excerpt
+        }
+        XCTAssertTrue(registeredExcerpt)
+        await live.setEnabled(true)
+        await live.setRecording(true)
+        try await wait { (await live.snapshot()).state == .windowedPreview }
+
+        let origin = Date().addingTimeInterval(-20)
+        let generation = UUID(), continuity = UUID()
+        let pcm = (0..<240_000).map { sample -> Int16 in
+            if sample < 8_000 { return Int16(3_500 * sin(Double(sample) * 0.12)) }
+            if (176_000..<200_000).contains(sample) { return Int16(6_000 * sin(Double(sample) * 0.19)) }
+            // Leave quiet samples inside the shared ending for AAC's transform boundary.
+            return 0
+        }.withUnsafeBytes { Data($0) }
+        func packet(start: Int64, bytes: Data) -> CapturedAudio {
+            let count = Int64(bytes.count / 2)
+            return CapturedAudio(timestamp: origin.addingTimeInterval(Double(start) / 16_000),
+                audioData: bytes, duration: Double(count) / 16_000, source: .microphone,
+                sampleIdentity: .init(recordingGeneration: generation, continuityID: continuity,
+                    startSample: start, sampleCount: count, sampleRate: 16_000, approximateOrigin: origin))
+        }
+        let stream = AsyncStream<CapturedAudio>.makeStream()
+        let capture = Task { await manager.startProcessing(audioStream: stream.stream) }
+        addTeardownBlock { stream.continuation.finish(); await capture.value }
+        for offset in stride(from: 0, to: 240_000, by: 8_000) {
+            let audio = packet(start: Int64(offset), bytes: Data(pcm[(offset * 2)..<((offset + 8_000) * 2)]))
+            live.input.offer(audio)
+            if offset == 0 {
+                try await wait { (await live.snapshot()).spans.contains { $0.text == opening } }
+            } else if offset == 192_000 {
+                // Join the returned Live window before letting the 15-second save select it.
+                try await wait { (await live.snapshot()).spans.contains { $0.text == ending && $0.endSample == 200_000 } }
+            }
+            stream.continuation.yield(audio)
+        }
+        try await wait { try await queries.getFreshPendingBatch()?.windowedExcerpt?.text == saved }
+        let publication = try XCTUnwrap(submitted.withLock { $0 })
+        let earlierID = publication.recording.rawBatchID
+        XCTAssertEqual(publication.sourceWindows.count, 2)
+        try publication.withPublicationAdmission {}
+        try await wait { await governor.requestedKind == .freshTranscription }
+        await governor.grant(1)
+        try await wait { await governor.releasedKinds.count == 1 }
+        let retained = try await queries.getContextEntry(id: earlierID)
+        let earlier = try XCTUnwrap(retained)
+        XCTAssertEqual(earlier.text, saved)
+        XCTAssertEqual(earlier.transcriptStatus, "needs_review")
+        XCTAssertEqual(earlier.qualityFlags, AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let firstReads = await small.inputs
+        XCTAssertEqual(firstReads.map(\.count), [480_000])
+
+        stream.continuation.yield(packet(start: 240_000, bytes: Data(count: 32_000)))
+        await ServiceContainer.pauseAudioRecognition(live: live, markers: nil)
+        let stopped = await live.snapshot()
+        XCTAssertTrue(stopped.spans.isEmpty)
+        XCTAssertThrowsError(try publication.withPublicationAdmission {})
+        stream.continuation.finish()
+        await capture.value
+
+        let pending = try await queries.getFreshPendingBatch()
+        let closing = try XCTUnwrap(pending)
+        XCTAssertNotEqual(closing.id, earlierID)
+        XCTAssertNil(closing.windowedExcerpt)
+        let beforePath = try XCTUnwrap(earlier.audioPath)
+        let beforeManifest = try await registered.markers.audioManifest(relativePath: beforePath, recordMetrics: false)
+        let afterManifest = try await registered.markers.audioManifest(relativePath: closing.audioPath, recordMetrics: false)
+        let earlierMedia = try XCTUnwrap(beforeManifest)
+        let closingMedia = try XCTUnwrap(afterManifest)
+        XCTAssertEqual(earlierMedia.frameCount, 240_000)
+        XCTAssertEqual(closingMedia.frameCount, 96_000)
+        XCTAssertEqual(closingMedia.sourceRanges.first?.source.startSample, 160_000)
+        if forceRecoveryPCM {
+            XCTAssertTrue(AudioRecoveryPath.isRecording(earlierMedia.relativePath))
+            XCTAssertTrue(AudioRecoveryPath.isRecording(closingMedia.relativePath))
+        } else {
+            XCTAssertTrue(earlierMedia.relativePath.hasSuffix(".m4a"))
+            XCTAssertTrue(closingMedia.relativePath.hasSuffix(".m4a"))
+        }
+
+        // Stopping ingestion joins the automatic worker. Reopen its queue without starting Live again.
+        let idle = AsyncStream<CapturedAudio>.makeStream()
+        let worker = Task { await manager.startProcessing(audioStream: idle.stream) }
+        addTeardownBlock { idle.continuation.finish(); await worker.value }
+        try await wait { await governor.requestedKind == .freshTranscription }
+        await governor.grant(1)
+        try await wait { await governor.releasedKinds.count == 2 }
+        idle.continuation.finish()
+        await worker.value
+        let sentences = try await queries.getContextBatchEntries(batchAudioPath: closing.audioPath)
+        XCTAssertEqual(sentences.count, 1)
+        let later = try XCTUnwrap(sentences.first)
+        XCTAssertNotEqual(later.id, closing.id)
+        XCTAssertEqual(later.text, short)
+        XCTAssertEqual(later.transcriptStatus, "transcribed")
+        let inputs = await small.inputs
+        let beforeBytes = try await registered.media.verifiedBytes(for: earlierMedia, recordMetrics: false)
+        let afterBytes = try await registered.media.verifiedBytes(for: closingMedia, recordMetrics: false)
+        let decodedBefore = try ExactAudioDecoder.decodeRecording(beforeBytes, expectedFrames: 240_000)
+        let decodedAfter = try ExactAudioDecoder.decodeRecording(afterBytes, expectedFrames: 96_000)
+        XCTAssertEqual(inputs, [decodedBefore, decodedAfter])
+
+        let rows = [earlier, later]
+        let anchors = lineage.anchors(for: rows, storeID: storeID)
+        XCTAssertEqual(anchors[earlier.id]?.recognisedRanges, publication.sourceWindows)
+        XCTAssertEqual(anchors[later.id]?.sentencePosition, .only)
+        let verifier = ConversationOverlapVerifier()
+        func checkedPage() async -> [Int64: ConversationAudioAnchor] {
+            await verifier.checkingSavedEndings(rows: rows, anchors: anchors, agreement: agreement, fence: fence,
+                evidence: { candidate in
+                    guard let first = try await queries.getContextEntry(id: candidate.earlierRowID),
+                          let second = try await queries.getContextEntry(id: candidate.laterRowID),
+                          let firstPath = ConversationOverlapVerifier.recordingPath(first, candidate: candidate, earlier: true),
+                          let secondPath = ConversationOverlapVerifier.recordingPath(second, candidate: candidate, earlier: false),
+                          let a = try await registered.markers.audioManifest(relativePath: firstPath, recordMetrics: false),
+                          let b = try await registered.markers.audioManifest(relativePath: secondPath, recordMetrics: false),
+                          ConversationOverlapVerifier.matches(a, path: firstPath, file: candidate.earlierFile, candidate: candidate),
+                          ConversationOverlapVerifier.matches(b, path: secondPath, file: candidate.laterFile, candidate: candidate)
+                    else { return nil }
+                    return .init(earlier: first, later: second, earlierMedia: a, laterMedia: b)
+                }, bytes: { try await registered.media.verifiedBytes(for: $0, recordMetrics: false) })
+        }
+        let verified = await checkedPage()
+        let check = try XCTUnwrap(verified[later.id]?.checkedEnding)
+        let candidate = try XCTUnwrap(check.candidate)
+        XCTAssertEqual(candidate.earlierRowID, earlier.id)
+        XCTAssertEqual(candidate.laterRowID, later.id)
+        XCTAssertEqual(candidate.verificationWindow, 160_000..<240_000)
+        await live.setEnabled(false)
+        XCTAssertNil(check.candidate)
+        let optedOut = await checkedPage()
+        XCTAssertNil(optedOut[later.id]?.checkedEnding)
+    }
+
     func testWholeWindowsIncludeEveryVerifiedRunAcrossPausesAndKeepExactRanges() throws {
         let store = UUID(), lane = NativeMutationFence(), now = Date()
         let ledger = WindowedRecordingExcerpts(storeID: store)
@@ -1511,7 +1708,7 @@ private struct ExcerptRegisteredAudio: Sendable {
     let markers: TimelineMarkerService
     let media: MarkerAudioMediaService
     private let storeID: UUID
-    private let privacy: AudioPrivacyOutput
+    let privacy: AudioPrivacyOutput
 
     init(root: URL, storeID: UUID, database: DatabaseManager) {
         self.storeID = storeID
@@ -1579,14 +1776,52 @@ private actor ExcerptModel: TranscriptionProtocol {
         return .init(text: recognized, words: [], language: language, duration: Double(pcm.count) / 32_000)
     }
 }
+private actor ClosingExcerptSmall: TranscriptionProtocol {
+    private let fullText: String
+    private let shortText: String
+    private(set) var inputs: [Data] = []
+
+    init(fullText: String, shortText: String) {
+        self.fullText = fullText
+        self.shortText = shortText
+    }
+
+    func initialize() {}
+    func cleanup() {}
+    func transcribe(_ audioData: Data) throws -> TranscriptionResult { throw ExcerptTestError.timeout }
+    func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?) throws -> DetailedTranscriptionResult {
+        throw ExcerptTestError.timeout
+    }
+
+    func transcribeWithTimestamps(_ pcm: Data, wordLevel: Bool, initialPrompt: String?,
+                                  languageHint: String?) throws -> DetailedTranscriptionResult {
+        inputs.append(pcm)
+        let full = pcm.count == 480_000
+        XCTAssertEqual(pcm.count, full ? 480_000 : 192_000)
+        XCTAssertEqual(wordLevel, full)
+        XCTAssertEqual(languageHint, "en")
+        XCTAssertNil(initialPrompt)
+        let words: [TranscriptionWord] = full ? fullText.split(separator: " ").enumerated().map { index, word in
+            let start = index < 4 ? 0.02 + Double(index) * 0.1 : 11.03 + Double(index - 4) * 0.145
+            return TranscriptionWord(word: String(word), start: start, end: start + 0.07, confidence: 0.96)
+        } : []
+        return .init(text: full ? fullText : shortText, words: words, language: "en",
+            duration: Double(pcm.count) / 32_000, wordTimingCoverage: full ? .complete : .unavailable,
+            whisperArchitecture: .small, hasUnpromptedSmallSpeech: true)
+    }
+}
+
 private actor ExcerptGovernor: BackgroundProcessingProtocol {
     private let open: Bool
     private var available = 0
     private var acquiredKind: BackgroundProcessingKind?
+    private(set) var requestedKind: BackgroundProcessingKind?
     private(set) var releasedKinds: [BackgroundProcessingKind] = []
     init(open: Bool) { self.open = open }
     func grant(_ count: Int) { available += count }
     func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
+        requestedKind = kind
+        defer { requestedKind = nil }
         while !open, available == 0 { try await Task.sleep(for: .milliseconds(5)) }
         try Task.checkCancellation()
         if !open {

@@ -19,6 +19,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         let expires: Date
         let lane: NativeMutationFence
         let output: NativeMutationFence?
+        let savedComparison: NativeMutationFence
         var text: String?
         var owner: UUID?
 
@@ -90,6 +91,8 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
     private let lock = NSLock()
     private var tracks: [AudioSource: Track] = [:]
     private var feature: NativeMutationFence?
+    private var comparison: [AudioSource: NativeMutationFence] = [:]
+    private var comparisonRestrictedSources: Set<AudioSource> = []
 
     public convenience init(storeID: UUID) { self.init(storeID: storeID, enabled: true) }
     public convenience init(storeID: UUID, enabled: Bool) { self.init(storeID: storeID, enabled: enabled, lifetime: 60) }
@@ -111,6 +114,51 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         previous?.invalidate()
     }
 
+    // Read-only comparisons have a different lifetime to capture. Close
+    // admission before the controller joins an in-flight recording write.
+    // An older window completing during the join inherits the closed fence.
+    func revokeSavedComparisons(for sources: [AudioSource]) {
+        lock.withLock {
+            for source in sources { closeSavedComparisonLocked(for: source) }
+        }
+    }
+
+    private func closeSavedComparisonLocked(for source: AudioSource) {
+        let checks = comparison[source] ?? NativeMutationFence()
+        checks.closeAdmission()
+        comparison[source] = checks
+    }
+
+    private static func restrictedSources(_ settings: AudioSessionSettings?) -> Set<AudioSource> {
+        var sources: Set<AudioSource> = []
+        if settings?.microphoneEnabled != true { sources.insert(.microphone) }
+        if settings?.systemAudioEnabled != true { sources.insert(.system) }
+        return sources
+    }
+
+    func applySourceRestrictions(_ update: AudioSessionOwner.SavedComparisonSettings) {
+        lock.withLock {
+            switch update {
+            case .restrict(let settings):
+                comparisonRestrictedSources.formUnion(Self.restrictedSources(settings))
+            case .committed(let settings):
+                comparisonRestrictedSources = Self.restrictedSources(settings)
+            }
+            for source in comparisonRestrictedSources { closeSavedComparisonLocked(for: source) }
+        }
+    }
+
+    func beginSavedComparisons(for source: AudioSource) {
+        lock.withLock {
+            // A cancelled probe also rejects admission. Never lose an open
+            // generation that a later source disable must still be able to close.
+            guard !comparisonRestrictedSources.contains(source), let checks = comparison[source],
+                  (try? checks.withAdmission { true }) != true, !Task.isCancelled else { return }
+            checks.closeAdmission()
+            comparison[source] = NativeMutationFence()
+        }
+    }
+
     func discardWindows(source: AudioSource) { lock.withLock { discardLocked(source) } }
 
     private func discardLocked(_ source: AudioSource) {
@@ -130,11 +178,15 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
               identity.isValid, samples.lowerBound >= identity.startSample, !samples.isEmpty,
               samples.count <= LocalWindowedPreviewRecognizer.maximumPassageSamples, pcm.count == samples.count * 2 else { return nil }
         let end = identity.approximateOrigin.addingTimeInterval(Double(samples.upperBound) / Double(identity.sampleRate))
-        let window = Window(samples: samples, digest: SHA256.hash(data: pcm),
-            expires: min(now, end).addingTimeInterval(lifetime), lane: lane, output: output)
-        guard window.expires > now, window.admitted else { return nil }
+        let expires = min(now, end).addingTimeInterval(lifetime)
+        guard expires > now else { return nil }
+        let digest = SHA256.hash(data: pcm)
         return lock.withLock {
-            guard feature === grant, window.admitted else { return nil }
+            guard feature === grant else { return nil }
+            let checks = comparison[source] ?? NativeMutationFence()
+            let window = Window(samples: samples, digest: digest, expires: expires, lane: lane, output: output,
+                                savedComparison: checks)
+            guard window.admitted else { return nil }
             var track = tracks[source] ?? Track(identity: identity)
             if !Self.sameStream(track.identity, identity) { track.finishAll(); track = Track(identity: identity) }
             guard track.canPublish(samples) else { return nil }
@@ -151,6 +203,7 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
                 track.windows.remove(at: oldest)
             }
             track.windows.append(window)
+            comparison[source] = checks
             finishIfEmpty(&track)
             tracks[source] = track
             let id = window.id
@@ -293,11 +346,15 @@ public final class WindowedRecordingExcerpts: @unchecked Sendable {
         let tail = PublishedInput(id: last.id, linkID: linkID, samples: last.samples, digest: last.digest,
                                   grant: grant, expires: last.expires)
         let parts = selected.compactMap(\.text)
-        guard let excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: recording,
+        guard var excerpt = WindowedRecordingExcerpt(storeID: storeID, recording: recording,
             text: parts.joined(separator: " "), expiresAt: expires,
             lane: first.lane, output: first.output, feature: feature, sourceWindows: selected.map(\.samples),
             sourceUTF8Lengths: parts.map { $0.utf8.count },
             excerptLink: .init(lastInputID: linkID, extendsInputID: predecessor(first.id))) else { return nil }
+        // A fence is only replaced once closed. A result containing an older
+        // input keeps that closed fence, even if the Live lane has since restarted.
+        excerpt.savedComparison = selected.first { $0.savedComparison !== comparison[recording.source] }?.savedComparison
+            ?? first.savedComparison
         return (excerpt, tail)
     }
 

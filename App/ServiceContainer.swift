@@ -1244,6 +1244,7 @@ public actor ServiceContainer {
 
     public func setLiveTranscriptionEnabled(_ enabled: Bool) async {
         guard !markerAccessClosed else { return }
+        if !enabled { windowedRecordingExcerpts?.revokeSavedComparisons(for: [.microphone, .system]) }
         UserDefaults.standard.set(enabled, forKey: "liveMicrophoneDraftTrialEnabled")
         let owner = await liveTranscription()
         if enabled { await voiceMarkerOwner?.setSharedPreviewEnabled(true) }
@@ -1298,7 +1299,10 @@ public actor ServiceContainer {
         if let audioSessionOwner { return audioSessionOwner }
         let savedConsent = UserDefaults.standard.object(forKey: Self.meetingConsentKey) as? Bool
         let base = audioCaptureConfig.withMeetingAudioConsent(savedConsent ?? audioCaptureConfig.hasConsentedToMeetingRecording)
-        let owner = AudioSessionOwner(store: store, baseConfig: base, pipeline: pipeline)
+        let owner = AudioSessionOwner(store: store, baseConfig: base, pipeline: pipeline,
+            restrictSavedReads: { [windowedRecordingExcerpts] settings in
+                windowedRecordingExcerpts?.applySourceRestrictions(settings)
+            })
         audioSessionOwner = owner
         return owner
     }

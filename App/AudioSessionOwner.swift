@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Shared
 
 /// Owns configuration and one audio session independently of screen recording.
@@ -6,6 +7,11 @@ import Shared
 /// bridge/AudioProcessingManager task naturally. It must not cancel that iterator:
 /// accepted PCM tails and persisted-batch callbacks belong to the old generation.
 public actor AudioSessionOwner {
+    public enum SavedComparisonSettings: Sendable {
+        case restrict(AudioSessionSettings)
+        case committed(AudioSessionSettings?)
+    }
+
     public struct Pipeline: Sendable {
         public let start: @Sendable (AudioCaptureConfig) async throws -> Void
         public let stopAndDrain: @Sendable () async throws -> Void
@@ -27,6 +33,7 @@ public actor AudioSessionOwner {
     private let store: any AudioSessionSettingsStoreProtocol
     private var base: AudioCaptureConfig
     private let pipeline: Pipeline
+    private let restrictSavedReads: @Sendable (SavedComparisonSettings) -> Void
     private var configured: AudioSessionSettings?
     private var phase: AudioSessionPhase = .paused
     private var issue: AudioSessionIssue?
@@ -40,7 +47,9 @@ public actor AudioSessionOwner {
     private var closeTask: Task<Void, Error>?
     private let closeAdmission = NativeMutationFence()
 
-    public init(store: any AudioSessionSettingsStoreProtocol, baseConfig: AudioCaptureConfig, pipeline: Pipeline) {
+    public init(store: any AudioSessionSettingsStoreProtocol, baseConfig: AudioCaptureConfig, pipeline: Pipeline,
+                restrictSavedReads: @escaping @Sendable (SavedComparisonSettings) -> Void = { _ in }) {
+        self.restrictSavedReads = restrictSavedReads
         self.store = store; self.base = baseConfig; self.pipeline = pipeline
     }
 
@@ -96,22 +105,43 @@ public actor AudioSessionOwner {
             let permitted = await owner.pipeline.systemAudioPermitted()
             if command.systemAudioEnabled && !permitted { throw AudioSessionError.systemAudioPolicyUnavailable }
             guard !owner.terminal else { throw AudioSessionError.closed }
-            let receipt = try await owner.store.applyAudioSessionSettings(command,
-                fences: [cancellation, owner.closeAdmission] + (fence.map { [$0] } ?? []))
+            let restrictSavedReads = owner.restrictSavedReads
+            let restricted = OSAllocatedUnfairLock(initialState: false)
+            let outcome: Result<AudioSessionSettingsReceipt, Error>
+            do {
+                outcome = .success(try await owner.store.applyAudioSessionSettings(command,
+                    fences: [cancellation, owner.closeAdmission] + (fence.map { [$0] } ?? []),
+                    restrictBeforeCommit: {
+                        restrictSavedReads(.restrict($0))
+                        restricted.withLock { $0 = true }
+                    }))
+            } catch {
+                // A failed COMMIT can follow the one-way revocation. Re-read
+                // durable settings before a *new* lane can use fresh grants.
+                // Rejected requests that never ran the hook have no effects.
+                guard restricted.withLock({ $0 }) else { throw error }
+                outcome = .failure(error)
+            }
             do { owner.configured = try await owner.store.audioSessionSettings() }
             catch {
                 // The logical commit stands. If its current state cannot be read,
                 // stop native input rather than retaining a possibly disabled mic.
+                owner.restrictSavedReads(.committed(nil))
                 owner.configured = nil; owner.issue = .settingsUnavailable; owner.phase = .degraded
                 await owner.pipeline.revokeMarkers()
                 await owner.pipeline.setMicrophoneAllowed(false)
                 do { try await owner.pipeline.stopAndDrain(); owner.sessionOpen = false }
                 catch { owner.issue = .cleanupFailed }
-                return receipt
+                return try outcome.get()
             }
+            // A paused owner may never reach native startup. Use current
+            // durable settings, including on replay of a superseded command.
+            owner.restrictSavedReads(.committed(owner.configured))
             // A durable old command cannot restart the current stream.
-            if owner.appliedRevision != owner.configured?.revision { _ = await owner.reconcile() }
-            return receipt
+            if case .success = outcome, owner.appliedRevision != owner.configured?.revision {
+                _ = await owner.reconcile()
+            }
+            return try outcome.get()
           }
         } onCancel: { cancellation.invalidate() }
     }
@@ -122,8 +152,10 @@ public actor AudioSessionOwner {
         do {
             configured = try await store.initializeAudioSessionSettings(
                 microphoneEnabled: base.microphoneEnabled, systemAudioEnabled: base.systemAudioEnabled)
+            restrictSavedReads(.committed(configured))
             issue = nil
         } catch {
+            restrictSavedReads(.committed(nil))
             issue = .settingsUnavailable; phase = .degraded
             throw error
         }
