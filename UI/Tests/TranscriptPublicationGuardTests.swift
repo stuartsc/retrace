@@ -44,6 +44,27 @@ final class TranscriptPublicationGuardTests: XCTestCase {
     }
 
     func testDeletingPendingRowToSaveSpeechRefreshesTheOpenPanel() async throws {
+        try await checkPendingRowReplacement()
+    }
+
+    func testInvalidatedRecordingRefreshRetriesConnectionBusyOnNextTick() async throws {
+        try await checkPendingRowReplacement(failures: [AudioContextReadError.connectionBusy], expectsPromptRetry: true)
+    }
+
+    func testInvalidatedRecordingRefreshRetriesStaleEvidenceOnNextTick() async throws {
+        try await checkPendingRowReplacement(failures: [CompanionError.staleEvidence], expectsPromptRetry: true)
+    }
+
+    func testInvalidatedRecordingRefreshBacksOffAfterOnePromptRetry() async throws {
+        try await checkPendingRowReplacement(
+            failures: [AudioContextReadError.connectionBusy, AudioContextReadError.connectionBusy], expectsPromptRetry: true)
+    }
+
+    func testInvalidatedRecordingRefreshKeepsBackoffForOtherFailures() async throws {
+        try await checkPendingRowReplacement(failures: [AudioContextReadError.budgetExceeded])
+    }
+
+    private func checkPendingRowReplacement(failures: [any Error] = [], expectsPromptRetry: Bool = false) async throws {
         _ = NSApplication.shared
         let db = DatabaseManager(databasePath: ":memory:")
         try await db.initialize()
@@ -54,11 +75,20 @@ final class TranscriptPublicationGuardTests: XCTestCase {
         let selected = try await queries.getRecentPendingBatch(now: time.addingTimeInterval(15))
         let batch = try XCTUnwrap(selected)
         let events = TranscriptPublicationEvents()
+        let firstRefresh = AsyncStream<Void>.makeStream()
+        defer { firstRefresh.continuation.finish() }
+        let reads = TranscriptPublicationReads()
         var presented = 0
         let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
         let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in presented += 1 },
-            loadRecordings: { instant in
+            usesRefreshTimer: false, loadRecordings: { instant in
                 let publication = events.guardBeforeRead()
+                let attempt = await reads.begin()
+                if attempt == 2 {
+                    for await _ in firstRefresh.stream {}
+                }
+                let failureIndex = attempt - 2
+                if failures.indices.contains(failureIndex) { throw failures[failureIndex] }
                 var page = try await TranscriptRecordingLoader.load(queries: queries, at: instant)
                 publication.narrow(recordings: page.transcriptions, speakers: [])
                 page.publication = publication
@@ -81,13 +111,51 @@ final class TranscriptPublicationGuardTests: XCTestCase {
         // A delete in the pending-to-sentence transaction invalidates every
         // source dependency. It is not a revocation of all presentations.
         events.send(.source(.all))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while controller.isVisible, host.rootView.transcriptions.first?.text != "The lighthouse is ready.",
-              ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+        let startDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await reads.count < 2 {
+            guard ContinuousClock.now < startDeadline else { return XCTFail("No read followed invalidation") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(host.rootView.recordingsAreUpdating)
+        XCTAssertTrue(host.rootView.transcriptions.isEmpty, "The old row must be cleared before the replacement read")
+        XCTAssertEqual(host.rootView.timelineScrollRequest, initialScroll)
+        firstRefresh.continuation.finish()
+        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while controller.isRefreshingRecordings {
+            guard ContinuousClock.now < finishDeadline else { return XCTFail("Replacement read did not finish") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        let nextTick = Date().addingTimeInterval(1)
+        let expectedEarlyReads = expectsPromptRetry ? 3 : 2
+        if expectsPromptRetry {
+            XCTAssertTrue(host.rootView.recordingsAreUpdating)
+            XCTAssertTrue(host.rootView.transcriptions.isEmpty)
+            let retry = try XCTUnwrap(controller.refreshIfNeeded(now: nextTick), "A transient failure should retry on the next tick")
+            await retry.value
+        }
+        let earlyReads = await reads.count
+        XCTAssertEqual(earlyReads, expectedEarlyReads)
+        if failures.count == expectedEarlyReads - 1 {
+            XCTAssertTrue(host.rootView.recordingsAreUpdating)
+            XCTAssertTrue(host.rootView.transcriptions.isEmpty)
+            if expectsPromptRetry {
+                for seconds in 1..<15 {
+                    XCTAssertNil(controller.refreshIfNeeded(now: nextTick.addingTimeInterval(Double(seconds))))
+                }
+            } else {
+                XCTAssertNil(controller.refreshIfNeeded(now: nextTick))
+            }
+            let readsDuringBackoff = await reads.count
+            XCTAssertEqual(readsDuringBackoff, expectedEarlyReads)
+            let normalPoll = try XCTUnwrap(controller.refreshIfNeeded(now: nextTick.addingTimeInterval(15)))
+            await normalPoll.value
+            let readsAfterPoll = await reads.count
+            XCTAssertEqual(readsAfterPoll, expectedEarlyReads + 1)
         }
         XCTAssertTrue(controller.isVisible)
         XCTAssertTrue(controller.window === panel)
+        XCTAssertFalse(host.rootView.recordingsAreUpdating)
         XCTAssertEqual(host.rootView.transcriptions.map(\.text), ["The lighthouse is ready."])
         XCTAssertNotEqual(host.rootView.transcriptions.first?.id, pendingID)
         XCTAssertEqual(host.rootView.timelineScrollRequest, initialScroll)
@@ -220,6 +288,15 @@ final class TranscriptPublicationEvents: @unchecked Sendable {
     func send(_ change: CompanionSpeakerChange) {
         lock.lock(); let values = Array(callbacks.values); lock.unlock()
         for callback in values { callback(change) }
+    }
+}
+
+private actor TranscriptPublicationReads {
+    private(set) var count = 0
+
+    func begin() -> Int {
+        count += 1
+        return count
     }
 }
 

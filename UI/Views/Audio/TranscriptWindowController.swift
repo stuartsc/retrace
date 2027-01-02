@@ -108,6 +108,11 @@ public class TranscriptWindowController: NSObject {
 
     // MARK: - Properties
 
+    private enum SourceRefreshRecovery: Equatable {
+        case firstRead(Date)
+        case retry(Date)
+    }
+
     private(set) var window: NSPanel?
     private var coordinator: AppCoordinator?
     private var hostingView: FirstMouseHostingView<TranscriptContentView>?
@@ -152,18 +157,22 @@ public class TranscriptWindowController: NSObject {
             refreshTask?.cancel()
             lastRefreshedTimestamp = nil
             lastRefreshAttemptAt = nil
+            sourceRefreshRecovery = nil
         }
     }
 
     /// Timer for periodic refresh while the window is visible
     private var privacyObserver: NSObjectProtocol?
     private var refreshTimer: Timer?
+    private var usesRefreshTimer = true
+    var isRefreshingRecordings: Bool { refreshTask != nil }
     private var refreshTask: Task<Void, Never>? {
         didSet { updateTranscriptionAvailability() }
     }
     private var loadRecordings: (@Sendable (Date) async throws -> TranscriptRecordingPage)?
     private var loadExactCommand: (@Sendable (V23TranscriptReference) async throws -> (AudioTranscription, CompanionController, TranscriptPublicationGuard))?
     private var lastRefreshAttemptAt: Date?
+    private var sourceRefreshRecovery: SourceRefreshRecovery?
     private var enrichmentPublication: TranscriptPublicationGuard?
     private var speakerTask: Task<Void, Never>?
     private var preparedTimestamp: Date?
@@ -184,12 +193,14 @@ public class TranscriptWindowController: NSObject {
 
     /// Keeps lifecycle tests on real panels without putting a window on the shared desktop.
     init(playback: TranscriptAudioPlayback, presentWindow: @escaping (NSPanel) -> Void,
+         usesRefreshTimer: Bool = true,
          loadRecordings: (@Sendable (Date) async throws -> TranscriptRecordingPage)? = nil,
          commandCoordinator: AppCoordinator? = nil,
          loadExactCommand: (@Sendable (V23TranscriptReference) async throws -> (AudioTranscription, CompanionController, TranscriptPublicationGuard))? = nil,
          transcribeRecording: (@MainActor (AudioTranscription) async -> SelectedTranscriptionResult)? = nil) {
         self.playback = playback
         self.presentWindow = presentWindow
+        self.usesRefreshTimer = usesRefreshTimer
         activateApplication = {}
         self.loadRecordings = loadRecordings
         self.transcribeRecording = transcribeRecording
@@ -444,6 +455,7 @@ public class TranscriptWindowController: NSObject {
         guard isVisible, let timestamp = preparedTimestamp else { hide(); return }
         let wasExact = preparedIsExact
         let notice: String?
+        let recovery: SourceRefreshRecovery?
         switch change {
         case .all:
             clearPrivatePresentation()
@@ -452,19 +464,22 @@ public class TranscriptWindowController: NSObject {
             // Completing a pending batch inserts its sentences and deletes
             // the old row. Revoke the old content before reading anything
             // else. An exact result can never become a neighbouring page.
-            guard !wasExact, exactCommandGeneration == nil, currentTimestampProvider?() != nil,
+            guard !wasExact, exactCommandGeneration == nil, let selection = currentTimestampProvider?(),
                   loadRecordings != nil else { clearPrivatePresentation(); return }
             playback?.stop(reason: .closed)
             revealTask?.cancel()
             revealTask = nil
             notice = nil
+            recovery = .firstRead(selection)
         case .correction:
             notice = wasExact ? "Speaker labels changed. Open this search result again to refresh it." : "Updating speaker labels…"
+            recovery = nil
         }
         render(transcriptions: [], timestamp: timestamp, enrichmentNotice: notice,
                bringToFront: false, exact: wasExact, recordingsAreUpdating: !wasExact)
         if wasExact { stopRefreshTimer() }
         else {
+            sourceRefreshRecovery = recovery
             lastRefreshedTimestamp = nil; lastRefreshAttemptAt = nil
             _ = refreshIfNeeded()
         }
@@ -576,6 +591,7 @@ public class TranscriptWindowController: NSObject {
 
         lastRefreshedTimestamp = timestamp
         lastRefreshAttemptAt = Date()
+        sourceRefreshRecovery = nil
 
         if let hostingView = hostingView, let window = window {
             // Update existing window content
@@ -621,7 +637,7 @@ public class TranscriptWindowController: NSObject {
         }
 
         isVisible = true
-        if !wasVisible {
+        if !wasVisible, usesRefreshTimer {
             startRefreshTimer()
         }
         updateTranscriptionAvailability()
@@ -762,6 +778,7 @@ public class TranscriptWindowController: NSObject {
         refreshTask?.cancel()
         refreshTask = nil
         refreshGeneration = UUID()
+        sourceRefreshRecovery = nil
     }
 
     @discardableResult
@@ -776,7 +793,10 @@ public class TranscriptWindowController: NSObject {
               let loadRecordings, refreshTask == nil else { return nil }
 
         let transcriptionNeedsRefresh = transcriptionRefreshTimestamp == currentTimestamp
-        guard transcriptionNeedsRefresh || TranscriptRefreshPolicy.shouldStartRefresh(
+        let wasFirstSourceRefresh = sourceRefreshRecovery == .firstRead(currentTimestamp)
+        let retrySourceRefresh = sourceRefreshRecovery == .retry(currentTimestamp)
+        sourceRefreshRecovery = nil
+        guard transcriptionNeedsRefresh || retrySourceRefresh || TranscriptRefreshPolicy.shouldStartRefresh(
             isVisible: isVisible,
             isRefreshInFlight: refreshTask != nil,
             currentTimestamp: currentTimestamp,
@@ -789,7 +809,7 @@ public class TranscriptWindowController: NSObject {
 
         if transcriptionNeedsRefresh { transcriptionRefreshTimestamp = nil }
         let generation = refreshGeneration
-        // Back off after unsuccessful reads too, rather than retrying each timer tick.
+        // Keep the normal backoff unless the first read after source invalidation needs one retry.
         lastRefreshedTimestamp = currentTimestamp
         lastRefreshAttemptAt = now
         refreshTask = Task { [weak self, currentTimestamp] in
@@ -826,9 +846,14 @@ public class TranscriptWindowController: NSObject {
                     try self?.publish(page, timestamp: currentTimestamp, bringToFront: false)
                 }
             } catch {
-                if !Task.isCancelled {
-                    Log.warning("[TranscriptWindowController] Refresh failed: \(error)", category: .ui)
+                guard !Task.isCancelled else { return }
+                if wasFirstSourceRefresh, let self, self.refreshGeneration == generation,
+                   self.currentTimestampProvider?() == currentTimestamp,
+                   self.hostingView?.rootView.recordingsAreUpdating == true,
+                   (error as? AudioContextReadError == .connectionBusy || error as? CompanionError == .staleEvidence) {
+                    self.sourceRefreshRecovery = .retry(currentTimestamp)
                 }
+                Log.warning("[TranscriptWindowController] Refresh failed: \(error)", category: .ui)
             }
         }
         return refreshTask
