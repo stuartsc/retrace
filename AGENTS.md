@@ -8,6 +8,15 @@ The [public AAC comparison](scripts/product_quality/PUBLIC_WINDOWS.md) uses `scr
 
 Use GPT-6.2 Astra for diagnosis, design decisions, orchestration and release judgement. Prefer GPT-6.2 Sol for implementation, test writing and routine programming. Apply the effort levels below to both models and reuse worker findings to conserve Stuart’s weekly credit.
 
+## Existing development credentials
+
+If an unrelated credential is already present in this non-production project,
+flag it privately without showing its value and continue the requested work.
+Leave the credential and its handling unchanged for Stuart to decide separately.
+The existing Rewind importer has already been reported. Do not repeat the alert
+unless the risk changes. Keep secrets out of new changes, logs and messages.
+An active production exposure still needs immediate escalation.
+
 ## Reasoning effort
 
 Match effort to what’s uncertain and what a wrong patch would cost.
