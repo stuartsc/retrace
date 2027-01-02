@@ -322,12 +322,35 @@ The two original recordings must be eligible for playback. A transition can
 include intermediate readings if each consecutive growth step appears in the
 ordered snapshots, with the same input start and without a disappearance,
 shortening or wording change at a fixed end.
-The two texts must share one longest contiguous run of at least three
-exact words, including an all-letter word of at least five letters.
+The two texts normally share one longest contiguous run of at least three
+exact words, including an all-letter word of at least five letters. A short
+exception requires a four-word clause, two similar opening words revised
+by the longer input, a single matching two-word ending with a distinctive
+last word, a full stop and the start of a new sentence. Changed protected
+terms and case-marked newer names are ineligible. An initial capital in
+the older reading cannot distinguish an ordinary word from a name. Keep
+the earlier wording and its audio available together in this case.
 An unchanged unique opening after ignoring closing punctuation and case
 uses the ordinary projection rule.
 `visible_pcm_prefix_draft_fragments` counts the full earlier readings
 preserved alongside the primary wording.
+
+A short final file can contain a second reading of speech already heard
+in the last one or two Live inputs. The optional `laterWordCount` in a
+review evidence pair marks this case. It requires two pass-one rows,
+exactly five seconds of shared recording, a timed and granted earlier draft
+and a sole later reading. Compare the complete later text with a unique
+suffix. Accept only literal agreement or one unsigned decimal half written
+as an equivalent phrase. Reject an active preceding negation or a competing
+occurrence. The Swift verifier checks the saved rows, shared audio and
+intact recordings. The earlier whole-file decode must place each word
+inside the overlap. Without complete later timing, the decoded overlap
+must match byte for byte. Any nonzero sample after the shared interval
+prevents folding, even if recognition missed it. This is a display rule.
+The original words, media, search and playback remain available. The Python
+report checks the structured evidence and window bounds, and relies on the
+Swift process for recognition and decoded samples. It does not certify
+an installed app, silent recordings or deletion.
 
 Status 3 emits a valid report with at least one failed check, including
 `reviewed_no_error_reduction_from_draft` for an unchanged imperfect error

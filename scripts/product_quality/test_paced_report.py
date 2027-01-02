@@ -18,7 +18,7 @@ from paced_report import (
     PacedReference, ReferenceClip, SavedRow, Span, display_gate, estimate_onset, evaluate, load_reference, main,
     first_text_timing, minimum_edit_matches, onset_timing,
     passage_texts, preview_openings, preview_timing,
-    reconstruct_live, replay_records, review_report, score_layers,
+    reconstruct_live, replay_records, review_reading, review_report, score_layers, verified_reading,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
 )
 
@@ -819,6 +819,65 @@ class PacedPrefixReceiptTests(unittest.TestCase):
             ):
                 passage_texts(shown, sources, {}, live_allowed=False, growth=growth)
 
+    def test_short_prefix_discloses_complete_earlier_clause_with_both_rows(self):
+        cases = (
+            ("Switch calls the rainbow.", "which caused the rainbow. She had to learn a new discipline.", True),
+            ("Weather altered the signal.", "whether alters the signal. She waited outside.", True),
+            ("Weather altered the signal.", "whether alters the signal? She waited outside.", False),
+            ("Weather altered the signal.", "whether alters the signal along the way.", False),
+            ("Weather altered the signal.", "whether alters the signal. She also heard the signal.", False),
+            ("Weather altered the signal.", "whether alters the signal. Yes.", False),
+            ("Weather altered the bell.", "whether alters the bell. She waited outside.", False),
+            ("Weather altered the signal.", "People heard the signal. She waited outside.", False),
+            ("Weather would the signal.", "whether wound the signal. She waited outside.", False),
+            ("Weather right the signal.", "whether rights the signal. She waited outside.", False),
+            ("Weather leftward the signal.", "whether leftwards the signal. She waited outside.", False),
+            ("Weather stops the signal.", "whether steps the signal. She waited outside.", False),
+            ("Weather\x1caltered the signal.", "whether alters the signal. She waited outside.", False),
+            ("Weather north the signal.", "whether norths the signal. She waited outside.", False),
+            ("Weather northeast the signal.", "whether northwest the signal. She waited outside.", False),
+            ("Weather pound the signal.", "whether pounds the signal. She waited outside.", False),
+            ("Weather Sarah the signal.", "whether Sara the signal. She waited outside.", False),
+            ("Weather +pole the signal.", "whether poles the signal. She waited outside.", False),
+            ("Weather never the signal.", "whether newer the signal. She waited outside.", False),
+            ("Weather four the signal.", "whether flour the signal. She waited outside.", False),
+            ("Weather altered the signal.", "whether alters the signal.", False),
+            ("Weather altered the signal.", "whether alters the signal. She heard the signal?", False),
+            ("Marian altered the signal.", "Marion alters the signal. She waited outside.", False),
+            ("Weather 4pole the signal.", "whether poles the signal. She waited outside.", False),
+        )
+        for old, new, allowed in cases:
+            with self.subTest(old=old, new=new):
+                original = "Opening. " + old
+                old_span = replace(self.old, text=old)
+                new_span = replace(self.new, text=new)
+                rows = [
+                    self.recording(1, 0, 160_000, ("Opening.", old),
+                                   [[100, 2_000], [old_span.start, old_span.end]], {"lastInput": 0}),
+                    self.recording(2, 80_000, self.limit, (new,),
+                                   [[new_span.start, new_span.end]], {"lastInput": 1, "extendsInput": 0}),
+                ]
+                _, saved, _ = validate_recordings(rows, [replace(self.saved[0], text=original), new_span], self.limit)
+                shown = [
+                    {**self.shown[0], "originalRecordingWording": original,
+                     "earlierDraftFragment": old, "earlierDraftReadings": [old]},
+                    {**self.shown[1], "text": new},
+                ]
+                growth = self.growth(old_span, new_span)
+                if not allowed:
+                    with self.assertRaisesRegex(InputError, "draft_growth_changed_words"):
+                        passage_texts(shown, saved, {}, live_allowed=False, growth=growth)
+                    continue
+                reading = passage_texts(shown, saved, {}, live_allowed=False, growth=growth)
+                self.assertEqual(reading.texts, ["Opening.", new])
+                self.assertEqual(reading.pcm_prefix_fragments, 1)
+                for sources in ({**saved, 2: replace(saved[2], link=None)},
+                                {**saved, 3: SavedRow("Unrelated.", (), link=ExcerptLink(2, 0))}):
+                    with self.assertRaisesRegex(InputError, "draft_growth_excerpt_link"):
+                        passage_texts(shown, sources, {}, live_allowed=False, growth=growth)
+                with self.assertRaisesRegex(InputError, "draft_growth_not_visible"):
+                    passage_texts(shown[:1], saved, {}, live_allowed=False, growth=growth)
+
     def test_prefix_aliases_are_bounded_well_formed_and_require_digest_linkage(self):
         for link, category in (
             (None, "receipt_fields"),
@@ -1253,6 +1312,141 @@ class PacedAutomaticReviewTests(unittest.TestCase):
         for indices, category in (([], "review_proof_count"), ([1], "receipt_integer")):
             with self.subTest(indices=indices), self.assertRaisesRegex(InputError, category):
                 report([*receipts[:-1], self.verified(reviewed_reading, verifiedPairs=1, proofs=indices)])
+
+    def short_tail_reading(self, earlier, later, *, stage="processed", duration=8 * RATE, offset=0,
+                           overrides=None, include_later_count=True, passes=(1, 1), draft_changes=None):
+        early_row = {"id": 98, "text": earlier, "pass": passes[0]}
+        late_row = {"id": 100, "text": later, "pass": passes[1]}
+        reading = self.reading(stage, recordings=2, indexed=2, checkedAnchors=2, overlapsToVerify=1,
+                               entries=[early_row, late_row])
+        candidate = {"earlierRowID": 98, "laterRowID": 100, "earlierStart": 2, "wordCount": 5}
+        if include_later_count:
+            candidate["laterWordCount"] = len(later.split())
+        candidate.update(overrides or {})
+        evidence = self.evidence(reading, rows=[{**row, "originalID": row["id"]} for row in (early_row, late_row)],
+                                 candidates=[candidate])
+        rows, summary = review_reading(reading, stage, self.digest, 2)
+        verified = self.verified(reading, verifiedPairs=1, proofs=[0], lines=[early_row])
+        self.view["recordings"] = [
+            {"rowID": 98, "fileSamples": [0, 15 * RATE]},
+            {"rowID": 100, "fileSamples": [10 * RATE + offset, 10 * RATE + offset + duration]},
+        ]
+        window = DraftWindow(11 * RATE, 0, tuple(earlier.split()), 14 * RATE, earlier)
+        saved = {
+            98: SavedRow(earlier, (window,), (0, 15 * RATE), pcm_excerpt_eligible=True),
+            100: SavedRow(later if stage == "draft" else ""),
+        }
+        if draft_changes:
+            saved = draft_changes(saved)
+        return verified_reading(evidence, verified, stage, self.digest, 2, rows, summary, self.view, {}, saved)
+
+    def test_short_tail_receipt_folds_the_entire_exact_or_expanded_later_reading(self):
+        earlier = "Set the estimate. 2.5 million units are due."
+        for stage in ("processed", "reviewed"):
+            examples = (
+                ("Set the estimate. Five million units are due.", "Estimate. five million units are due."),
+                (earlier, "estimate. Two and a half million units are due."),
+                ("No harm. Estimate. 2.5 million units are due.", "Estimate. Two and a half million units are due."),
+            )
+            for early_text, later in examples:
+                with self.subTest(stage=stage, later=later):
+                    folded, report = self.short_tail_reading(early_text, later, stage=stage, overrides={"wordCount": 6})
+                    self.assertEqual(folded, [early_text])
+                    self.assertEqual(report["verified_pairs"], 1)
+
+    def test_short_tail_receipt_preserves_full_length_and_draft_rules(self):
+        earlier, later = "Keep the exact existing saved words.", "exact existing saved words."
+        for options in ({"duration": 5 * RATE}, {"duration": 14 * RATE}, {"stage": "draft"},
+                        {"offset": 1}, {"include_later_count": False}):
+            with self.subTest(options=options), self.assertRaisesRegex(InputError, "review_proof_samples"):
+                self.short_tail_reading(earlier, later, overrides={"wordCount": 4}, **options)
+        folded, _ = self.short_tail_reading(earlier, later, duration=14 * RATE, include_later_count=False,
+                                            overrides={"wordCount": 4})
+        self.assertEqual(folded, [earlier])
+
+    def test_short_tail_receipt_rejects_count_range_or_literal_text_tampering(self):
+        earlier = "Set the estimate. 2.5 million units are due."
+        later = "estimate. Two and a half million units are due."
+        wrong_candidates = (
+            {"earlierStart": 1}, {"wordCount": 5}, {"laterWordCount": 6}, {"laterWordCount": 10},
+            {"laterFinalSpelling": "due"},
+        )
+        for override in wrong_candidates:
+            with self.subTest(override=override), self.assertRaisesRegex(InputError, "review_proof_words"):
+                self.short_tail_reading(earlier, later, overrides={"wordCount": 6, **override})
+        for bad_later in (
+            "Two and a half million units are due.", "estimate. One and a half million units are due.",
+            "estimate. Two and a half million units are now due.", "estimate. Two and a half million units are due?",
+            "estimate, Two and a half million units are due.", "estimate. Two and a half million units are due. Now.",
+        ):
+            with self.subTest(later=bad_later), self.assertRaisesRegex(InputError, "review_proof_words"):
+                self.short_tail_reading(earlier, bad_later, overrides={"wordCount": 6})
+        for bad_earlier, counterpart in (
+            ("Set the estimate, 2.5 million units are due.", "estimate, Two and a half million units are due."),
+            (earlier, "estimate. 2.5 million units are due."),
+            ("Set the estimate. -2.5 million units are due.", later),
+            ("Set the estimate. - 2.5 million units are due.", later),
+            ("Set the estimate. 2.5 units due.", "estimate. Two and a half units due."),
+            ("Set the final, updated plan for Monday shipment. 2.5 units are due.",
+             "final, updated plan for Monday shipment. Two and a half units are due."),
+            ("Set the estimate. $2.5 million units are due.", later),
+            ("Set the estimate. 2.5kg million units are due.", later),
+            ("Set the estimate. 2.5 million units are due?", "estimate. Two and a half million units are due?"),
+            ("Set the estimate. 2.5 million 4.5 units due.",
+             "estimate. Two and a half million four and a half units due."),
+        ):
+            with self.subTest(earlier=bad_earlier), self.assertRaisesRegex(InputError, "review_proof_words"):
+                count = len(bad_earlier.replace(" - ", " ").split()) - 2
+                self.short_tail_reading(bad_earlier, counterpart, overrides={"wordCount": count})
+
+    def test_short_tail_receipt_requires_first_pass_source_and_saved_draft_evidence(self):
+        earlier, later = "Keep the exact existing saved words.", "exact existing saved words."
+        for passes in ((2, 1), (1, 3)):
+            with self.subTest(passes=passes), self.assertRaisesRegex(InputError, "review_proof_source"):
+                self.short_tail_reading(earlier, later, stage="reviewed", overrides={"wordCount": 4}, passes=passes)
+        for changes in (
+            None, {"text": "Keep the exact existing saved note."}, {"pcm_excerpt_eligible": False},
+            {"windows": ()}, {"file_range": (0, 14 * RATE)},
+        ):
+            def alter_saved(saved):
+                return None if changes is None else {**saved, 98: replace(saved[98], **changes)}
+
+            with self.subTest(changes=changes), self.assertRaisesRegex(InputError, "review_proof_source"):
+                self.short_tail_reading(earlier, later, overrides={"wordCount": 4}, draft_changes=alter_saved)
+
+    def test_short_tail_receipt_requires_granted_decoder_windows_in_the_shared_audio(self):
+        final = "2.5 million units are due."
+        preceding = "Set the estimate."
+        earlier, later = f"{preceding} {final}", "estimate. Two and a half million units are due."
+        prior = DraftWindow(8 * RATE, 0, tuple(preceding.split()), 11 * RATE, preceding)
+        last = DraftWindow(12 * RATE, 0, tuple(final.split()), 15 * RATE, final)
+
+        def read(windows):
+            return self.short_tail_reading(earlier, later, overrides={"wordCount": 6},
+                                           draft_changes=lambda saved: {**saved, 98: replace(saved[98], windows=windows)})
+
+        self.assertEqual(read((prior, last))[0], [earlier])
+        for windows in ((replace(prior, end=10 * RATE), last), (prior, replace(last, start=10 * RATE - 1)),
+                        (prior, replace(last, end=15 * RATE + 1)), (replace(prior, grant=1), last),
+                        (replace(prior, raw=None), last)):
+            with self.subTest(windows=windows), self.assertRaisesRegex(InputError, "review_proof_windows"):
+                read(windows)
+
+    def test_short_tail_receipt_rejects_repeated_phrases_negation_and_oversize_fields(self):
+        later = "estimate. Two and a half million units are due."
+        for earlier, counterpart, first, count in (
+            ("Do not estimate. 2.5 million units are due.", later, 2, 6),
+            ("Please don't estimate. 2.5 million units are due.", later, 2, 6),
+            ("Set the estimate minus 2.5 million units are due.",
+             "estimate minus two and a half million units are due.", 2, 7),
+            ("Set the estimate. minus 2.5 million units are due.",
+             "estimate. minus two and a half million units are due.", 2, 7),
+            (f"{later} Set the estimate. 2.5 million units are due.", later, 11, 6),
+            ("Exact existing saved words. Exact existing saved words.", "Exact existing saved words.", 4, 4),
+            (f"Keep the {'x' * 128}. Existing saved words.", f"{'x' * 128}. Existing saved words.", 2, 4),
+        ):
+            with self.subTest(earlier=earlier), self.assertRaisesRegex(InputError, "review_proof_words"):
+                self.short_tail_reading(earlier, counterpart, overrides={"earlierStart": first, "wordCount": count})
 
     def test_verified_receipts_reject_partial_or_malformed_sets(self):
         full = self.with_verified()

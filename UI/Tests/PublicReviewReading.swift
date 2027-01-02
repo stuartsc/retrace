@@ -87,6 +87,7 @@ final class PublicReviewReading {
         struct Candidate: Encodable {
             let earlierRowID, laterRowID: Int64
             let earlierStart, wordCount: Int
+            let laterWordCount: Int?
             let laterFinalSpelling: String?
         }
         struct Tail: Encodable {
@@ -122,7 +123,8 @@ final class PublicReviewReading {
                                  lines: [Receipt.Line]) throws -> EvidenceReceipt {
         let candidates = reading.overlapCandidates.map {
             EvidenceReceipt.Candidate(earlierRowID: $0.earlierRowID, laterRowID: $0.laterRowID,
-                earlierStart: $0.earlierWords.lowerBound, wordCount: $0.words.count, laterFinalSpelling: $0.laterFinalSpelling)
+                earlierStart: $0.earlierWords.lowerBound, wordCount: $0.words.count,
+                laterWordCount: $0.shortReading?.count, laterFinalSpelling: $0.laterFinalSpelling)
         }
         let items = feed.items
         let excerpts = items.enumerated().compactMap { index, item in

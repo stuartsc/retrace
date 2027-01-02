@@ -837,7 +837,7 @@ def omitted_fragment_proven(saved_rows, row_id, start, end, *, earlier_ending):
     return end <= offset
 
 
-def unique_shared_word_run(old_words, new_words):
+def unique_shared_word_run(old_words, new_words, *, old_raw, new_raw):
     if not (3 <= len(old_words) <= 32 and 3 <= len(new_words) <= 32):
         return False
     if new_words[:len(old_words)] == old_words:
@@ -855,7 +855,87 @@ def unique_shared_word_run(old_words, new_words):
                 longest, matches = old_words[index - length:index], 1
             elif length == len(longest):
                 matches += 1
-    return matches == 1 and len(longest) >= 3 and any(len(word) >= 5 and word.isalpha() for word in longest)
+    if matches != 1:
+        return False
+    if len(longest) >= 3:
+        return any(len(word) >= 5 and word.isalpha() for word in longest)
+    return len(longest) == 2 and revised_short_opening(old_words, new_words, old_raw, new_raw)
+
+
+# Match ConversationRecordingOverlap.protectedDraftWords and protectedOpeningWords.
+PROTECTED_OPENING_WORDS = frozenset("""
+    no not never neither nor without cannot none nothing nobody nowhere hardly
+    dont doesnt didnt cant couldnt wont wouldnt shouldnt isnt arent wasnt werent
+    hasnt havent hadnt mustnt
+    zero one two three four five six seven eight nine ten eleven twelve
+    thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty
+    fifty sixty seventy eighty ninety hundred thousand million billion trillion
+    first second third fourth fifth sixth seventh eighth ninth tenth half quarter
+    minus negative plus percent percentage dollar dollars cents pound pounds euros
+    euro yen rupee rupees usd aud cad nzd eur gbp jpy inr
+    accept allow approve arm authorise authorize block cancel charge close decline
+    delete deny disable disarm enable erase execute grant halt hold kill lock
+    open pause pay publish reject release remove reset resume revoke send shut
+    start stop submit transfer unlock upload withdraw
+    above after ahead away back backward backwards before behind below beneath
+    beside bottom down east eastern forward forwards front inside left lower
+    north northern out outside over right south southern top under up upper
+    west western within northeast northeastern northwest northwestern
+    southeast southeastern southwest southwestern eastbound northbound southbound westbound
+    can could may might must ought shall should will would
+""".split())
+
+
+def revised_short_opening(old, new, old_raw, new_raw):
+    if not (
+        len(old) == 4 and len(new) >= 6 and old[2:] == new[2:4]
+        and re.fullmatch(r"[a-z]+", old[2]) and re.fullmatch(r"[a-z]{5,}[.]", old[3])
+        and old[0].lower() != new[0] and old[1] != new[1]
+        and re.fullmatch(r"[A-Za-z][a-z]*", old[0]) and re.fullmatch(r"[a-z]+", old[1])
+        and re.fullmatch(r"[a-z]+", new[0]) and re.fullmatch(r"[a-z]+", new[1])
+        and re.fullmatch(r"[A-Z][a-z]*", new[4]) and re.fullmatch(r"[A-Za-z][a-z]*[.,;:?!]?", new[5])
+        and occurrences(equivalent_words(new), equivalent_words(old[2:])) == 1
+        and not any("\x1c" <= char <= "\x1f" for char in old_raw + new_raw)
+    ):
+        return False
+    return all(
+        not protected_opening_word(earlier) and not protected_opening_word(later)
+        and similar_opening_words(earlier, later)
+        for earlier, later in zip((word.lower() for word in old[:2]), new[:2])
+    )
+
+
+def protected_opening_word(word):
+    if word in PROTECTED_OPENING_WORDS:
+        return True
+    for suffix in ("s", "es", "d", "ed", "ing", "ies", "ied", "ward", "wards"):
+        if not word.endswith(suffix):
+            continue
+        stem = word[:-len(suffix)]
+        if stem in PROTECTED_OPENING_WORDS:
+            return True
+        if suffix in ("ies", "ied") and stem + "y" in PROTECTED_OPENING_WORDS:
+            return True
+        if suffix in ("ed", "ing"):
+            if stem + "e" in PROTECTED_OPENING_WORDS:
+                return True
+            if stem[-1:] == stem[-2:-1] and stem[:-1] in PROTECTED_OPENING_WORDS:
+                return True
+    return False
+
+
+def similar_opening_words(old, new):
+    if not (4 <= len(old) <= 12 and 4 <= len(new) <= 12 and (old[:2] == new[:2] or old[-2:] == new[-2:])):
+        return False
+    longest = [0] * (len(new) + 1)
+    for letter in old:
+        diagonal = 0
+        for index, other in enumerate(new):
+            above = longest[index + 1]
+            longest[index + 1] = diagonal + 1 if letter == other else max(above, longest[index])
+            diagonal = above
+    kept = longest[-1]
+    return kept >= 3 and kept * 2 >= max(len(old), len(new)) and len(old) + len(new) - kept * 2 <= 5
 
 
 def verify_pcm_prefix_growth(row, old, peer, new, saved_rows, growth):
@@ -878,7 +958,8 @@ def verify_pcm_prefix_growth(row, old, peer, new, saved_rows, growth):
     earlier_words, later_words = equivalent_words(old.words), equivalent_words(new.words)
     unchanged_prefix = later_words[:len(earlier_words)] == earlier_words and occurrences(later_words, earlier_words) == 1
     require(len(old.raw.encode()) <= 256 and len(new.raw.encode()) <= 512
-            and not unchanged_prefix and unique_shared_word_run(old.words, new.words), "draft_growth_changed_words")
+            and not unchanged_prefix and unique_shared_word_run(old.words, new.words, old_raw=old.raw, new_raw=new.raw),
+            "draft_growth_changed_words")
 
 
 def disclosed_growth(row_id, saved_rows, fragment, readings, growth):
@@ -1297,6 +1378,52 @@ def overlap_input(text):
     return words, [*starts, len(text)]
 
 
+def short_tail_words_match(earlier, later):
+    if not all(word.isascii() and len(word) <= 128 for word in (*earlier, *later)):
+        return False
+    earlier = [word.lower() for word in earlier]
+    later = [word.lower() for word in later]
+    simple_word = re.compile(r"[a-z]+[.,]?")
+    if not all(simple_word.fullmatch(word) for word in later):
+        return False
+    if earlier == later:
+        return True
+    if len(later) != len(earlier) + 3:
+        return False
+    digits = "one two three four five six seven eight nine".split()
+    for index in range(1, min(5, len(earlier) - 4) + 1):
+        word = earlier[index]
+        if not earlier[index - 1].endswith(".") or not re.fullmatch(r"[1-9]\.5", word):
+            continue
+        if earlier[:index] == later[:index] and earlier[index + 1:] == later[index + 4:]:
+            return later[index:index + 4] == [digits[int(word[0]) - 1], "and", "a", "half"]
+    return False
+
+
+def follows_overlap_negation(text, words, offsets, first):
+    for index in range(first - 1, -1, -1):
+        if text[offsets[index]:offsets[index + 1]].rstrip().endswith((".", "?", "!")):
+            return False
+        word = words[index]
+        if word in {"no", "not", "never", "neither", "nor", "without", "cannot"} or word.endswith(("n't", "n’t")):
+            return True
+    return False
+
+
+def verify_short_tail_windows(saved, earlier_range, shared_start, count):
+    final = saved.windows[-1]
+    require(final.raw is not None and final.end is not None and final.grant >= 0
+            and shared_start <= final.start < final.end <= earlier_range[1], "review_proof_windows")
+    available = len(overlap_input(final.raw)[0])
+    require(available > 0, "review_proof_windows")
+    if len(saved.windows) >= 2:
+        prior = saved.windows[-2]
+        if (prior.raw is not None and prior.end is not None and prior.grant == final.grant
+                and earlier_range[0] <= prior.start < prior.end <= final.start and shared_start < prior.end):
+            available += len(overlap_input(prior.raw)[0])
+    require(count <= available, "review_proof_windows")
+
+
 def review_evidence(line, stage, sequence, expected, original_rows, view, known_sources, draft_saved):
     evidence = fields(wire(line.removeprefix(REVIEW_EVIDENCE)), {"sequence", "stage", "rows", "candidates", "tails"})
     require(evidence["sequence"] == sequence, "review_sequence")
@@ -1329,7 +1456,8 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
     expected_rows = set()
     draft_candidates = []
     for candidate in evidence["candidates"]:
-        fields(candidate, {"earlierRowID", "laterRowID", "earlierStart", "wordCount"}, {"laterFinalSpelling"})
+        fields(candidate, {"earlierRowID", "laterRowID", "earlierStart", "wordCount"},
+               {"laterFinalSpelling", "laterWordCount"})
         earlier, later = (integer(candidate[key], least=1) for key in ("earlierRowID", "laterRowID"))
         first = integer(candidate["earlierStart"], most=94)
         count = integer(candidate["wordCount"], least=2, most=24)
@@ -1339,12 +1467,39 @@ def review_evidence(line, stage, sequence, expected, original_rows, view, known_
         expected_rows.update((earlier, later))
         a_start, a_end = original[bound[earlier][0]]
         b_start, b_end = original[bound[later][0]]
+        short_tail = "laterWordCount" in candidate
         require(a_start < b_start < a_end < b_end and a_end - b_start == 5 * RATE
-                and all(14 * RATE <= end - start <= 16 * RATE for start, end in ((a_start, a_end), (b_start, b_end))),
-                "review_proof_samples")
-        early_words, _ = overlap_input(bound[earlier][1])
-        late_words, late_offsets = overlap_input(bound[later][1])
+                and 14 * RATE <= a_end - a_start <= 16 * RATE, "review_proof_samples")
+        duration = b_end - b_start
+        require((stage in ("processed", "reviewed") and 5 * RATE < duration < 14 * RATE) if short_tail
+                else 14 * RATE <= duration <= 16 * RATE, "review_proof_samples")
+        earlier_text, later_text = bound[earlier][1], bound[later][1]
+        early_words, early_offsets = overlap_input(earlier_text)
+        late_words, late_offsets = overlap_input(later_text)
         shared = early_words[first:first + count]
+        if short_tail:
+            later_count = integer(candidate["laterWordCount"], least=4, most=24)
+            require(count >= 4 and first + count == len(early_words) <= 96 and len(late_words) == later_count
+                    and len(set(shared)) >= 2 and "laterFinalSpelling" not in candidate, "review_proof_words")
+            # Start after the preceding word so standalone signs remain part of
+            # the literal comparison even if the search tokens discarded them.
+            start = re.compile(r"\S+").match(earlier_text, early_offsets[first - 1]).end() if first else 0
+            literal_earlier = earlier_text[start:].split()
+            literal_later = later_text.split()
+            require(len(literal_earlier) == count and len(literal_later) == later_count
+                    and short_tail_words_match(literal_earlier, literal_later), "review_proof_words")
+            require(occurrences(early_words, shared) == 1
+                    and (shared == late_words or occurrences(early_words, late_words) == 0)
+                    and not follows_overlap_negation(earlier_text, early_words, early_offsets, first), "review_proof_words")
+            earlier_original, later_original = bound[earlier][0], bound[later][0]
+            saved = draft_saved.get(earlier_original) if draft_saved is not None else None
+            require(known_sources[earlier][1] == known_sources[later][1] == 1 and earlier == earlier_original
+                    and saved is not None and saved.pcm_excerpt_eligible and saved.text.strip() == earlier_text
+                    and saved.file_range == (a_start, a_end) and saved.windows
+                    and later_original in draft_saved, "review_proof_source")
+            verify_short_tail_windows(saved, (a_start, a_end), b_start, count)
+            pairs.append((earlier, later, late_offsets[later_count]))
+            continue
         require(len(shared) == count and first + count <= 96 and len(late_words) >= count
                 and len(set(shared)) >= 2, "review_proof_words")
         alternate = candidate.get("laterFinalSpelling")

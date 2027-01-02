@@ -477,6 +477,95 @@ final class ConversationReadingTests: XCTestCase {
         }
     }
 
+    func testLinkedFourWordOpeningKeepsTheFullDraftAcrossPagingAndRefresh() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let earlierLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let laterLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: earlierLink.lastInputID)
+        let lead = "It happened inside."
+        let tail = "Switch calls the rainbow."
+        let opening = "which caused the rainbow. She had to learn a new discipline."
+        let earlier = try window(601, at: 0, text: lead + " " + tail,
+            excerpts: [70_000..<124_000, 216_320..<240_000], grant: grant,
+            lengths: [lead.utf8.count, tail.utf8.count], link: earlierLink)
+        func newer(_ text: String = opening, id: Int64 = 602, link: ConversationExcerptLink?) throws -> Window {
+            try window(id, at: 160_080, text: text, excerpts: [216_320..<290_800], grant: grant,
+                lengths: [text.utf8.count], link: link)
+        }
+        let later = try newer(link: laterLink)
+        let head = readWindows([later])
+        let laterID = try XCTUnwrap(head.rows(live: []).only?.id)
+        let paged = readWindows([later, earlier], previous: head)
+        let oldID = try XCTUnwrap(paged.rows(live: []).last?.id)
+        for reading in [paged, readWindows([later, earlier], previous: paged)] {
+            let rows = reading.rows(live: [])
+            XCTAssertEqual(rows.map(\.id), [laterID, oldID])
+            XCTAssertEqual(rows.map(\.text), [opening, lead])
+            XCTAssertEqual(rows.compactMap { $0.actionItem?.recording }, [later.row, earlier.row])
+            XCTAssertEqual(rows.last?.earlierDraftReadings, [tail])
+            XCTAssertEqual(rows.last?.earlierDraftFragment, tail)
+            XCTAssertEqual(rows.last?.originalRecordingWording, earlier.row.text)
+        }
+        let removed = try XCTUnwrap(readWindows([earlier], previous: paged).rows(live: []).only)
+        XCTAssertEqual(removed.id, oldID)
+        XCTAssertEqual(removed.text, earlier.row.text)
+        XCTAssertNil(removed.earlierDraftFragment)
+
+        let unlinked = try newer(link: nil)
+        let unlinkedRows = readWindows([unlinked, earlier], previous: paged).rows(live: [])
+        XCTAssertEqual(unlinkedRows.map(\.text), [unlinked.row.text, earlier.row.text])
+        XCTAssertNil(unlinkedRows.last?.earlierDraftFragment)
+        let duplicate = try newer(id: 603, link: laterLink)
+        let ambiguous = readWindows([duplicate, later, earlier], previous: paged).rows(live: [])
+        XCTAssertEqual(ambiguous.map(\.text), [duplicate.row.text, later.row.text, earlier.row.text])
+        XCTAssertTrue(ambiguous.allSatisfy { $0.earlierDraftFragment == nil })
+    }
+
+    func testLinkedFourWordOpeningRejectsProtectedOrAmbiguousChanges() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let earlierLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let laterLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: earlierLink.lastInputID)
+        let lead = "It happened inside."
+        for (old, new, accepted) in [
+            ("Weather altered the signal.", "whether alters the signal. She waited outside.", true),
+            ("Weather altered the signal.", "whether alters the signal? She waited outside.", false),
+            ("Weather altered the signal.", "whether alters the signal along the way.", false),
+            ("Weather altered the signal.", "whether alters the signal. She also heard the signal.", false),
+            ("Weather altered the signal.", "whether alters the signal. Yes.", false),
+            ("Weather altered the bell.", "whether alters the bell. She waited outside.", false),
+            ("Weather altered the signal.", "People heard the signal. She waited outside.", false),
+            ("Weather would the signal.", "whether wound the signal. She waited outside.", false),
+            ("Weather right the signal.", "whether rights the signal. She waited outside.", false),
+            ("Weather leftward the signal.", "whether leftwards the signal. She waited outside.", false),
+            ("Weather stops the signal.", "whether steps the signal. She waited outside.", false),
+            ("Weather\u{1C}altered the signal.", "whether alters the signal. She waited outside.", false),
+            ("Weather north the signal.", "whether norths the signal. She waited outside.", false),
+            ("Weather northeast the signal.", "whether northwest the signal. She waited outside.", false),
+            ("Weather pound the signal.", "whether pounds the signal. She waited outside.", false),
+            ("Weather Sarah the signal.", "whether Sara the signal. She waited outside.", false),
+            ("Weather +pole the signal.", "whether poles the signal. She waited outside.", false),
+            ("Weather never the signal.", "whether newer the signal. She waited outside.", false),
+            ("Weather four the signal.", "whether flour the signal. She waited outside.", false),
+            ("Weather altered the signal.", "whether alters the signal.", false),
+            ("Weather altered the signal.", "whether alters the signal. She heard the signal?", false),
+            ("Marian altered the signal.", "Marion alters the signal. She waited outside.", false),
+            ("Weather 4pole the signal.", "whether poles the signal. She waited outside.", false)
+        ] {
+            let earlier = try window(601, at: 0, text: lead + " " + old,
+                excerpts: [70_000..<124_000, 216_320..<240_000], grant: grant,
+                lengths: [lead.utf8.count, old.utf8.count], link: earlierLink)
+            let later = try window(602, at: 160_080, text: new, excerpts: [216_320..<290_800], grant: grant,
+                lengths: [new.utf8.count], link: laterLink)
+            let rows = readWindows([later, earlier]).rows(live: [])
+            if accepted {
+                XCTAssertEqual(rows.map(\.text), [new, lead])
+                XCTAssertEqual(rows.last?.earlierDraftReadings, [old])
+            } else {
+                XCTAssertEqual(rows.map(\.text), [new, earlier.row.text], new)
+                XCTAssertNil(rows.last?.earlierDraftFragment, new)
+            }
+        }
+    }
+
     func testIdenticalSpeakerCanKeepAGrowingDraftAttachedToBothOriginals() throws {
         let lane = NativeMutationFence()
         let link = UUID()
@@ -963,6 +1052,83 @@ final class ConversationReadingTests: XCTestCase {
             XCTAssertEqual(rows.last?.actionItem?.recording, earlier.row)
         }
         XCTAssertEqual(readWindows([later, earlier], previous: page).rows(live: []).first?.id, laterID)
+    }
+
+    func testShortUntimedFirstPassReadsOnceOnlyAfterTheOverlappingAudioIsVerified() throws {
+        let earlier = try shortTailDraft()
+        let later = try shortTailSentence()
+        let originals = [later, earlier]
+        XCTAssertTrue(later.anchor.recognisedRanges.isEmpty)
+        XCTAssertEqual(later.anchor.sentencePosition, .only)
+        XCTAssertEqual(later.row.transcriptionPass, 1)
+        XCTAssertEqual(later.row.batchAudioPath, later.row.audioPath)
+
+        let pending = readWindows(originals)
+        XCTAssertEqual(pending.rows(live: []).map(\.text), originals.map(\.row.text))
+        let candidate = try XCTUnwrap(pending.overlapCandidates.only)
+        XCTAssertEqual(candidate.earlierRowID, earlier.row.id)
+        XCTAssertEqual(candidate.laterRowID, later.row.id)
+        XCTAssertEqual(candidate.samples, 160_320..<240_320)
+        XCTAssertEqual(candidate.verificationWindow, 160_320..<240_320)
+        XCTAssertEqual(candidate.earlierWords, 7..<13)
+        XCTAssertEqual(candidate.laterWords, 0..<9)
+        XCTAssertNil(ConversationOverlapProof(candidate: candidate, recognisedSamples: 188_800..<233_600,
+            checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
+        XCTAssertNil(ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+            checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: 240_320..<250_000))
+
+        let checked = try proof(candidate)
+        for previous in [nil, pending] {
+            let verified = readWindows(originals, previous: previous, proofs: [checked])
+            let reading = try XCTUnwrap(verified.rows(live: []).only)
+            XCTAssertEqual(reading.text, earlier.row.text)
+            XCTAssertEqual(reading.actionItem?.recording, earlier.row)
+            let alternate = try XCTUnwrap(reading.alternatives.only)
+            XCTAssertEqual(alternate.passage.text, later.row.text)
+            XCTAssertEqual(alternate.passage.actionItem?.recording, later.row)
+
+            let revoked = readWindows(originals, previous: verified)
+            XCTAssertEqual(revoked.rows(live: []).map(\.text), originals.map(\.row.text))
+            let replaced = [try shortTailSentence(id: 629, path: later.row.audioPath), earlier]
+            let stale = readWindows(replaced, previous: verified, proofs: [checked])
+            XCTAssertEqual(stale.rows(live: []).map(\.text), replaced.map(\.row.text))
+        }
+    }
+
+    func testShortUntimedFirstPassKeepsBothRowsWhenTheReadingOrCaptureEvidenceDiffers() throws {
+        let earlier = try shortTailDraft()
+        let later = try shortTailSentence()
+        let cases: [(String, Window, Window)] = [
+            ("changed quantity", earlier, try shortTailSentence("estimate. Two and a quarter million units are due.")),
+            ("signed amount", try shortTailDraft(amount: "-2.5"), later),
+            ("extra words", earlier, try shortTailSentence("estimate. Two and a half million units are due tomorrow.")),
+            ("repeated phrase", try shortTailDraft(opening: "Estimate. 2.5 million units are due."), later),
+            ("different generation", earlier, try shortTailSentence(generation: UUID())),
+            ("overlap shifted one sample", earlier, try shortTailSentence(start: 160_321)),
+            ("ungranted decoder evidence", try shortTailDraft(proven: false), later),
+            ("no decoder evidence for the first word", try shortTailDraft(middleEnd: 160_320), later)
+        ]
+        for (label, draft, sentence) in cases {
+            let originals = [sentence, draft]
+            let reader = readWindows(originals)
+            XCTAssertTrue(reader.overlapCandidates.isEmpty, label)
+            XCTAssertEqual(reader.rows(live: []).map(\.text), originals.map(\.row.text), label)
+        }
+    }
+
+    private func shortTailDraft(opening: String = "View the summary.", amount: String = "2.5",
+                                proven: Bool = true, middleEnd: Int64 = 176_000) throws -> Window {
+        let fragments = [opening, "We have the project estimate.", "\(amount) million units are due."]
+        let grant = proven ? ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil) : nil
+        return try window(627, at: 0, text: fragments.joined(separator: " "),
+            excerpts: [37_120..<111_600, 111_600..<middleEnd, 188_800..<233_600],
+            grant: grant, lengths: fragments.map { $0.utf8.count }, sampleCount: 240_320)
+    }
+
+    private func shortTailSentence(_ text: String = "estimate. Two and a half million units are due.",
+                                   id: Int64 = 628, start: Int64 = 160_320, path: String? = nil,
+                                   generation: UUID? = nil) throws -> Window {
+        try window(id, at: start, text: text, sampleCount: 118_615, path: path, generation: generation)
     }
 
     func testCorrectedLiveExcerptUsesItsDecoderWindowForAdjacentAudioComparison() throws {
@@ -1531,8 +1697,9 @@ final class ConversationReadingTests: XCTestCase {
                         path: String? = nil, audioVariant: String = "raw", sessionID: String? = nil,
                         savedEnvelope: Range<Int64>? = nil,
                         sentencePosition: ConversationAudioAnchor.SentencePosition? = nil,
-                        spellingRevision: Bool = false, link: ConversationExcerptLink? = nil) throws -> Window {
-        let clip = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration, continuityID: continuity ?? source.continuityID,
+                        spellingRevision: Bool = false, link: ConversationExcerptLink? = nil,
+                        generation: UUID? = nil) throws -> Window {
+        let clip = LiveAudioSampleIdentity(recordingGeneration: generation ?? source.recordingGeneration, continuityID: continuity ?? source.continuityID,
             startSample: start, sampleCount: sampleCount, sampleRate: source.sampleRate,
             approximateOrigin: source.approximateOrigin.addingTimeInterval(clockShift))
         let recorded = timed ?? start..<(start + clip.sampleCount)

@@ -79,7 +79,7 @@ actor ConversationOverlapVerifier {
                   current.earlierFile == candidate.earlierFile, current.laterFile == candidate.laterFile,
                   current.earlierTextSHA256 == candidate.earlierTextSHA256, current.laterTextSHA256 == candidate.laterTextSHA256,
                   current.samples == candidate.samples, current.verificationWindow == candidate.verificationWindow,
-                  current.words == candidate.words,
+                  current.words == candidate.words, current.shortReading == candidate.shortReading,
                   current.laterFinalSpelling == candidate.laterFinalSpelling,
                   current.earlierWords == candidate.earlierWords, current.laterWords == candidate.laterWords,
                   earlierMedia == evidence.earlierMedia, laterMedia == evidence.laterMedia,
@@ -263,7 +263,12 @@ actor ConversationOverlapVerifier {
         let textSHA = earlier ? candidate.earlierTextSHA256 : candidate.laterTextSHA256
         let interval = earlier ? candidate.earlierWords : candidate.laterWords
         let text = ConversationOverlapCandidate.normalisedWords(row.text)
-        var expected = candidate.words
+        var expected = earlier ? candidate.words : (candidate.shortReading ?? candidate.words)
+        if candidate.shortReading != nil {
+            guard row.transcriptionPass == 1, interval.upperBound == text.count,
+                  candidate.matchesShortReading(row.text, earlier: earlier),
+                  earlier ? row.batchAudioPath == nil : row.batchAudioPath == path else { return nil }
+        }
         if !earlier, let ending = candidate.laterFinalSpelling {
             expected[expected.count - 1] = ending
         }
@@ -282,7 +287,8 @@ actor ConversationOverlapVerifier {
 
     private static func hasRecordingWindows(_ candidate: ConversationOverlapCandidate) -> Bool {
         let bounds: ClosedRange<Int64> = (14 * 16_000)...(16 * 16_000)
-        return bounds.contains(candidate.earlierFile.sampleCount) && bounds.contains(candidate.laterFile.sampleCount)
+        return bounds.contains(candidate.earlierFile.sampleCount) &&
+            (bounds.contains(candidate.laterFile.sampleCount) || candidate.shortReading != nil)
     }
 
     static func trustedLanguage(earlier: AudioTranscription, later: AudioTranscription) -> String? {
@@ -361,6 +367,10 @@ actor ConversationOverlapVerifier {
         let interval = candidate.verificationWindow ?? candidate.samples
         let shared = [slice(earlier, candidate.earlierFile, interval),
                       slice(later, candidate.laterFile, interval)]
+        if let target = candidate.shortReading {
+            return try await verifyShortReading(candidate, target: target, earlier: earlier, later: later,
+                                                shared: shared, recognise: recognise)
+        }
         var sharedConfirmed = false
         var located: [Range<Int64>]?
         for pcm in shared where hasVoiceEnergy(pcm) {
@@ -417,6 +427,55 @@ actor ConversationOverlapVerifier {
             guard recognised.count <= 128, !repeats(candidate.words, in: recognised) else { return nil }
             // An audible exclusive interval that yielded no interpretable reading is uncertain.
             if recognised.isEmpty, hasVoiceEnergy(pcm) { return nil }
+        }
+        try BackgroundProcessingContext.checkCancellation()
+        return .init(candidate: candidate, recognisedSamples: candidate.samples,
+                     checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+    }
+
+    /// A sole untimed reading on a short recording can only become a
+    /// playback alternative. Check all of its words, not just a matching end.
+    private static func verifyShortReading(_ candidate: ConversationOverlapCandidate, target: [String],
+                                           earlier: Data, later: Data, shared: [Data],
+                                           recognise: @Sendable (Data) async throws -> ConversationSegmentRecognition)
+        async throws -> ConversationOverlapProof? {
+        func check(_ reading: ConversationSegmentRecognition) -> Bool {
+            guard reading.hasConfidentSpeech, reading.text.utf8.count <= 2048 else { return false }
+            let fields = reading.text.split(whereSeparator: \.isWhitespace)
+            return fields.count == target.count && zip(fields, target).allSatisfy { raw, word in
+                let token = raw.last == "." || raw.last == "," ? raw.dropLast() : raw
+                return token.lowercased() == word
+            }
+        }
+        // A complete transcript and plausible timestamps cannot rule out
+        // an unrecognised second utterance. Inspect every additional decoded
+        // sample first. Even one nonzero sample keeps both readings visible.
+        guard later.count > shared[1].count,
+              later.dropFirst(shared[1].count).allSatisfy({ $0 == 0 }),
+              hasVoiceEnergy(shared[0]), hasVoiceEnergy(shared[1]) else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        guard check(try await recognise(shared[1])) else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        let first = try await recognise(earlier)
+        guard first.text.utf8.count <= 4096,
+              ConversationOverlapCandidate.normalisedWords(first.text).suffix(target.count).elementsEqual(target),
+              let placed = locate(target, in: first, origin: candidate.earlierFile.startSample,
+                                  count: candidate.earlierFile.sampleCount),
+              placed.allSatisfy({ candidate.samples.lowerBound <= $0.lowerBound && $0.upperBound <= candidate.samples.upperBound })
+        else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        let last = try await recognise(later)
+        guard check(last) else { return nil }
+        if let confirmed = locate(target, in: last, origin: candidate.laterFile.startSample,
+                                  count: candidate.laterFile.sampleCount) {
+            guard zip(placed, confirmed).allSatisfy({ $0.overlaps($1) }),
+                  confirmed.allSatisfy({ $0.upperBound <= candidate.samples.upperBound }) else { return nil }
+        } else {
+            // A clipped onset can leave the short decode with missing times.
+            // A byte-identical overlap followed exclusively by digital zero
+            // contributes no other audio. Never infer this from an energy
+            // threshold or use it to retire any media or stored words.
+            guard last.words.count < target.count, shared[0] == shared[1] else { return nil }
         }
         try BackgroundProcessingContext.checkCancellation()
         return .init(candidate: candidate, recognisedSamples: candidate.samples,
