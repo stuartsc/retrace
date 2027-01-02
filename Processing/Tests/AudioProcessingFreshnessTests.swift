@@ -1551,6 +1551,88 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [failing])
     }
 
+    func testExpiredVerifiedMediaExclusionCannotTakeTheHealthyPacedTurn() async throws {
+        let now = Date()
+        let start = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970) - 600)
+        let pcm = try XCTUnwrap(fixturePCM)
+        let frames = Int64(pcm.count / MemoryLayout<Int16>.size)
+        let saved = try await AudioSegmentWriter(storageRoot: root).writeRecording(audioData: pcm,
+            sampleRate: 16_000, channels: 1, timestamp: start, source: .microphone,
+            requiresAACRegistration: true, makeIntent: nil)
+        let fileURL = root.appendingPathComponent(saved.filePath)
+        let original = try Data(contentsOf: fileURL)
+        let decoded = try AudioFileDecoder.decodeOriginalAAC(original, expectedFrames: frames)
+        var substitute = original
+        XCTAssertEqual(substitute.subdata(in: 4..<8), Data("ftyp".utf8))
+        substitute[15] ^= 1 // A same-size AAC with the same PCM and a different digest.
+        XCTAssertEqual(try AudioFileDecoder.decodeOriginalAAC(substitute, expectedFrames: frames).data, decoded.data)
+        let damaged = try await queries.insertRawBatch(startTime: start, endTime: start.addingTimeInterval(decoded.duration),
+            source: .microphone, audioPath: saved.filePath, audioSize: saved.fileSize)
+        let healthy = try await seed(at: start.addingTimeInterval(-60))
+        let store = try XCTUnwrap(database)
+        let samples = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: frames, sampleRate: 16_000, approximateOrigin: start)
+        let manifest = AudioMediaManifest(nativeStoreID: try await store.activityStoreID(), relativePath: saved.filePath,
+            sha256: SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined(),
+            frameCount: frames, sourceRanges: [.init(source: samples, batchStartSample: 0)])
+        let fence = NativeMutationFence()
+        let reader = WindowedExcerptQualityReader(privacyPermit: { fence }, registeredOriginal: {
+            $0 == manifest.relativePath
+        }) { row in
+            XCTAssertEqual(row.id, damaged)
+            try await store.requireAudioPrivacyAccess(to: manifest)
+            return (manifest, try Data(contentsOf: fileURL))
+        }
+        try FileManager.default.removeItem(at: fileURL)
+
+        let service = FreshnessTestTranscriber()
+        let governor = FreshnessTestGovernor()
+        let run = self.start(service: service, governor: governor, qualityReader: reader)
+        addTeardownBlock {
+            await run.manager.stopProcessing()
+            run.continuation.finish()
+            await run.task.value
+        }
+        let requested = await eventually { await governor.requestedKinds == [.recentTranscription] }
+        XCTAssertTrue(requested)
+        await governor.grantOne()
+        let healthyTurn = await eventually { await governor.requestedKinds == [.recentTranscription, .recentTranscription] }
+        XCTAssertTrue(healthyTurn, "A missing original yields its next turn to another recording")
+        let callsAfterMissing = await service.callCount
+        XCTAssertEqual(callsAfterMissing, 0)
+        let pendingAfterMissing = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(Set(pendingAfterMissing.map(\.id)), [damaged, healthy])
+
+        try substitute.write(to: fileURL, options: .atomic)
+        try await Task.sleep(for: .seconds(5), clock: .continuous)
+        await governor.grantOne()
+        let releasedHealthy = await eventually { await governor.releaseCount == 2 }
+        XCTAssertTrue(releasedHealthy)
+        let callsAfterHealthy = await service.callCount
+        XCTAssertEqual(callsAfterHealthy, 1, "The expired exclusion cannot divert the healthy recording's permit")
+        let pendingAfterHealthy = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertEqual(pendingAfterHealthy.map(\.id), [damaged])
+
+        await governor.grantOne()
+        let rejectedSubstitute = await eventually { await governor.releaseCount == 3 }
+        XCTAssertTrue(rejectedSubstitute)
+        let callsAfterSubstitute = await service.callCount
+        XCTAssertEqual(callsAfterSubstitute, 1, "Same-size replacement audio cannot reach inference")
+        let retained = try await queries.getRetainedFirstPassEntry(id: damaged)
+        XCTAssertEqual(retained?.transcriptStatus, "pending")
+        XCTAssertEqual(retained?.text, "")
+
+        try original.write(to: fileURL, options: .atomic)
+        await governor.grantOne()
+        let retried = await eventually(timeout: .seconds(13)) { await governor.releaseCount == 4 }
+        XCTAssertTrue(retried, "The exact original gets another bounded retry")
+        let callsAfterRestore = await service.callCount
+        XCTAssertEqual(callsAfterRestore, 2)
+        let pendingAfterRestore = try await queries.getUntranscribedBatches(limit: 10)
+        XCTAssertTrue(pendingAfterRestore.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+    }
+
     func testDeletionDuringSelectedInferenceCannotRestoreRecentAudio() async throws {
         let now = Date()
         let old = try await seed(at: now.addingTimeInterval(-48 * 3_600))
@@ -1770,7 +1852,8 @@ final class AudioProcessingFreshnessTests: XCTestCase {
 
     private func start(service: FreshnessTestTranscriber, governor: FreshnessTestGovernor,
                        repairOwner: AudioProcessingManager.DeferredRepairOwner? = nil,
-                       automaticQueueReader: (any PendingAudioQueueReading)? = nil) -> FreshnessTestRun {
+                       automaticQueueReader: (any PendingAudioQueueReading)? = nil,
+                       qualityReader: WindowedExcerptQualityReader? = nil) -> FreshnessTestRun {
         let manager = AudioProcessingManager(transcriptionService: service, transcriptionQueries: queries,
             audioWriter: AudioSegmentWriter(storageRoot: root), governor: governor,
             config: .init(minimumConfidence: 0, maxQueuedLiveTranscriptionBatches: 1),
@@ -1778,6 +1861,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream()
         let task = Task {
             if let repairOwner { await manager.setDeferredRepairOwner(repairOwner) }
+            if let qualityReader { await manager.setWindowedQualityReader(qualityReader) }
             await manager.startProcessing(audioStream: stream)
         }
         return FreshnessTestRun(manager: manager, task: task, continuation: continuation)

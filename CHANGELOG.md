@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep the next healthy recording moving while a missing or changed file awaits a retry, even if macOS delays processing. Repeatedly unavailable recordings wait progressively longer, up to two minutes. Restoring the exact original lets processing resume.
+
 - In Timeline, choose **Transcribe** on a waiting recording at the playhead. Cancel it without affecting recording. Changing the selected moment or closing Timeline cancels the request. If saved words still need another pass, Timeline says so.
 
 - Check registered audio before recognition and again when saving text. If a recording changes or restarts before registration finishes, keep it waiting for its own audio. Preserve valid recordings through clock changes.

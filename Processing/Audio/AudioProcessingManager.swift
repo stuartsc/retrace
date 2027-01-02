@@ -459,7 +459,14 @@ public actor AudioProcessingManager {
     private var lastRepairWasRecent = false
     /// In-memory only: repair row id -> failure count and next eligible time. Bounded.
     private var repairFailures: [Int64: (attempts: Int, retryAt: Date)] = [:]
-    private var unreadableUntil: [Int64: ContinuousClock.Instant] = [:]
+    private struct MediaRetry {
+        let deadline: ContinuousClock.Instant
+        let verificationFailures: Int
+    }
+    private var mediaRetries: [Int64: MediaRetry] = [:]
+    private static let verifiedMediaRetryDelays: [Duration] = [
+        .seconds(5), .seconds(10), .seconds(20), .seconds(40), .seconds(80), .seconds(120),
+    ]
     private var activePendingRowID: Int64?
     private var activeRepairRowID: Int64?
     private static let repairFailureBackoff: TimeInterval = 600
@@ -598,24 +605,31 @@ public actor AudioProcessingManager {
     }
 
     private func isRepairInBackoff(_ id: Int64, now: Date = Date()) -> Bool {
-        if let deadline = unreadableUntil[id], deadline > .now { return true }
+        if let retry = mediaRetries[id], retry.deadline > .now { return true }
         guard let failure = repairFailures[id] else { return false }
         return failure.retryAt > now
     }
 
-    private func deferAudioRetry(_ id: Int64, delay: Duration) {
-        let now = ContinuousClock.now
-        unreadableUntil = unreadableUntil.filter { $0.value > now }
-        if unreadableUntil[id] == nil, unreadableUntil.count >= Self.repairFailureTableLimit,
-           let first = unreadableUntil.min(by: { $0.value < $1.value })?.key {
-            unreadableUntil[first] = nil
+    private func deferAudioRetry(_ id: Int64, delay: Duration, verificationFailures: Int = 0) {
+        // Keep expired failure counts until success or eviction so recurring
+        // failures progressively yield more turns to other recordings.
+        if mediaRetries[id] == nil, mediaRetries.count >= Self.repairFailureTableLimit,
+           let first = mediaRetries.min(by: { $0.value.deadline < $1.value.deadline })?.key {
+            mediaRetries[first] = nil
         }
-        unreadableUntil[id] = now.advanced(by: delay)
+        mediaRetries[id] = MediaRetry(deadline: .now.advanced(by: delay), verificationFailures: verificationFailures)
     }
 
-    private func deferredMediaIDs() -> [Int64] {
+    private func deferVerifiedMediaRetry(_ id: Int64) {
+        let delays = Self.verifiedMediaRetryDelays
+        let previous = min(mediaRetries[id]?.verificationFailures ?? 0, delays.count - 1)
+        deferAudioRetry(id, delay: delays[previous], verificationFailures: previous + 1)
+    }
+
+    private func deferredMedia() -> (ids: [Int64], nextRetry: ContinuousClock.Instant?) {
         let now = ContinuousClock.now
-        return unreadableUntil.compactMap { $0.value > now ? $0.key : nil }
+        let deferred = mediaRetries.filter { $0.value.deadline > now }
+        return (Array(deferred.keys), deferred.values.map(\.deadline).min())
     }
 
     func noteRepairFailure(_ id: Int64, now: Date = Date()) {
@@ -1393,8 +1407,11 @@ public actor AudioProcessingManager {
             var protectRepair = false
             var protectedRepairAdvancesCursor = false
             var divertedPermit: BackgroundProcessingPermit?
+            // Keep request-time exclusions for this permit, even if their
+            // deadlines pass while admission is paced. The live selection can
+            // still promote fresh speech and validate the chosen row.
+            let (deferred, nextMediaRetry) = deferredMedia()
             do {
-                let deferred = deferredMediaIDs()
                 let currentSpeech = try await queueReader.selectPendingAudio(.fresh(excluding: deferred))
                 if (freshArrivalPending || preferRecent), let currentSpeech {
                     fresh = currentSpeech
@@ -1457,9 +1474,10 @@ public actor AudioProcessingManager {
                         kind = .recentTranscription
                     } else if fresh == nil {
                         if recentScanIncomplete { continue }
-                        if !deferred.isEmpty, try await nextUnownedRepair(queueReader) == nil, !hasMoreRepairCandidates {
+                        if let nextMediaRetry, try await nextUnownedRepair(queueReader) == nil, !hasMoreRepairCandidates {
                             guard generation == pendingGeneration else { continue }
-                            await waitToRetryAudio(for: .seconds(5))
+                            let delay = ContinuousClock.now.duration(to: nextMediaRetry)
+                            if delay > .zero { await waitToRetryAudio(for: delay) }
                             continue
                         }
                     }
@@ -1534,7 +1552,7 @@ public actor AudioProcessingManager {
                         let row: UntranscribedBatch
                         if recentRepair {
                             guard let selected = fresh else { return false }
-                            if !protectRepair, try await queueReader.selectPendingAudio(.fresh(excluding: deferredMediaIDs())) != nil {
+                            if !protectRepair, try await queueReader.selectPendingAudio(.fresh(excluding: deferred)) != nil {
                                 if Self.hasSpokenDraft(selected) { interruptedRepairID = selected.id }
                                 return false
                             }
@@ -1547,7 +1565,6 @@ public actor AudioProcessingManager {
                                   repair.audioSize == selected.audioSize else { return false }
                             row = repair
                         } else if kind.isFirstPass {
-                            let deferred = deferredMediaIDs()
                             let selection: AudioTranscriptionQueries.PendingAudioSelection
                             if let reserved {
                                 selection = .reservedFirstPass(id: reserved.id, excluding: deferred)
@@ -1651,7 +1668,8 @@ public actor AudioProcessingManager {
                             savedBatchURL: writer.storageRoot.appendingPathComponent(row.audioPath),
                             pendingRecord: row)
                         try await processPersistedBatch(pending)
-                        if activeRepairRowID == row.id { repairFailures[row.id] = nil }
+                        if isRepair { repairFailures[row.id] = nil }
+                        mediaRetries[row.id] = nil
                         return false
                     }
                 } onCancel: { permit.cancellation.cancel() }
@@ -1661,7 +1679,7 @@ public actor AudioProcessingManager {
                 if activeRepairRowID == id {
                     noteRepairFailure(id)
                 } else {
-                    deferAudioRetry(id, delay: .seconds(5))
+                    deferVerifiedMediaRetry(id)
                 }
             } catch where readingQueue {
                 retryDelay = Self.queueReadBackoff(error, failures: &queueReadFailures, validating: validatingSelection)
