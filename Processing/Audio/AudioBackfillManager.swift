@@ -52,6 +52,32 @@ public actor AudioBackfillManager {
         await processPendingBatches(maxBatches: 3, recentSpeechAt: now)
     }
 
+    /// A click is permission for this exact recording only. It must never move
+    /// a backlog cursor or fall back to an adjacent time, even after a race.
+    package func processSelectedRecording(_ row: AudioTranscription, storeID: UUID) async -> SelectedTranscriptionResult {
+        guard !isRunning, BackgroundProcessingContext.explicitRequest,
+              BackgroundProcessingContext.permit != nil else { return .busy }
+        isRunning = true
+        defer { isRunning = false }
+        do {
+            try BackgroundProcessingContext.checkCancellation()
+            guard let batch = try await transcriptionQueries.selectedPendingRecording(row, storeID: storeID) else {
+                return .changed
+            }
+            switch await processSingleBatch(batch, profile: .dashboardFirstPass) {
+            case .transcribed(let count): return count > 0 ? .saved : .reviewQueued
+            case .retainedDraft, .queuedRepair: return .reviewQueued
+            case .silence: return .noSpeechDetected
+            case .unreadableVerifiedMedia: return .verificationUnavailable
+            case .failed: return .failed
+            case .deferred:
+                try BackgroundProcessingContext.checkCancellation()
+                return .changed
+            }
+        } catch is CancellationError { return .cancelled }
+        catch { return .failed }
+    }
+
     private func processPendingBatches(maxBatches: Int?, recentSpeechAt: Date?) async -> BackfillResult {
         guard !isRunning else {
             Log.warning("[AudioBackfill] Already running, skipping", category: .processing)

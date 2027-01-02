@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- In Timeline, choose **Transcribe** on a waiting recording at the playhead. Cancel it without affecting recording. Changing the selected moment or closing Timeline cancels the request. If saved words still need another pass, Timeline says so.
+
 - Check registered audio before recognition and again when saving text. If a recording changes or restarts before registration finishes, keep it waiting for its own audio. Preserve valid recordings through clock changes.
 
 - If the database silently skips a transcript sentence or status change, keep the original recording queued for a retry. Report a successful transcription only after every write succeeds.

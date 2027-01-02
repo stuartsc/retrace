@@ -70,7 +70,8 @@ public struct WindowedExcerptQualityReader: Sendable {
     /// An AAC can be registered before any words arrive. A lookup failure is
     /// distinct from a confirmed legacy recording with no registration.
     func shouldVerify(_ batch: UntranscribedBatch) async throws -> Bool {
-        if batch.requiresRegisteredFirstPassMedia || RegisteredAACPath.requiresManifest(batch.audioPath) { return true }
+        if batch.requiresRegisteredFirstPassMedia || batch.selectedPendingRow != nil
+                || RegisteredAACPath.requiresManifest(batch.audioPath) { return true }
         guard AudioRecoveryPath.isRecording(batch.audioPath) || batch.audioPath.hasSuffix(".m4a"),
               let registeredOriginal else { return false }
         try BackgroundProcessingContext.checkCancellation()
@@ -84,7 +85,8 @@ public struct WindowedExcerptQualityReader: Sendable {
                                    using reader: Self?) async throws
         -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia)? {
         do {
-            let required = batch.requiresRegisteredFirstPassMedia || RegisteredAACPath.requiresManifest(batch.audioPath)
+            let required = batch.requiresRegisteredFirstPassMedia || batch.selectedPendingRow != nil
+                || RegisteredAACPath.requiresManifest(batch.audioPath)
             guard try await reader?.shouldVerify(batch) ?? required else { return nil }
             guard let reader, let url else { throw PendingAudioCompletionError.staleRow }
             return try await reader.decode(batch, at: url)
@@ -138,7 +140,7 @@ public struct WindowedExcerptQualityReader: Sendable {
         }
         try BackgroundProcessingContext.checkCancellation()
         let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest, privacyFence: fence,
-            isCurrent: {
+            selectedRecording: batch.selectedPendingRow, isCurrent: {
                 SavedAACVersion(url) == before && AudioRefinementMediaReader.accessIsCurrent(fence)
             })
         guard media.isCurrent() else { throw PendingAudioCompletionError.staleRow }

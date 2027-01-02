@@ -346,9 +346,9 @@ public actor AudioTranscriptionQueries {
         // recogniser grant alone does not prove which recording it belongs to.
         if verifiesRegisteredAAC, RegisteredAACPath.requiresManifest(batch.audioPath),
            verifiedExcerptMedia == nil { return false }
-        if let selected = batch.selectedAACRecording, verifiedExcerptMedia?.selectedRecording != selected { return false }
+        if let selected = batch.selectedPendingRow, verifiedExcerptMedia?.selectedRecording != selected { return false }
         if let media = verifiedExcerptMedia, let row = media.selectedRecording {
-            guard verifiesRegisteredAAC,
+            guard verifiesRegisteredAAC || (excerpt == nil && batch.windowedExcerpt == nil && registeredOriginal),
                   let current = try readSelectedPendingRecording(row, storeID: media.manifest.nativeStoreID),
                   current.id == batch.id, current.audioPath.utf8.elementsEqual(batch.audioPath.utf8),
                   current.source == batch.source, current.startTimeMilliseconds == batch.startTimeMilliseconds,
@@ -2471,20 +2471,35 @@ public actor AudioTranscriptionQueries {
         try withContextReadBudget { try readSelectedPendingRecording(row, storeID: storeID) }
     }
 
-    private func readSelectedPendingRecording(_ row: AudioTranscription, storeID: UUID) throws -> UntranscribedBatch? {
+    /// Presentation hint only. The worker must re-read under the native store
+    /// and privacy checks and compare the complete prior row at publication.
+    package static func isPendingRecordingCandidate(_ row: AudioTranscription) -> Bool {
         guard row.id > 0, row.transcriptionPass == 1, row.transcriptStatus == "pending", row.text.isEmpty,
               row.batchAudioPath == nil, row.sessionID == nil, row.confidence == nil,
               row.audioVariant == "raw", row.detectedLanguage == nil,
               row.qualityFlags == nil || row.qualityFlags == AudioPreparationMetadata.lowEnergyPending,
-              let path = row.audioPath, try RecallSQL.nativeStore(db) == storeID else { return nil }
+              let path = row.audioPath,
+              let start = Int64(exactly: (row.startTime.timeIntervalSince1970 * 1_000).rounded()) else { return false }
+        return isSelectablePendingPath(path, source: row.source, start: start)
+    }
+
+    private static func isSelectablePendingPath(_ path: String, source: AudioSource, start: Int64) -> Bool {
+        if isCanonicalPendingAACPath(path, source: source, start: start) { return true }
+        guard path.hasPrefix("audio/"), AudioRecoveryPath.isRecording(path) else { return false }
+        return (path as NSString).lastPathComponent.hasPrefix("batch_\(start)_\(source.rawValue)_")
+    }
+
+    private func readSelectedPendingRecording(_ row: AudioTranscription, storeID: UUID) throws -> UntranscribedBatch? {
+        guard Self.isPendingRecordingCandidate(row), let path = row.audioPath,
+              try RecallSQL.nativeStore(db) == storeID else { return nil }
         return try localWordingRow(id: row.id) { current, _ in
             guard current.matches(row), let bytes = current.audioSize, bytes > 0,
-                  Self.isCanonicalPendingAACPath(path, source: row.source, start: current.start),
+                  Self.isSelectablePendingPath(path, source: row.source, start: current.start),
                   try localWordingOwnsPath(path, rawID: row.id) else { return nil }
             var batch = UntranscribedBatch(id: row.id, startTime: row.startTime, endTime: row.endTime,
                 source: row.source, audioPath: path, audioSize: bytes, startTimeMilliseconds: current.start,
                 endTimeMilliseconds: current.end)
-            batch.selectedAACRecording = row
+            batch.selectedPendingRow = row
             return batch
         }
     }
@@ -5546,7 +5561,7 @@ public struct UntranscribedBatch: Sendable {
             self.isCurrent = isCurrent
         }
     }
-    fileprivate var selectedAACRecording: AudioTranscription?
+    package fileprivate(set) var selectedPendingRow: AudioTranscription?
     public let id: Int64
     public let startTime: Date
     public let endTime: Date

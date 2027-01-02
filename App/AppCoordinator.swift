@@ -540,6 +540,34 @@ public actor AppCoordinator {
         }
     }
 
+    public nonisolated static func canRequestTranscription(for row: AudioTranscription) -> Bool {
+        AudioTranscriptionQueries.isPendingRecordingCandidate(row)
+    }
+
+    /// The selected recording shares the existing one-at-a-time manual work
+    /// owner, CPU budget, Live pre-emption, shutdown and cancellation deadline.
+    public func transcribeSelectedRecording(_ row: AudioTranscription) async -> SelectedTranscriptionResult {
+        guard Self.canRequestTranscription(for: row) else { return .changed }
+        do {
+            let fence = try audioPresentationFence()
+            guard let reader = await services.audioBackfill else { return .modelUnavailable }
+            guard !(await reader.isCurrentlyRunning) else { return .busy }
+            let store = try await services.database.activityStoreID()
+            try Task.checkCancellation()
+            try fence.withAdmission {}
+            return try await services.manualAudioWork.run(preserveCompletedResultOnCancellation: true,
+                                                          dashboardGovernor: services.backgroundProcessing) { [services] in
+                try BackgroundProcessingContext.checkCancellation()
+                guard await services.audioBackfill === reader else { return .changed }
+                try fence.withAdmission {}
+                return await reader.processSelectedRecording(row, storeID: store)
+            }
+        } catch ManualAudioWorkError.busy { return .busy }
+        catch BackgroundProcessingAdmissionError.queueFull { return .busy }
+        catch is CancellationError { return .cancelled }
+        catch { return .failed }
+    }
+
     private func refreshRecentTranscripts() async -> RefinementRunStatus {
         let now = Date()
         let backfill = await services.audioBackfill?.processRecentSpeechBatches(now: now)

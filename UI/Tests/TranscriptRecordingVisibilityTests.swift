@@ -466,6 +466,247 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         try await database.close()
     }
 
+    func testTranscribeOnlyAcceptsCurrentCoveringRawRowsFromCheckedTimelinePages() async throws {
+        _ = NSApplication.shared
+        let mic = manualTranscriptionRow(1, from: -1, to: 5)
+        let mac = manualTranscriptionRow(2, from: -2, to: 4, source: .system)
+        let endsAtSelection = manualTranscriptionRow(3, from: -6, to: 0)
+        let later = manualTranscriptionRow(4, from: 1, to: 6)
+        let unverified = timelineRow(5, from: -1, to: 4, path: "audio/unknown.m4a")
+        let saved = timelineRow(6, from: -2, to: 5, text: "Already transcribed.")
+        let rows = [mic, mac, endsAtSelection, later, unverified, saved]
+        let events = TranscriptPublicationEvents()
+        var requests: [Int64] = []
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in },
+            loadRecordings: { _ in
+                let publication = events.guardBeforeRead()
+                publication.narrow(recordings: rows, speakers: [])
+                return TranscriptRecordingPage(transcriptions: rows, isTruncated: false, publication: publication)
+            },
+            transcribeRecording: { row in requests.append(row.id); return .failed })
+        defer { controller.hide(); controller.window?.close() }
+        controller.currentTimestampProvider = { self.base }
+        controller.show(transcriptions: rows, timestamp: base)
+        let host = try XCTUnwrap(controller.window?.contentView as? FirstMouseHostingView<TranscriptContentView>)
+        XCTAssertNil(host.rootView.onTranscribe, "A manually supplied page has no checked row actions")
+
+        await controller.open(at: base)
+        let content = host.rootView
+        XCTAssertEqual(Set(content.panelItems.compactMap { content.transcriptionCandidate(for: $0)?.id }), [mic.id, mac.id])
+        let oldAction = try XCTUnwrap(content.onTranscribe)
+        for row in [endsAtSelection, later, unverified, saved] { oldAction(row) }
+        // A same-ID row with other metadata also has no authority.
+        oldAction(manualTranscriptionRow(mic.id, from: -2, to: 5))
+        XCTAssertEqual(content.selectedTranscription?.phase, .idle)
+
+        let refresh = try XCTUnwrap(controller.refreshIfNeeded(now: Date().addingTimeInterval(20)))
+        oldAction(mic)
+        XCTAssertFalse(try XCTUnwrap(content.selectedTranscription).canStart)
+        XCTAssertEqual(content.selectedTranscription?.phase, .idle)
+        await refresh.value
+        oldAction(mic)
+        XCTAssertEqual(content.selectedTranscription?.phase, .idle, "Old page controls are revoked after refresh")
+
+        let latestAction = try XCTUnwrap(host.rootView.onTranscribe)
+        controller.showExactSearchResult(mic)
+        XCTAssertNil(host.rootView.onTranscribe)
+        XCTAssertNil(host.rootView.selectedTranscription)
+        latestAction(mic)
+        XCTAssertEqual(content.selectedTranscription?.phase, .idle)
+        XCTAssertTrue(requests.isEmpty, "Selection, loading and search navigation must not start transcription")
+    }
+
+    func testTranscribeReloadsSavedWordsWithoutReopeningOrRepositioningThePanel() async throws {
+        _ = NSApplication.shared
+        let database = DatabaseManager(databasePath: ":memory:")
+        try await database.initialize()
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+        let authored = manualTranscriptionRow(1, from: -3, to: 5)
+        let pendingID = try await queries.insertRawBatch(startTime: authored.startTime, endTime: authored.endTime,
+            source: authored.source, audioPath: try XCTUnwrap(authored.audioPath), audioSize: 32768)
+        let candidate = try await queries.getRecentPendingBatch(now: base.addingTimeInterval(10))
+        let batch = try XCTUnwrap(candidate)
+        let events = TranscriptPublicationEvents()
+        let hold = TranscriptRecordingReadGate()
+        var presentations = 0
+        var requests: [Int64] = []
+        let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+        let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in presentations += 1 },
+            loadRecordings: { instant in
+                let publication = events.guardBeforeRead()
+                var page = try await TranscriptRecordingLoader.load(queries: queries, at: instant)
+                publication.narrow(recordings: page.transcriptions, speakers: [])
+                page.publication = publication
+                return page
+            },
+            transcribeRecording: { row in
+                requests.append(row.id)
+                await hold.wait()
+                do {
+                    let committed = try await queries.completePendingRawBatch(batch, with: [(
+                        sessionID: nil, text: "The cedar room is open.", startTime: batch.startTime, endTime: batch.endTime,
+                        source: batch.source, confidence: 0.9, words: [], audioPath: batch.audioPath,
+                        transcriptionPass: 1, batchAudioPath: batch.audioPath, transcriptStatus: "transcribed",
+                        detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil
+                    )])
+                    guard committed else { return .changed }
+                    events.send(.source(.all))
+                    return .saved
+                } catch {
+                    return .failed
+                }
+            })
+        defer { controller.hide(); controller.window?.close() }
+        controller.currentTimestampProvider = { self.base }
+        await controller.open(at: base)
+        let panel = try XCTUnwrap(controller.window)
+        let host = try XCTUnwrap(panel.contentView as? FirstMouseHostingView<TranscriptContentView>)
+        let scrollRequest = try XCTUnwrap(host.rootView.timelineScrollRequest)
+        let row = try XCTUnwrap(host.rootView.transcriptions.first)
+        XCTAssertEqual(row.id, pendingID)
+        XCTAssertTrue(requests.isEmpty, "Opening must only read the existing recordings")
+        let action = try XCTUnwrap(host.rootView.onTranscribe)
+        let status = try XCTUnwrap(host.rootView.selectedTranscription)
+        XCTAssertTrue(status.canStart)
+        action(row)
+        action(row)
+        XCTAssertEqual(status.phase, .transcribing(.microphone))
+        XCTAssertFalse(status.canStart)
+        await hold.open()
+
+        try await waitUntil { status.phase == .finished(.saved) && host.rootView.transcriptions.first?.text == "The cedar room is open." }
+        XCTAssertEqual(requests, [pendingID])
+        XCTAssertTrue(controller.window === panel)
+        XCTAssertEqual(host.rootView.timelineScrollRequest, scrollRequest)
+        XCTAssertEqual(presentations, 1)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertNil(playback.player)
+        XCTAssertTrue(host.rootView.panelItems.allSatisfy { host.rootView.transcriptionCandidate(for: $0) == nil })
+        controller.hide()
+        try await database.close()
+    }
+
+    func testHeldTranscriptionCancelsAndCannotPublishIntoADifferentPanelContext() async throws {
+        _ = NSApplication.shared
+        enum Route: CaseIterable {
+            case cancel, scrub, replaceFrame, replaceFrameAtSameTime, exactEvidence, hideTimeline, hide, privacy, close
+        }
+        let row = manualTranscriptionRow(1, from: -1, to: 5)
+        for route in Route.allCases {
+            let entered = expectation(description: "Transcription started before \(route)")
+            let completed = expectation(description: "Transcription joined after \(route)")
+            let hold = TranscriptRecordingReadGate()
+            let reads = TranscriptRecordingReadGate()
+            await reads.open()
+            let events = TranscriptPublicationEvents()
+            var observedCancellation = false
+            var presentations = 0
+            let playback = TranscriptAudioPlayback(resolve: { _ in throw TranscriptAudioError.unavailable }, isMuted: true)
+            let timeline = SimpleTimelineViewModel(coordinator: AppCoordinator(),
+                evidenceClient: .live(service: { throw CancellationError() }),
+                transientDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+            timeline.frames = (0..<2).map { index in
+                let frame = FrameReference(id: .init(value: Int64(index + 1)),
+                    timestamp: base.addingTimeInterval(Double(index * 10)), segmentID: .init(value: 1),
+                    frameIndexInSegment: index,
+                    metadata: .init(appBundleID: "com.test.timeline", appName: "Authored", windowName: nil))
+                return TimelineFrame(frame: frame, videoInfo: nil, processingStatus: 0)
+            }
+            let controller = TranscriptWindowController(playback: playback, presentWindow: { _ in presentations += 1 },
+                loadRecordings: { _ in
+                    await reads.wait()
+                    let publication = events.guardBeforeRead()
+                    publication.narrow(recordings: [row], speakers: [])
+                    return TranscriptRecordingPage(transcriptions: [row], isTruncated: false, publication: publication)
+                },
+                transcribeRecording: { _ in
+                    entered.fulfill()
+                    await hold.wait()
+                    observedCancellation = Task.isCancelled
+                    completed.fulfill()
+                    // A late backend completion tries to publish success after the context is revoked.
+                    return route == .cancel ? .cancelled : .saved
+                })
+            defer { controller.hide(); controller.window?.close() }
+            controller.configureTimelineSelection(viewModel: timeline)
+            await controller.open(at: base)
+            let host = try XCTUnwrap(controller.window?.contentView as? FirstMouseHostingView<TranscriptContentView>)
+            let status = try XCTUnwrap(host.rootView.selectedTranscription)
+            let start = try XCTUnwrap(host.rootView.onTranscribe)
+            timeline.isLoading = true
+            start(row)
+            XCTAssertEqual(status.phase, .idle)
+            timeline.isLoading = false
+            timeline.isActivelyScrolling = true
+            start(row)
+            XCTAssertEqual(status.phase, .idle)
+            timeline.isActivelyScrolling = false
+            start(row)
+            await fulfillment(of: [entered], timeout: 3)
+            switch route {
+            case .cancel:
+                host.rootView.onCancelTranscription?()
+                XCTAssertEqual(status.phase, .cancelling)
+            case .scrub:
+                timeline.currentIndex = 1
+                timeline.currentIndex = 0
+            case .replaceFrame:
+                let before = timeline.frames
+                timeline.frames.swapAt(0, 1)
+                XCTAssertEqual(timeline.currentIndex, 0)
+                XCTAssertNotEqual(timeline.currentTimestamp, base)
+                timeline.frames = before
+                XCTAssertEqual(timeline.currentTimestamp, base)
+            case .replaceFrameAtSameTime:
+                let before = timeline.frames
+                let frame = before[0].frame
+                let replacement = FrameReference(id: .init(value: 42), timestamp: frame.timestamp,
+                    segmentID: frame.segmentID, frameIndexInSegment: frame.frameIndexInSegment, metadata: frame.metadata)
+                timeline.frames[0] = TimelineFrame(frame: replacement, videoInfo: nil, processingStatus: 0)
+                XCTAssertEqual(timeline.currentIndex, 0)
+                XCTAssertEqual(timeline.currentTimestamp, base)
+                timeline.frames = before
+            case .exactEvidence:
+                let reference = ScreenEvidenceRef(storeID: UUID(), source: .native, observationID: UUID(),
+                    frameID: .init(value: 42), extractionRevision: 1)
+                await timeline.openEvidence(.screen(reference))
+                XCTAssertTrue(timeline.evidence.isPresentingEvidence)
+                XCTAssertEqual(timeline.currentIndex, 0)
+                timeline.closeExactEvidence(recordMetric: false)
+                XCTAssertEqual(timeline.currentTimestamp, base)
+            case .hideTimeline:
+                // The Audio Recordings window can still be open when its Timeline owner is hidden.
+                timeline.handleTimelineClosed()
+                XCTAssertEqual(timeline.currentTimestamp, base)
+                XCTAssertTrue(controller.isVisible)
+            case .hide:
+                controller.hide()
+            case .privacy:
+                NotificationCenter.default.post(name: .retraceAudioPrivacyChanged, object: nil)
+            case .close:
+                controller.window?.close()
+            }
+            if route != .cancel {
+                XCTAssertEqual(status.phase, .idle, "The UI cancels immediately on \(route) without a timer poll")
+            }
+            await hold.open()
+            await fulfillment(of: [completed], timeout: 3)
+            XCTAssertTrue(observedCancellation)
+            XCTAssertEqual(status.phase, route == .cancel ? .finished(.cancelled) : .idle)
+            XCTAssertEqual(presentations, 1)
+            XCTAssertEqual(controller.isVisible, ![.hide, .privacy, .close].contains(route))
+            let attempts = await reads.attempts
+            XCTAssertEqual(attempts, 1, "Late completion must not reload a different context")
+            if route == .hideTimeline {
+                start(row)
+                XCTAssertEqual(status.phase, .idle, "A hidden Timeline cannot start another transcription")
+            }
+            withExtendedLifetime(timeline) {}
+        }
+    }
+
     func testRefreshCoalescesAndDiscardsRowsWhenTimelineMovesDuringRead() async throws {
         _ = NSApplication.shared
         let database = DatabaseManager(databasePath: ":memory:")
@@ -626,6 +867,13 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         AudioTranscription(id: id, sessionID: nil, text: text, startTime: base.addingTimeInterval(from),
             endTime: base.addingTimeInterval(to), source: source, confidence: nil, createdAt: base,
             audioPath: path, transcriptStatus: text.isEmpty ? "pending" : "transcribed")
+    }
+
+    private func manualTranscriptionRow(_ id: Int64, from: TimeInterval, to: TimeInterval,
+                                        source: AudioSource = .microphone) -> AudioTranscription {
+        let milliseconds = Int64((base.addingTimeInterval(from).timeIntervalSince1970 * 1_000).rounded())
+        let path = "audio/2027/01/15/batch_\(milliseconds)_\(source.rawValue)_\(UUID().uuidString).m4a"
+        return timelineRow(id, from: from, to: to, source: source, path: path)
     }
 
     private func preparationRow(status: String, flags: String?, pass: Int = 1) -> AudioTranscription {

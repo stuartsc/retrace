@@ -4,6 +4,76 @@ import AppKit
 import Database
 import Shared
 
+@MainActor
+final class SelectedRecordingTranscription: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case transcribing(AudioSource)
+        case cancelling
+        case finished(SelectedTranscriptionResult)
+    }
+
+    @Published var phase = Phase.idle
+    @Published var canStart = false
+
+    var status: String? {
+        switch phase {
+        case .idle: return nil
+        case .transcribing(let source):
+            let recording = source == .system ? "Mac audio" : "microphone recording"
+            return "Transcribing \(recording)…"
+        case .cancelling: return "Cancelling transcription…"
+        case .finished(.saved): return "Transcript saved."
+        case .finished(.reviewQueued): return "This recording is queued for another pass."
+        case .finished(.noSpeechDetected): return "No words were detected in this recording."
+        case .finished(.changed): return "This recording changed. Check the updated entry."
+        case .finished(.verificationUnavailable): return "The original recording couldn’t be verified."
+        case .finished(.modelUnavailable): return "The local transcription model is unavailable."
+        case .finished(.busy): return "Audio processing is busy. Try again shortly."
+        case .finished(.failed): return "Transcription couldn’t finish. Try again shortly."
+        case .finished(.cancelled): return "Transcription cancelled."
+        }
+    }
+}
+
+private struct SelectedRecordingTranscriptionButton: View {
+    @ObservedObject var transcription: SelectedRecordingTranscription
+    let action: () -> Void
+
+    var body: some View {
+        Button("Transcribe", action: action)
+            .buttonStyle(.link)
+            .font(.caption)
+            .disabled(!transcription.canStart)
+    }
+}
+
+private struct SelectedRecordingTranscriptionStatus: View {
+    @ObservedObject var transcription: SelectedRecordingTranscription
+    let onCancel: () -> Void
+
+    var body: some View {
+        if let status = transcription.status {
+            HStack(spacing: 8) {
+                switch transcription.phase {
+                case .transcribing, .cancelling:
+                    ProgressView().controlSize(.mini).accessibilityHidden(true)
+                case .idle, .finished:
+                    EmptyView()
+                }
+                Text(status)
+                if case .transcribing = transcription.phase {
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(.link)
+                        .accessibilityLabel("Cancel transcription")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+}
+
 /// SwiftUI view displaying audio transcriptions in the transcript window
 struct TranscriptContentView: View {
     let transcriptions: [AudioTranscription]
@@ -18,6 +88,9 @@ struct TranscriptContentView: View {
     let recordingSummary: String?
     let timelineScrollRequest: UUID?
     var recordingsAreUpdating = false
+    var selectedTranscription: SelectedRecordingTranscription? = nil
+    var onTranscribe: ((AudioTranscription) -> Void)? = nil
+    var onCancelTranscription: (() -> Void)? = nil
     @State private var positionedRequest: UUID? = nil
     // Keep only the document's size during a revoked read, never the old rows.
     // This cache is deliberately not observed while the user scrolls.
@@ -92,6 +165,14 @@ struct TranscriptContentView: View {
     var panelItems: [TranscriptPanelItem] {
         TranscriptPanelItem.make(recordings: transcriptions, speakers: speakers, timestamp: timestamp,
                                  recordingReferences: recordingReferences)
+    }
+
+    func transcriptionCandidate(for item: TranscriptPanelItem) -> AudioTranscription? {
+        guard timelineScrollRequest != nil, !recordingsAreUpdating, onTranscribe != nil,
+              case .recording(let row) = item, row.repeatedCount == 1,
+              item.range(at: timestamp) != nil,
+              AppCoordinator.canRequestTranscription(for: row.transcription) else { return nil }
+        return row.transcription
     }
 
     var body: some View {
@@ -225,32 +306,47 @@ struct TranscriptContentView: View {
         }
         .scrollDisabled(recordingsAreUpdating)
         .overlay {
-            if recordingsAreUpdating { Text("Updating recordings…").foregroundStyle(.secondary) }
+            if recordingsAreUpdating {
+                VStack(spacing: 6) {
+                    Text("Updating recordings…").foregroundStyle(.secondary)
+                    transcriptionStatus
+                }
+            }
         }
     }
 
     private func selectedTimeCue(_ selection: TranscriptTimelineSelection, isEmpty: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("Selected time \(Self.selectedTimeFormatter.string(from: timestamp))", systemImage: "scope")
-                .font(.subheadline.weight(.semibold))
-            if selection.ranges.isEmpty {
-                Text(isEmpty ? "No audio recordings in the loaded time range." :
-                     "No recording entry covers this time in the loaded page.")
-            } else {
-                ForEach(selection.ranges, id: \.source) { range in
-                    let start = Self.selectedTimeFormatter.string(from: range.start)
-                    let end = Self.selectedTimeFormatter.string(from: range.end)
-                    let source = range.source == .system ? "Mac audio" : range.source.displayName
-                    let interval = range.isApproximate ? "about \(start)–\(end)" : "\(start)–\(end)"
-                    Text("\(source) · \(interval)")
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Selected time \(Self.selectedTimeFormatter.string(from: timestamp))", systemImage: "scope")
+                    .font(.subheadline.weight(.semibold))
+                if selection.ranges.isEmpty {
+                    Text(isEmpty ? "No audio recordings in the loaded time range." :
+                         "No recording entry covers this time in the loaded page.")
+                } else {
+                    ForEach(selection.ranges, id: \.source) { range in
+                        let start = Self.selectedTimeFormatter.string(from: range.start)
+                        let end = Self.selectedTimeFormatter.string(from: range.end)
+                        let source = range.source == .system ? "Mac audio" : range.source.displayName
+                        let interval = range.isApproximate ? "about \(start)–\(end)" : "\(start)–\(end)"
+                        Text("\(source) · \(interval)")
+                    }
                 }
             }
+            .accessibilityElement(children: .combine)
+            transcriptionStatus
         }
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
         .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var transcriptionStatus: some View {
+        if let selectedTranscription, let onCancelTranscription {
+            SelectedRecordingTranscriptionStatus(transcription: selectedTranscription, onCancel: onCancelTranscription)
+        }
     }
 
     private func recordingRow(_ item: TranscriptPanelItem, isAtSelectedTime: Bool) -> some View {
@@ -263,7 +359,9 @@ struct TranscriptContentView: View {
     private func rowContents(_ item: TranscriptPanelItem) -> some View {
         switch item {
         case .recording(let row):
-            TranscriptionRow(row: row, playback: playback, onReveal: onReveal)
+            TranscriptionRow(row: row, playback: playback, onReveal: onReveal,
+                selectedTranscription: transcriptionCandidate(for: item).flatMap { _ in selectedTranscription },
+                onTranscribe: onTranscribe)
         case .turn(let turn):
             VStack(alignment: .leading, spacing: 4) {
                 Text(turn.displayLabel + " · " + turn.presentation.enhancement.captureTrack.displayName + " · " + turn.statusText)
@@ -496,6 +594,8 @@ private struct TranscriptionRow: View {
     let row: TranscriptPresentationRow
     @ObservedObject var playback: TranscriptAudioPlayback
     let onReveal: (TranscriptAudioRequest) -> Void
+    var selectedTranscription: SelectedRecordingTranscription? = nil
+    var onTranscribe: ((AudioTranscription) -> Void)? = nil
     @State private var isHovering = false
     @State private var didPushCursor = false
 
@@ -568,6 +668,11 @@ private struct TranscriptionRow: View {
                     Text(label)
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.6))
+                }
+                if let selectedTranscription, let onTranscribe {
+                    let recording = transcription.source == .system ? "Mac audio" : "microphone recording"
+                    SelectedRecordingTranscriptionButton(transcription: selectedTranscription) { onTranscribe(transcription) }
+                        .accessibilityLabel("Transcribe \(recording) at \(Self.timeFormatter.string(from: transcription.startTime))")
                 }
                 if isSelected, let message = playback.state.message {
                     Text(message)
