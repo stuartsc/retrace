@@ -36,7 +36,7 @@ enum PublicRecordingReviewRun {
         let encoderMode = try EncoderMode.fromEnvironment()
         let turboService: WhisperCppTranscriptionService
         if encoderMode != nil && ProcessInfo.processInfo.environment["RETRACE_CHECK_SCHEDULED_FACTORY"] == "1" {
-            turboService = ServiceContainer.scheduledQualityModel(path: turbo.path, useGPU: false, metalTrial: false,
+            turboService = ServiceContainer.scheduledQualityModel(path: turbo.path, useGPU: false,
                 reusePreference: encoderMode == .reuse ? nil : false)
         } else {
             turboService = WhisperCppTranscriptionService(

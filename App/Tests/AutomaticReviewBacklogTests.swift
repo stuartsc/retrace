@@ -29,8 +29,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
 
     func testScheduledReviewEncoderRequiresMeasuredHostAndAcceptsExplicitOff() {
         func profile(_ preference: Any? = nil, chip: String? = "Apple M1 Max",
-                     build: String? = "25B78", metal: Bool = false) -> WhisperCppTranscriptionService.ReviewEncoder {
-            ServiceContainer.reviewEncoderProfile(preference: preference, chip: chip, osBuild: build, metalTrial: metal)
+                     build: String? = "25B78", useGPU: Bool = false) -> WhisperCppTranscriptionService.ReviewEncoder {
+            ServiceContainer.reviewEncoderProfile(preference: preference, chip: chip, osBuild: build, useGPU: useGPU)
         }
         XCTAssertEqual(profile(), .measuredTurbo)
         XCTAssertEqual(profile(true), .measuredTurbo)
@@ -41,8 +41,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         XCTAssertEqual(profile(chip: nil), .stock)
         XCTAssertEqual(profile(build: "25C1"), .stock)
         XCTAssertEqual(profile(build: nil), .stock)
-        XCTAssertEqual(profile(true, metal: true), .stock)
-        XCTAssertEqual(profile(metal: true), .stock)
+        XCTAssertEqual(profile(true, useGPU: true), .stock)
+        XCTAssertEqual(profile(useGPU: true), .stock)
     }
 
     func testScheduledWhisperReviewEncoderReuseMatchesStockThroughApp() async throws {
@@ -50,6 +50,8 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         guard let modelPath = environment["RETRACE_WHISPER_WORD_TEST_MODEL_PATH"] else {
             throw XCTSkip("Supply a local Whisper model for the authored CPU review")
         }
+        let checkFactory = environment["RETRACE_CHECK_SCHEDULED_FACTORY"] == "1"
+        let checkFallback = checkFactory && environment["RETRACE_CHECK_SCHEDULED_FALLBACK"] == "1"
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         // Three seconds of authored speech, pinned by the audio worker readiness check.
@@ -71,14 +73,31 @@ final class AutomaticReviewBacklogTests: XCTestCase {
                 writer: fixture.writer, queries: fixture.queries)
 
             let model: WhisperCppTranscriptionService
-            if environment["RETRACE_CHECK_SCHEDULED_FACTORY"] == "1" {
-                model = ServiceContainer.scheduledQualityModel(path: modelPath, useGPU: false, metalTrial: false,
+            if checkFactory {
+                model = ServiceContainer.scheduledQualityModel(path: modelPath, useGPU: false,
                     reusePreference: trial ? nil : false)
             } else {
                 model = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
                     useGPU: false, reviewEncoder: trial ? .trial : .stock)
             }
-            let wrapper = BackgroundTranscriptionService(service: model, governor: fixture.governor,
+            let service: any TranscriptionProtocol
+            let metalRejection: XCTestExpectation?
+            if checkFallback {
+                let accelerator = ServiceContainer.scheduledQualityModel(path: modelPath, useGPU: true,
+                    reusePreference: trial ? nil : false)
+                let rejected = expectation(description: "The unavailable Metal backend is rejected once")
+                rejected.assertForOverFulfill = true
+                await accelerator.setMetalBackendProbeForTesting {
+                    rejected.fulfill()
+                    return false
+                }
+                metalRejection = rejected
+                service = LocalQualityBackend(accelerator: accelerator, cpu: model)
+            } else {
+                metalRejection = nil
+                service = model
+            }
+            let wrapper = BackgroundTranscriptionService(service: service, governor: fixture.governor,
                 qualityModelURL: URL(fileURLWithPath: modelPath))
             addTeardownBlock { await wrapper.cleanup() }
             let submissions = expectation(description: "Second and third reviews both submit to native Whisper")
@@ -90,7 +109,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
                 submissions.fulfill()
             }
             // The production factory must load cold inside an admitted turn.
-            if environment["RETRACE_CHECK_SCHEDULED_FACTORY"] != "1" { try await wrapper.initialize() }
+            if !checkFactory { try await wrapper.initialize() }
             let observer = ObservedWhisperReviews(wrapper)
             let reader = verifiedMediaReader(markers: fixture.markers, media: fixture.media)
             let automaticReader: AutomaticAudioReviewReader = { fixture.reader }
@@ -120,7 +139,9 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             let reads = await observer.reads
             XCTAssertEqual(reads.map(\.prompt), [nil, Self.neighbour])
             XCTAssertTrue(reads.allSatisfy { $0.pcm == pcm && $0.threadCount == 1 })
-            await fulfillment(of: [submissions], timeout: 1)
+            var receipts = [submissions]
+            if let metalRejection { receipts.append(metalRejection) }
+            await fulfillment(of: receipts, timeout: 1)
             await wrapper.cleanup()
             return reads.map(\.result)
         }
@@ -139,6 +160,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             XCTAssertEqual(actual.language, expected.language)
             XCTAssertEqual(actual.duration, expected.duration)
             XCTAssertEqual(actual.wordTimingCoverage, expected.wordTimingCoverage)
+            XCTAssertEqual(actual.whisperArchitecture, expected.whisperArchitecture)
             XCTAssertEqual(actual.words.map(\.word), expected.words.map(\.word))
             XCTAssertEqual(actual.words.map(\.start), expected.words.map(\.start))
             XCTAssertEqual(actual.words.map(\.end), expected.words.map(\.end))

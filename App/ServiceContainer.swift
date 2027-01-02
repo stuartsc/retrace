@@ -16,12 +16,12 @@ public actor ServiceContainer {
     /// One CPU profile has matched full public replays. A stored false is
     /// an explicit off switch. A malformed preference never opts a Mac in.
     static func reviewEncoderProfile(preference: Any?, chip: String?, osBuild: String?,
-                                     metalTrial: Bool) -> WhisperCppTranscriptionService.ReviewEncoder {
+                                     useGPU: Bool) -> WhisperCppTranscriptionService.ReviewEncoder {
         if let preference {
             guard let value = preference as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
                   value.boolValue else { return .stock }
         }
-        guard !metalTrial, chip == "Apple M1 Max", osBuild == "25B78" else { return .stock }
+        guard !useGPU, chip == "Apple M1 Max", osBuild == "25B78" else { return .stock }
         return .measuredTurbo
     }
 
@@ -33,12 +33,12 @@ public actor ServiceContainer {
         return String(bytes: bytes.dropLast(), encoding: .utf8)
     }
 
-    static func scheduledQualityModel(path: String, useGPU: Bool, metalTrial: Bool,
+    static func scheduledQualityModel(path: String, useGPU: Bool,
                                       reusePreference: Any?) -> WhisperCppTranscriptionService {
         let profile: WhisperCppTranscriptionService.ReviewEncoder
         #if arch(arm64)
         profile = reviewEncoderProfile(preference: reusePreference, chip: hardwareString("machdep.cpu.brand_string"),
-            osBuild: hardwareString("kern.osversion"), metalTrial: metalTrial || useGPU)
+            osBuild: hardwareString("kern.osversion"), useGPU: useGPU)
         #else
         profile = .stock
         #endif
@@ -560,7 +560,7 @@ public actor ServiceContainer {
         let reusePreference = defaults.object(forKey: "localAudioReviewEncoderReuseTrialEnabled")
         func makeTurbo(useGPU: Bool) -> WhisperCppTranscriptionService {
             Self.scheduledQualityModel(path: turboPath.path, useGPU: useGPU,
-                metalTrial: metalTrial, reusePreference: reusePreference)
+                reusePreference: reusePreference)
         }
         let turboNativeService: any TranscriptionProtocol
         if metalTrial, MTLCreateSystemDefaultDevice() != nil {
