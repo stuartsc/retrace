@@ -1918,6 +1918,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
     private enum FinalSentenceSpellingScenario: CaseIterable {
         case agrees, smallDisagrees, qualityDisagrees, contextDisagrees, repeatedSentence
         case missingAnchor, weakAnchor, targetOutsideWindow, differentTiming
+        case alignedPhrase, phraseElsewhere, phraseDifferentReading, phraseWeakWord, phraseGap, phraseWithoutFinalOverlap
     }
 
     func testAutomaticContextSpellingKeepsTheUntimedDraftAndOriginalRecording() async throws {
@@ -2013,6 +2014,29 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 if finalSentence == .targetOutsideWindow { qualityTiming[11] = 4.85..<5.02 }
                 contextualTiming = qualityTiming
                 if finalSentence == .differentTiming { contextualTiming[11] = 4.16..<4.36 }
+                // Whole timed readings can disagree about the divisions
+                // between short words despite agreeing on the entire phrase.
+                if [.alignedPhrase, .phraseElsewhere, .phraseDifferentReading,
+                    .phraseWeakWord, .phraseGap, .phraseWithoutFinalOverlap].contains(finalSentence) {
+                    qualityUntimedWord = nil
+                    contextUntimedWord = nil
+                    qualityTiming[5...11] = [2.45..<2.68, 2.68..<2.94, 2.96..<3.22, 3.23..<3.52,
+                                             3.55..<3.65, 3.66..<3.83, 3.86..<4.65]
+                    contextualTiming = qualityTiming
+                    contextualTiming[5...11] = [2.48..<2.69, 2.70..<2.86, 2.90..<3.24, 3.26..<3.59,
+                                                3.65..<3.82, 3.82..<4.04, 4.06..<4.50]
+                    if finalSentence != .phraseDifferentReading { contextText = qualityText }
+                    if finalSentence == .phraseWeakWord { contextWeakWord = 11 }
+                    if finalSentence == .phraseGap {
+                        contextualTiming[9] = 3.82..<3.88
+                        contextualTiming[10] = 3.90..<4.04
+                    }
+                    if finalSentence == .phraseWithoutFinalOverlap { contextualTiming[11] = 4.52..<4.74 }
+                    if finalSentence == .phraseElsewhere {
+                        contextualTiming[5...11] = [2.45..<2.52, 2.54..<2.68, 2.69..<2.74, 2.75..<2.91,
+                                                    2.92..<3.12, 3.13..<3.31, 3.32..<3.82]
+                    }
+                }
             }
 
             let preview = hasLinkedSuccessor ? WindowedRecordingExcerpts(storeID: store.storeID) : nil
@@ -2121,7 +2145,9 @@ final class WindowedExcerptAudioTests: XCTestCase {
                 let readPCM = await model.inputs
                 XCTAssertEqual(readPCM, [expectedPCM], "\(scenarioName)")
             }
-            let accepted = finalSentence.map { $0 == .agrees && (schedule?.acceptsSpelling ?? true) && !hasLinkedSuccessor }
+            let accepted = finalSentence.map {
+                ($0 == .agrees || $0 == .alignedPhrase) && (schedule?.acceptsSpelling ?? true) && !hasLinkedSuccessor
+            }
                 ?? [.aligned, .partialQualityAndContext, .partialQualityWithCompleteContext].contains(scenario)
             XCTAssertEqual(third.attemptedCount, 1, "\(scenarioName)")
             XCTAssertEqual(third.refinedCount, accepted ? 1 : 0, "\(scenarioName)")
