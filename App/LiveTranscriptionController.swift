@@ -233,24 +233,51 @@ public actor LiveTranscriptionController {
         guard lane.snapshot.state == .listening, !pressure.stopNative,
               let recognizer = lane.recognizer else { return nil }
         let version = lane.revision
-        do {
-            try await recognizer.requestFinalization(source: batch.range.source,
-                throughSample: batch.range.source.startSample + batch.frameCount)
-        } catch {
-            try Task.checkCancellation()
-            guard stillOwnsFirstPass(lane, version: version, fence: fence),
-                  admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
-            return firstPassText(for: batch, lane: lane, fence: fence)
+        // Capturing and pulling the last packet are independent. Wait only for
+        // that exact boundary. A successful request is not an acknowledgement.
+        let started = ContinuousClock.now
+        let until = started.advanced(by: .seconds(1))
+        var requested = false
+        var waitedForInput = false
+        var outcome = "interrupted"
+        defer {
+            if waitedForInput {
+                let duration = started.duration(to: .now).components
+                Log.recordLatency("audio.native_boundary.\(lane.source.rawValue).\(outcome)_ms",
+                    valueMs: Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15,
+                    summaryEvery: 20, reportFirstSample: true)
+            }
         }
-        let until = ContinuousClock.now.advanced(by: .seconds(1))
         while ContinuousClock.now < until {
             try Task.checkCancellation()
             guard stillOwnsFirstPass(lane, version: version, fence: fence),
                   admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
-            if let text = firstPassText(for: batch, lane: lane, fence: fence) { return text }
-            guard version == lane.revision else { return nil }
-            try await Task.sleep(for: .milliseconds(20))
+            if let text = firstPassText(for: batch, lane: lane, fence: fence) {
+                outcome = text.text.isEmpty ? "empty" : "covered"
+                return text
+            }
+            guard version == lane.revision, lane.snapshot.state == .listening, !pressure.stopNative else { return nil }
+            if !requested {
+                do {
+                    try await recognizer.requestFinalization(source: batch.range.source,
+                        throughSample: batch.range.source.startSample + batch.frameCount)
+                    requested = true
+                    continue
+                } catch VoiceRecognitionError.inputPending {
+                    waitedForInput = true
+                    guard ContinuousClock.now < until else { break }
+                } catch {
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < until, stillOwnsFirstPass(lane, version: version, fence: fence),
+                          admitsFirstPass(batch, lane: lane, fence: fence) else { return nil }
+                    return firstPassText(for: batch, lane: lane, fence: fence)
+                }
+            }
+            let nextCheck = ContinuousClock.now.advanced(by: .milliseconds(20))
+            try await Task.sleep(until: min(until, nextCheck), clock: .continuous)
         }
+        try Task.checkCancellation()
+        outcome = requested ? "ack_timeout" : "input_timeout"
         return nil
     }
 

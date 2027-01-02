@@ -19,14 +19,8 @@ public actor NativeStreamingSpeechService: VoiceRecognitionProtocol {
     /// The ordered result consumer, never this return, acknowledges coverage.
     public func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws {
         try Task.checkCancellation()
-        guard let session, let original = session.identity.get(),
-              original.recordingGeneration == source.recordingGeneration,
-              original.continuityID == source.continuityID,
-              original.approximateOrigin == source.approximateOrigin,
-              source.isValid, throughSample > source.startSample,
-              throughSample <= (session.identity.lastEnd() ?? -1) else {
-            throw VoiceRecognitionError.invalidInput
-        }
+        guard let session else { throw VoiceRecognitionError.unavailable }
+        try session.identity.requireInput(source, through: throughSample)
         requestedThrough = max(requestedThrough ?? throughSample, throughSample)
         guard finalizationTask == nil else { return }
         let id = session.id
@@ -250,6 +244,19 @@ final class VoiceStreamIdentity: @unchecked Sendable {
     private var source: LiveAudioSampleIdentity?
     private var end: Int64?
     private var completed: Int64?
+    /// Read identity and progress together. Late delivery is recoverable.
+    /// A different recording, clock or route must never authorise a request.
+    func requireInput(_ request: LiveAudioSampleIdentity, through sample: Int64) throws {
+        guard request.isValid, sample > request.startSample else { throw VoiceRecognitionError.invalidInput }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let source else { throw VoiceRecognitionError.inputPending }
+        guard source.recordingGeneration == request.recordingGeneration,
+              source.continuityID == request.continuityID, source.sampleRate == request.sampleRate,
+              source.approximateOrigin == request.approximateOrigin else { throw VoiceRecognitionError.invalidInput }
+        guard let end, sample <= end else { throw VoiceRecognitionError.inputPending }
+    }
+
     func completedThrough() -> Int64? { lock.lock(); defer { lock.unlock() }; return completed }
     func setCompletedThrough(_ value: Int64) { lock.lock(); completed = value; lock.unlock() }
     func get() -> LiveAudioSampleIdentity? { lock.lock(); defer { lock.unlock() }; return source }

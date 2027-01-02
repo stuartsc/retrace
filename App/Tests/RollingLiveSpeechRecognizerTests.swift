@@ -502,7 +502,7 @@ private actor HandoffRecognizer: VoiceRecognitionProtocol {
     func requestFinalization(source: LiveAudioSampleIdentity, throughSample: Int64) async throws {
         // The held fixture acknowledges after the overlapping revisions arrive.
         guard bufferedRevisions == nil else { return }
-        guard let last, last.startSample + last.sampleCount >= throughSample else { throw VoiceRecognitionError.invalidInput }
+        guard let last, last.startSample + last.sampleCount >= throughSample else { throw VoiceRecognitionError.inputPending }
         try await deliver?(.finalized(recordingGeneration: source.recordingGeneration, continuityID: source.continuityID,
                                       throughSample: throughSample))
     }

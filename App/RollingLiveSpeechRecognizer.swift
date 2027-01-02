@@ -241,7 +241,7 @@ actor RollingLiveSpeechRecognizer: VoiceRecognitionProtocol {
                 // already enqueued overlap. Retry only while this handoff is live.
                 for _ in 0..<12 {
                     do { try await native.requestFinalization(source: source, throughSample: sample); return }
-                    catch VoiceRecognitionError.invalidInput {
+                    catch VoiceRecognitionError.inputPending {
                         do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
                     } catch { return }
                 }
