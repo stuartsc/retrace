@@ -193,8 +193,13 @@ needed. The stages answer different questions.
   coincide with an acknowledgement timeout.
 - `queue` counts native queue pressure. A later fallback can still save words.
 - `save` reports whether the native write committed. The windowed outcome
-  means the separate excerpt path handled the request. It does not prove
-  that path saved anything.
+  means the separate excerpt path handled the request. Check the saved row
+  to establish whether it contains words. For registered originals,
+  `reader_busy` and `read_budget` distinguish a busy database from a
+  timed-out read. A failed privacy check reports `privacy_check`. Other
+  unclassified verification failures report `verification_failed`. None of
+  those outcomes establishes an audio decoding failure or allows a file
+  to be discarded. Earlier builds could report these as `decode_failed`.
 
 A single attempt can appear in several stages. Do not add them together
 or use them to infer speech, silence or deletion eligibility. Check the
