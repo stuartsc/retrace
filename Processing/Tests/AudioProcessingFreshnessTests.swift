@@ -474,6 +474,7 @@ final class AudioProcessingFreshnessTests: XCTestCase {
             .contains(Substring(AudioPreparationMetadata.firstPassRepairPending)) == true)
         let recoveredWork = try await queries.getNewestRepairBatch(recentAt: now)
         XCTAssertEqual(recoveredWork?.id, original.id)
+        XCTAssertTrue(recoveredWork?.hasPendingFaintBlankRepair == true)
         guard recoveredWork?.needsFirstPassRepair == true else {
             return XCTFail("The reopened queue must retain the blank raw attempt for enhancement")
         }
@@ -1028,6 +1029,80 @@ final class AudioProcessingFreshnessTests: XCTestCase {
             }
         }
         XCTFail("The native draft needs a paced comparison while fresh speech continues")
+    }
+
+    func testSustainedFreshSpeechPacesExactFaintBlankRepairAlongsideSpokenDraft() async throws {
+        let now = Date()
+        let faintSpeech = try faintVoicedPCM()
+        let firstGovernor = FreshnessTestGovernor()
+        let first = start(service: FreshnessTestTranscriber(texts: [""]), governor: firstGovernor)
+        first.continuation.yield(.init(timestamp: now.addingTimeInterval(-25), audioData: faintSpeech,
+            duration: Double(faintSpeech.count) / 32_000, source: .microphone))
+        first.continuation.yield(.init(timestamp: now.addingTimeInterval(-20), audioData: Data(count: 15 * 32_000),
+            duration: 15, source: .system))
+        let savedBoth = await eventually { (try? await self.queries.getUntranscribedBatchCount()) == 2 }
+        await firstGovernor.grantOne()
+        let firstFinished = await eventually { await firstGovernor.releaseCount == 1 }
+        await stop(first)
+        guard savedBoth && firstFinished else { return XCTFail("Expected both recordings and one raw speech attempt") }
+        let originals = try await queries.getUntranscribedBatches(limit: 10)
+        let faint = try XCTUnwrap(originals.first { $0.source == .microphone })
+        let quiet = try XCTUnwrap(originals.first { $0.source == .system })
+        let faintEntry = try await queries.getRetainedFirstPassEntry(id: faint.id)
+        XCTAssertEqual(faintEntry?.text, "")
+        XCTAssertEqual(faintEntry?.qualityFlags, AudioPreparationMetadata.faintBlankPending)
+        XCTAssertEqual(faintEntry?.transcriptStatus, "needs_repair")
+        let quietEntry = try await queries.getRetainedFirstPassEntry(id: quiet.id)
+        XCTAssertEqual(quietEntry?.qualityFlags, AudioPreparationMetadata.lowEnergyPending)
+        XCTAssertEqual(quietEntry?.transcriptStatus, "pending")
+
+        let words = "The invoice total is twelve dollars."
+        let spoken = try await seedNativeDraft(at: now.addingTimeInterval(-10), text: words)
+        let empty = try await seedNativeDraft(at: now.addingTimeInterval(-9), text: "")
+        let sound = try await seedNativeDraft(at: now.addingTimeInterval(-8), text: "(water running)")
+        let extraFlag = try await seed(at: now.addingTimeInterval(-7))
+        try await queries.updateBatchOutcome(id: extraFlag, text: "", transcriptStatus: "needs_repair",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: AudioPreparationMetadata.faintBlankPending + ",other")
+        let wrongVariant = try await seed(at: now.addingTimeInterval(-6))
+        try await queries.updateBatchOutcome(id: wrongVariant, text: "", transcriptStatus: "needs_repair",
+            detectedLanguage: "en", audioVariant: "quietVoice", qualityFlags: AudioPreparationMetadata.faintBlankPending)
+        for second in 40..<62 {
+            _ = try await seed(at: now.addingTimeInterval(-Double(second)))
+        }
+
+        let governor = FreshnessTestGovernor()
+        let input = startAcknowledgedCapture(service: FreshnessTestTranscriber(), governor: governor)
+        for turn in 1...18 {
+            let currentFresh = try await queries.getFreshPendingBatch()
+            XCTAssertNotNil(currentFresh, "Fresh speech must remain queued through both repair turns")
+            if turn == 18 {
+                let requested = await eventually { await governor.requestCount == turn }
+                guard requested else { return XCTFail("Expected the final paced permit request") }
+                let queued = try await queries.getUntranscribedBatches(limit: 100)
+                _ = try await saveFreshSpeech(paddedSpeechPCM(), through: input, excluding: queued.map(\.id))
+            }
+            await governor.grantOne()
+            let finished = await eventually { await governor.releaseCount == turn }
+            guard finished else { return XCTFail("Expected admitted turn \(turn) to finish") }
+            if turn == 9 {
+                let spokenResult = try await queries.getContextBatchEntries(batchAudioPath: spoken.audioPath)
+                XCTAssertEqual(spokenResult.map(\.text), [words])
+                XCTAssertEqual(spokenResult.map(\.transcriptStatus), ["transcribed"], "The spoken draft keeps its paced comparison")
+                let faintPending = try await queries.getRetainedFirstPassEntry(id: faint.id)
+                XCTAssertEqual(faintPending?.qualityFlags, AudioPreparationMetadata.faintBlankPending)
+            }
+        }
+
+        let repaired = try await queries.getContextBatchEntries(batchAudioPath: faint.audioPath)
+        XCTAssertEqual(repaired.map(\.text), [words], "Faint speech must receive a repair turn while fresh speech is waiting")
+        XCTAssertEqual(repaired.map(\.audioVariant), ["quietVoice"])
+        let pending = try await queries.getUntranscribedBatches(limit: 100)
+        let pendingIDs = Set(pending.map(\.id))
+        XCTAssertTrue(pendingIDs.isSuperset(of: [quiet.id, empty.id, sound.id, extraFlag, wrongVariant]))
+        XCTAssertFalse(pendingIDs.contains(faint.id))
+        let requests = await governor.requestedKinds
+        let cycle = Array(repeating: BackgroundProcessingKind.freshTranscription, count: 8) + [.recentTranscription]
+        XCTAssertEqual(Array(requests.prefix(18)), cycle + cycle)
     }
 
     func testProtectedDraftTurnsRevisitNewSavesAndAdvanceOlderBacklog() async throws {

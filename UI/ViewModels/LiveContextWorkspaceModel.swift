@@ -1377,8 +1377,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
             let task = Task(priority: .utility) { [weak self] in
                 let result: OverlapResult
                 do {
-                    // Give the first transcript paint and scroll transitions priority.
-                    try await Task.sleep(for: .milliseconds(80))
+                    try Task.checkCancellation()
                     if let proof = try await verifyConversationOverlap(candidate), proof.candidate == candidate {
                         result = .verified(proof)
                     } else { result = .rejected }

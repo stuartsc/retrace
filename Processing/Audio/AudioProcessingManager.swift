@@ -502,11 +502,11 @@ public actor AudioProcessingManager {
     private var deferredRepairOwner: DeferredRepairOwner?
     private var deferredRepairCursor: (startTimeMilliseconds: Int64, id: Int64)?
     private var recentRepairCursor: (startTimeMilliseconds: Int64, id: Int64)?
-    /// Walk past the previous spoken comparison even as newer drafts arrive.
-    private var spokenDraftCursor: (startTimeMilliseconds: Int64, id: Int64)?
-    // Separate continuation for a page of newer ineligible drafts.
-    private var spokenHeadCursor: (startTimeMilliseconds: Int64, id: Int64)?
-    private var seekSpokenDraftHead = false
+    /// Walk past the last protected repair even as new work arrives.
+    private var protectedRepairCursor: (startTimeMilliseconds: Int64, id: Int64)?
+    // Separate continuation for a page of newer ineligible recordings.
+    private var protectedRepairHeadCursor: (startTimeMilliseconds: Int64, id: Int64)?
+    private var seekProtectedRepairHead = false
     private var hasMoreRepairCandidates = false
     /// Alternates repair and overdue turns when both can start (idle window open).
     private var lastAutomaticTurnWasRepair = false
@@ -650,9 +650,9 @@ public actor AudioProcessingManager {
         deferredRepairOwner = owner
         deferredRepairCursor = nil
         recentRepairCursor = nil
-        spokenDraftCursor = nil
-        spokenHeadCursor = nil
-        seekSpokenDraftHead = false
+        protectedRepairCursor = nil
+        protectedRepairHeadCursor = nil
+        seekProtectedRepairHead = false
         interruptedRepairID = nil
         hasMoreRepairCandidates = false
         return true
@@ -704,8 +704,12 @@ public actor AudioProcessingManager {
         return TranscriptDisplayText.spokenWords(text) != nil
     }
 
+    private static func qualifiesForProtectedRepair(_ row: UntranscribedBatch) -> Bool {
+        hasSpokenDraft(row) || row.hasPendingFaintBlankRepair
+    }
+
     enum RepairScan {
-        case anyEligible, spokenTail, spokenHead
+        case anyEligible, protectedTail, protectedHead
     }
 
     func nextUnownedRepair(_ reader: any PendingAudioQueueReading, recentAt now: Date? = nil,
@@ -714,16 +718,16 @@ public actor AudioProcessingManager {
         let isRecent = now != nil
         var cursor: (startTimeMilliseconds: Int64, id: Int64)? = switch scan {
         case .anyEligible: isRecent ? recentRepairCursor : deferredRepairCursor
-        case .spokenTail: spokenDraftCursor
-        case .spokenHead: spokenHeadCursor
+        case .protectedTail: protectedRepairCursor
+        case .protectedHead: protectedRepairHeadCursor
         }
         func resume(at value: (startTimeMilliseconds: Int64, id: Int64)?) {
             switch scan {
             case .anyEligible:
                 if isRecent { recentRepairCursor = value }
                 else { deferredRepairCursor = value }
-            case .spokenTail: spokenDraftCursor = value
-            case .spokenHead: spokenHeadCursor = value
+            case .protectedTail: protectedRepairCursor = value
+            case .protectedHead: protectedRepairHeadCursor = value
             }
         }
         // Keep scanning past companion-owned or deferred rows across turns.
@@ -737,7 +741,7 @@ public actor AudioProcessingManager {
                 return nil
             }
             if (!isRecent || row.needsFirstPassRepair || row.windowedExcerpt?.rawAttempted == true),
-               (scan == .anyEligible || Self.hasSpokenDraft(row)),
+               (scan == .anyEligible || Self.qualifiesForProtectedRepair(row)),
                !isRepairInBackoff(row.id), await deferredRepairOwner?(row.id) != true {
                 return row
             }
@@ -774,14 +778,14 @@ public actor AudioProcessingManager {
             interruptedRepairID = nil
         }
         guard firstPassAttemptsSinceRepair >= Self.repairSpacing else { return nil }
-        // Revisit newly saved drafts above the cursor every other protected turn.
+        // Revisit new repairs above the cursor every other protected turn.
         // Each lookup can scan one bounded page and the tail keeps its position.
-        let scan: RepairScan = seekSpokenDraftHead ? .spokenHead : .spokenTail
+        let scan: RepairScan = seekProtectedRepairHead ? .protectedHead : .protectedTail
         if let candidate = try await nextUnownedRepair(reader, recentAt: Date(), scan: scan) {
-            return (candidate, scan == .spokenTail)
+            return (candidate, scan == .protectedTail)
         }
-        seekSpokenDraftHead = scan == .spokenTail && hasMoreRepairCandidates
-        if scan == .spokenTail, !hasMoreRepairCandidates { firstPassAttemptsSinceRepair = 0 }
+        seekProtectedRepairHead = scan == .protectedTail && hasMoreRepairCandidates
+        if scan == .protectedTail, !hasMoreRepairCandidates { firstPassAttemptsSinceRepair = 0 }
         return nil
     }
 
@@ -811,9 +815,9 @@ public actor AudioProcessingManager {
             self.automaticQueueReader = automaticQueueReader
             deferredRepairCursor = nil
             recentRepairCursor = nil
-            spokenDraftCursor = nil
-            spokenHeadCursor = nil
-            seekSpokenDraftHead = false
+            protectedRepairCursor = nil
+            protectedRepairHeadCursor = nil
+            seekProtectedRepairHead = false
             interruptedRepairID = nil
             firstPassAttemptsSinceRepair = 0
         }
@@ -1548,8 +1552,10 @@ public actor AudioProcessingManager {
             // Keep the chosen identity with this permit request and revalidate
             // it against current privacy, media and priority before inference.
             let reserved = !preferRecent && kind.isPacedTranscription && !recentRepair ? fresh : nil
-            if recentRepair, let fresh, Self.hasSpokenDraft(fresh) {
-                savedArrivalPolicy = protectRepair ? .keepReservation : .yieldRepair(fresh.id)
+            if protectRepair {
+                savedArrivalPolicy = .keepReservation
+            } else if recentRepair, let fresh, Self.hasSpokenDraft(fresh) {
+                savedArrivalPolicy = .yieldRepair(fresh.id)
             } else if reserved != nil {
                 savedArrivalPolicy = reservationOvertaken ? .keepReservation : .yieldReservation
             }
@@ -1603,7 +1609,7 @@ public actor AudioProcessingManager {
                                 return false
                             }
                             guard let repair = try await localRecentRepair(selected.id, from: queueReader),
-                                  !protectRepair || Self.hasSpokenDraft(repair),
+                                  !protectRepair || Self.qualifiesForProtectedRepair(repair),
                                   repair.source == selected.source,
                                   repair.startTimeMilliseconds == selected.startTimeMilliseconds,
                                   repair.endTimeMilliseconds == selected.endTimeMilliseconds,
@@ -1672,15 +1678,15 @@ public actor AudioProcessingManager {
                             activeRepairRowID = row.id
                             if recentRepair {
                                 recentRepairCursor = nil
-                                if Self.hasSpokenDraft(row) {
+                                if Self.hasSpokenDraft(row) || (protectRepair && row.hasPendingFaintBlankRepair) {
                                     firstPassAttemptsSinceRepair = 0
                                     if protectRepair, interruptedRepairID != row.id {
                                         if protectedRepairAdvancesCursor {
-                                            spokenDraftCursor = (row.startTimeMilliseconds, row.id)
+                                            protectedRepairCursor = (row.startTimeMilliseconds, row.id)
                                         } else {
-                                            spokenHeadCursor = nil
+                                            protectedRepairHeadCursor = nil
                                         }
-                                        seekSpokenDraftHead = protectedRepairAdvancesCursor
+                                        seekProtectedRepairHead = protectedRepairAdvancesCursor
                                     }
                                 }
                                 if interruptedRepairID == row.id { interruptedRepairID = nil }

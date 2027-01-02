@@ -194,6 +194,23 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             allowedStarts: 12_800...16_000, quietSample: { (16_000..<19_200).contains($0) ? 80 : 0 })
     }
 
+    func testAQuietTailAloneDoesNotStartTheNextSpokenPhrase() async throws {
+        // The last 400 ms has more energy than the preceding quiet. Taken
+        // alone it crosses the full-input floor, but the native block has
+        // no active 250 ms bin. The next consonant still needs context.
+        try await assertOnsetContext(speechStart: 19_200, speechFrames: 28_800,
+            source: .microphone, quietSample: { i in
+                i < 12_800 ? 0 : (i.isMultiple(of: 2) ? 120 : -120)
+            })
+    }
+
+    func testSteadyBackgroundSoundCannotMakeAClippedOpeningEligibleToSave() async throws {
+        // Keep the uncertain low audio on the original clock, but never
+        // admit just the first 200 ms of the stronger word to history.
+        try await assertOnsetContext(speechStart: 16_000, speechFrames: 28_800, source: .microphone,
+            allowedStarts: 0...0, quietSample: { $0.isMultiple(of: 2) ? 50 : -50 })
+    }
+
     func testIsolatedTickDoesNotClaimTheSpeechOpening() async throws {
         try await assertOnsetContext(speechStart: 16_000, speechFrames: 28_800, source: .system,
             allowedStarts: 0...9_600, quietSample: { (8_000..<8_320).contains($0) ? 140 : 0 })
@@ -204,6 +221,18 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             packetFrames: 16_000, firstReadBy: 32_000, quietSample: { _ in 0 })
     }
 
+    func testOneLookbackOfQuietStillGivesFastWordsOnTheUnshiftedClock() async throws {
+        try await assertOnsetContext(speechStart: 6_400, speechFrames: 28_800, source: .system,
+            firstReadBy: 16_000, quietSample: { _ in 0 })
+    }
+
+    func testShortLeadAfterQuietDoesNotShiftFollowingPassages() async throws {
+        // The prior block has already kept its lookback. Another 200 ms
+        // before the next word still leaves a full second to recognise.
+        try await assertOnsetContext(speechStart: 22_400, speechFrames: 28_800, source: .microphone,
+            allowedStarts: 12_800...12_800, expectedFirstSavedEnd: 38_400, quietSample: { _ in 0 })
+    }
+
     func testQuarterSecondLeadDoesNotDelayTheFirstPreview() async throws {
         try await assertOnsetContext(speechStart: 4_000, speechFrames: 28_800, source: .system,
             allowedStarts: 0...0, quietSample: { _ in 0 })
@@ -211,7 +240,8 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
 
     private func assertOnsetContext(speechStart: Int64, speechFrames: Int64, source: AudioSource,
                                     allowedStarts: ClosedRange<Int64>? = nil, packetFrames: Int64 = 800,
-                                    firstReadBy: Int64? = nil, quietSample: ((Int64) -> Int16)? = nil) async throws {
+                                    firstReadBy: Int64? = nil, expectedFirstSavedEnd: Int64? = nil,
+                                    quietSample: ((Int64) -> Int16)? = nil) async throws {
         let shortEnd = speechStart + 3_200
         let minimumOpeningEnd = speechStart + 8_800 // 550 ms of the spoken input
         let liveDeadline = firstReadBy ?? (speechStart + 14_400) // 900 ms on ordinary callbacks
@@ -335,6 +365,7 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
 
         var saved = [Range<Int64>]()
         for await range in saves.stream { saved.append(range) }
+        if let expectedFirstSavedEnd { XCTAssertEqual(saved.first, start..<expectedFirstSavedEnd) }
         XCTAssertEqual(saved.last, start..<end)
         XCTAssertTrue(saved.allSatisfy { $0.lowerBound == start && $0.upperBound >= (shortInterjection ? end : minimumOpeningEnd) })
     }
@@ -1208,7 +1239,15 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         try await assertPauseBoundary(floor: 110, dropout: 76_320..<76_480, ramp: 160)
     }
 
-    private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0) async throws {
+    func testShortRoomPauseDoesNotRebaseTheSavedWindowsOrSplitVoicedMaterialEarly() async throws {
+        try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 6_400)
+    }
+
+    func testFullyVoicedPassageUsesItsFullAllowanceAfterSustainedQuiet() async throws {
+        try await assertPauseBoundary(floor: 1_400, dropout: nil, lead: 16_000)
+    }
+
+    private func assertPauseBoundary(floor: Int16, dropout: Range<Int>?, ramp: Int = 0, lead: Int = 0) async throws {
         let governor = BackgroundProcessingGovernor(observeSystem: false)
         await governor.updateEnvironment(.init(idleSeconds: 0))
         let model = RecordingWindowModel()
@@ -1217,8 +1256,10 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
         let events = AsyncStream<VoiceRecognitionUpdate>.makeStream()
         let firstClock: UInt64 = 10_000_000_000
         let origin = Date(), generation = UUID(), continuity = UUID()
-        let quiet = 72_000..<75_200, length = 112_370, packetFrames = 517
+        let start = max(0, lead - 6_400)
+        let quiet = (start + 72_000)..<(start + 75_200), length = 112_370, packetFrames = 517
         let samples = (0..<length).map { index -> Int16 in
+            if index < lead { return 0 }
             if dropout?.contains(index) == true { return 0 }
             if (quiet.lowerBound - ramp..<quiet.lowerBound).contains(index)
                 || (quiet.upperBound..<(quiet.upperBound + ramp)).contains(index) {
@@ -1227,6 +1268,12 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             return quiet.contains(index) ? (index.isMultiple(of: 2) ? floor : -floor) : Int16(5_000 + index % 173)
         }
         let original = samples.withUnsafeBytes { Data($0) }
+        let ranges = AsyncStream<Range<Int64>>.makeStream()
+        await recognizer.observeWindows { _, range, pcm, _ in
+            XCTAssertEqual(pcm, original.subdata(in: Int(range.lowerBound) * 2..<Int(range.upperBound) * 2))
+            ranges.continuation.yield(range)
+            return nil
+        }
         let run = Task {
             try await recognizer.run(input: input.stream) { event in
                 if case .update(let words) = event { events.continuation.yield(words) }
@@ -1260,11 +1307,23 @@ final class LocalWindowedPreviewAdmissionTests: XCTestCase {
             newest[update.startSample] = update
             index += 1
         }
+        ranges.continuation.finish()
+        var saved = [Range<Int64>]()
+        for await range in ranges.stream { saved.append(range) }
+        if lead == 6_400 {
+            // Four scheduled reads, then the full passage. Extra speculative
+            // reads must never move the ranges admitted for history.
+            XCTAssertEqual(Array(saved.prefix(5)), [0..<19_200, 0..<38_400, 0..<57_600, 0..<76_800, 0..<80_000])
+        }
         let passages = newest.values.sorted { $0.startSample < $1.startSample }
         XCTAssertEqual(passages.count, 2)
         let opening = try XCTUnwrap(passages.first), ending = try XCTUnwrap(passages.last)
-        XCTAssertEqual(opening.startSample, 0)
-        XCTAssertTrue(quiet.contains(Int(opening.endSample)), "A sampled 200 ms pause is available before the hard size limit")
+        XCTAssertEqual(opening.startSample, Int64(start))
+        if lead == 0 {
+            XCTAssertTrue(quiet.contains(Int(opening.endSample)), "A sampled 200 ms pause is available before the hard size limit")
+        } else {
+            XCTAssertEqual(opening.endSample, Int64(start + 80_000), "A dip within loud speech is not a pause")
+        }
         XCTAssertEqual(ending.startSample, opening.endSample)
         XCTAssertEqual(ending.endSample, Int64(length), "EOF must flush the remaining speech")
         await governor.close()

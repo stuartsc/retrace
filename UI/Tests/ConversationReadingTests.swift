@@ -1189,6 +1189,71 @@ final class ConversationReadingTests: XCTestCase {
         }
     }
 
+    func testReopeningAShortEndingKeepsBothRecordingsUntilItsCurrentProofReturns() async throws {
+        @MainActor final class Requests {
+            private(set) var count = 0
+            func record() -> Int { count += 1; return count }
+        }
+        let requests = Requests()
+        let earlier = try shortTailDraft(), later = try shortTailSentence()
+        let rows = [later.row, earlier.row], storeID = store
+        let anchors = [earlier.row.id: earlier.anchor, later.row.id: later.anchor]
+        let now = later.row.endTime.addingTimeInterval(1)
+        let revalidation = AsyncStream.makeStream(of: Void.self)
+        let releases = revalidation.stream
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in .init(entries: rows, nextCursor: nil) },
+            loadScreens: { _ in .init(rows: [], hasMore: false) },
+            readEntry: { id in rows.first { $0.id == id } },
+            readConversationSources: { _ in (storeID, anchors) }, verifyConversationOverlap: { candidate in
+                if await requests.record() > 1 {
+                    for await _ in releases { break }
+                }
+                return ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+                    checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive)
+            })
+        defer {
+            revalidation.continuation.finish()
+            model.setActive(false)
+        }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(condition())
+        }
+
+        model.setActive(true)
+        await model.refresh(now: now)
+        let pinned = try XCTUnwrap(model.conversationReading.recordingPassageIDs[earlier.row.id])
+        model.noteReadingPosition(pinned)
+        model.pauseFollowing()
+        model.noteVisibleConversationPassage(pinned, visible: true)
+        try await waitUntil { model.conversationReading.rows(live: []).count == 1 }
+        XCTAssertEqual(requests.count, 1)
+        model.setActive(false)
+        model.setActive(true)
+        await model.refresh(now: now)
+        XCTAssertTrue(model.presentationReady)
+        XCTAssertEqual(requests.count, 1, "Reopening the data alone cannot request verification")
+        XCTAssertEqual(model.pinnedReadingID, pinned)
+        model.noteVisibleConversationPassage(pinned, visible: true)
+        try await waitUntil { requests.count == 2 }
+        let unverified = model.conversationReading.rows(live: [])
+        XCTAssertEqual(unverified.map(\.text), rows.map(\.text))
+        XCTAssertEqual(unverified.map { $0.actionItem?.recording?.id }, rows.map { Optional($0.id) })
+
+        revalidation.continuation.finish()
+        try await waitUntil { model.conversationReading.rows(live: []).count == 1 }
+        let verified = try XCTUnwrap(model.conversationReading.rows(live: []).only)
+        XCTAssertEqual(verified.text, earlier.row.text)
+        XCTAssertEqual(verified.actionItem?.recording, earlier.row)
+        XCTAssertEqual(verified.alternatives.first?.passage.actionItem?.recording, later.row)
+        XCTAssertEqual(verified.id, pinned)
+        XCTAssertEqual(model.pinnedReadingID, pinned)
+        XCTAssertFalse(model.followingLive)
+    }
+
     func testShortUntimedFirstPassReadsOnceOnlyAfterTheOverlappingAudioIsVerified() throws {
         let earlier = try shortTailDraft()
         let later = try shortTailSentence()

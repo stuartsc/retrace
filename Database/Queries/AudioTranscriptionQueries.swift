@@ -525,6 +525,7 @@ public actor AudioTranscriptionQueries {
             \(batch.windowedExcerpt == nil ? "" : "AND transcript_status = ?9")
             \(batch.retainedFirstPass == nil ? "" : "AND text = ?10 AND detected_language IS ?11")
             \(automaticStatus == nil ? "" : "AND transcript_status = ?12")
+            \(batch.hasPendingFaintBlankRepair ? "AND (\(Self.pendingFaintBlankRepairSQL))" : "")
             """) { statement in
             sqlite3_bind_int(statement, 7, batch.needsFirstPassRepair ? 1 : 0)
             if let excerpt = batch.windowedExcerpt {
@@ -3512,12 +3513,18 @@ public actor AudioTranscriptionQueries {
 
     /// Dashboard refresh starts with the latest raw recording that still has no text.
     /// A pending Live excerpt already has words and stays with its existing owner.
-    public func getNewestSpeechPendingBatchWithoutText(now: Date, excluding ids: [Int64]) throws -> UntranscribedBatch? {
-        try getRecentSpeechPendingBatch(now: now, excluding: ids, missingTextOnly: true)
+    public func getNewestSpeechPendingBatchWithoutText(
+        now: Date, excluding ids: [Int64], deferring failedIDs: Set<Int64> = []
+    ) throws -> UntranscribedBatch? {
+        try getRecentSpeechPendingBatch(now: now, excluding: ids, missingTextOnly: true, deferring: failedIDs)
     }
 
+    // More than a full day on both 10 s capture clocks. The set contains row
+    // identifiers only. No recordings, paths or user text survive a refresh.
+    package static let recentRetryCapacity = 32_768
+
     private func getRecentSpeechPendingBatch(now: Date, excluding ids: [Int64],
-                                             missingTextOnly: Bool) throws -> UntranscribedBatch? {
+                                             missingTextOnly: Bool, deferring failedIDs: Set<Int64> = []) throws -> UntranscribedBatch? {
         let lower = now.addingTimeInterval(-24 * 60 * 60).timeIntervalSince1970 * 1_000
         let upper = now.timeIntervalSince1970 * 1_000
         guard lower.isFinite, upper.isFinite, lower >= Double(Int64.min), upper < Double(Int64.max) else {
@@ -3525,7 +3532,7 @@ public actor AudioTranscriptionQueries {
         }
         return try selectAutomaticBatch(status: "pending", newestFirst: true,
             timeRange: (Int64(lower), Int64(upper)), excludeLowEnergy: true,
-            missingTextOnly: missingTextOnly, excluding: ids)
+            missingTextOnly: missingTextOnly, excluding: ids, deferring: failedIDs)
     }
 
     /// New first-pass recordings get a recent lane without changing manual backfill order.
@@ -3567,13 +3574,21 @@ public actor AudioTranscriptionQueries {
                                      after: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      before: (startTimeMilliseconds: Int64, id: Int64)? = nil,
                                      matching id: Int64? = nil,
-                                     excluding ids: [Int64] = []) throws -> UntranscribedBatch? {
+                                     excluding ids: [Int64] = [],
+                                     deferring failedIDs: Set<Int64> = []) throws -> UntranscribedBatch? {
         try Task.checkCancellation()
-        guard ids.count <= 256 else { throw DatabaseError.queryExecutionFailed("Too many deferred audio rows") }
+        guard ids.count <= 256, failedIDs.count <= Self.recentRetryCapacity else {
+            throw DatabaseError.queryExecutionFailed("Too many deferred audio rows")
+        }
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let order = newestFirst ? "DESC" : "ASC"
+        // Only recent repairs and exact reservations can take the protected
+        // turn. Keep the high-volume pending page (including its cursor)
+        // and oldest-first scans on the original, cheap projection.
+        let checkFaintRepair = status == "needs_repair" && (timeRange != nil || id != nil)
+        let repairColumn = checkFaintRepair ? ", " + Self.pendingFaintBlankRepairSQL : ""
         let sql = """
-            SELECT \(Self.automaticBatchColumns) FROM audio_captures
+            SELECT \(Self.automaticBatchColumns)\(repairColumn) FROM audio_captures
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
@@ -3585,7 +3600,7 @@ public actor AudioTranscriptionQueries {
             AND audio_path IS NOT NULL
             AND \(try pendingBatchPathPredicate())
             ORDER BY start_time \(order), id \(order)
-            LIMIT 1;
+            LIMIT \(failedIDs.count + 1);
             """
         let statement = try NativeAudioPrivacyRead.prepare(db, sql: sql, statusIndex: id == nil)
         defer { sqlite3_finalize(statement) }
@@ -3612,14 +3627,30 @@ public actor AudioTranscriptionQueries {
         let firstExcluded = sqlite3_bind_parameter_count(statement) - Int32(ids.count) + 1
         if let id { sqlite3_bind_int64(statement, firstExcluded - 1, id) }
         for (offset, id) in ids.enumerated() { sqlite3_bind_int64(statement, firstExcluded + Int32(offset), id) }
-        let result = sqlite3_step(statement)
-        try Task.checkCancellation()
-        if result == SQLITE_DONE { return nil }
-        guard result == SQLITE_ROW else {
-            throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+        // Keep the indexed newest-first scan. At most N previously failed
+        // IDs can precede the first eligible row. Do not decode audio or bind
+        // an ever-growing list of SQL parameters to step over those IDs.
+        while true {
+            let result = sqlite3_step(statement)
+            try Task.checkCancellation()
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW else {
+                throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            if !failedIDs.isEmpty, failedIDs.contains(sqlite3_column_int64(statement, 0)) { continue }
+            var batch = try automaticBatch(from: statement)
+            if checkFaintRepair {
+                batch.hasPendingFaintBlankRepair = sqlite3_column_int(statement, 12) == 1
+            }
+            return batch
         }
-        return try automaticBatch(from: statement)
     }
+
+    private static let pendingFaintBlankRepairSQL = """
+        transcript_status = 'needs_repair' AND transcription_pass = 1 AND audio_variant = 'raw'
+        AND text = '' AND batch_audio_path IS NULL AND session_id IS NULL AND confidence IS NULL
+        AND quality_flags = '\(AudioPreparationMetadata.faintBlankPending)'
+        """
 
     private static let automaticBatchColumns = """
         id, start_time, end_time, source, audio_path, audio_size,
@@ -5652,6 +5683,8 @@ public struct UntranscribedBatch: Sendable {
     }
     public let windowedExcerpt: Excerpt?
     public var needsFirstPassRepair: Bool { retainedFirstPass != nil }
+    /// Exact evidence on recent or reserved repair reads. Other selectors cannot claim a protected slot.
+    package fileprivate(set) var hasPendingFaintBlankRepair = false
 
     /// Build the expected snapshot from the actual committed Live arrival,
     /// never from current text that someone could have edited in the meantime.

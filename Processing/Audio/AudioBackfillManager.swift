@@ -8,6 +8,7 @@ import Storage
 /// Owner: PROCESSING agent
 public actor AudioBackfillManager {
 
+    private static let recentRefreshLimit = 3
     private let transcriptionService: any TranscriptionProtocol
     private let transcriptionQueries: AudioTranscriptionQueries
     private let audioWriter: AudioSegmentWriter
@@ -15,6 +16,7 @@ public actor AudioBackfillManager {
     private let windowedQualityReader: WindowedExcerptQualityReader?
     private var isRunning = false
     private var resumeAfterUnreadable: (milliseconds: Int64, id: Int64)?
+    private var failedRecentIDs: Set<Int64> = []
 
     public struct BackfillResult: Sendable {
         public let attemptedCount: Int
@@ -49,7 +51,7 @@ public actor AudioBackfillManager {
     /// Refresh current drafts only. Each recording gets one reading, with
     /// enhancement left in the durable repair queue if still needed.
     public func processRecentSpeechBatches(now: Date = Date()) async -> BackfillResult {
-        await processPendingBatches(maxBatches: 3, recentSpeechAt: now)
+        await processPendingBatches(maxBatches: Self.recentRefreshLimit, recentSpeechAt: now)
     }
 
     /// A click is permission for this exact recording only. It must never move
@@ -102,7 +104,10 @@ public actor AudioBackfillManager {
         var totalSentences = 0
         var attemptedBatches = 0
         var cursor = recentSpeechAt == nil ? resumeAfterUnreadable : nil
+        var queryFailed = false
         var recentAttemptedIDs: [Int64] = []
+        var recentFailures: [Int64] = []
+        var deferredIDs: Set<Int64> = recentSpeechAt == nil ? [] : failedRecentIDs
 
         // Process in pages of 10 to avoid loading too many at once
         let pageSize = 10
@@ -117,7 +122,7 @@ public actor AudioBackfillManager {
                 try BackgroundProcessingContext.checkCancellation()
                 if let recentSpeechAt {
                     let batch = try await transcriptionQueries.getNewestSpeechPendingBatchWithoutText(
-                        now: recentSpeechAt, excluding: recentAttemptedIDs)
+                        now: recentSpeechAt, excluding: recentAttemptedIDs, deferring: deferredIDs)
                     batches = batch.map { [$0] } ?? []
                 } else {
                     batches = try await transcriptionQueries.getUntranscribedBatches(limit: fetchLimit, after: cursor)
@@ -127,11 +132,18 @@ public actor AudioBackfillManager {
                 break
             } catch {
                 totalFailed += 1
+                queryFailed = true
                 Log.error("[AudioBackfill] Failed to query untranscribed batches", category: .processing)
                 break
             }
 
             if batches.isEmpty {
+                // Give repaired originals a turn once the rest of the day is
+                // exhausted. Never repeat an ID within this button press.
+                if !deferredIDs.isEmpty {
+                    deferredIDs.removeAll()
+                    continue
+                }
                 // A paced run can start after a previously unreadable original.
                 // Once it reaches the end, give that older original another turn.
                 if recentSpeechAt == nil, cursor != nil, attemptedBatches == 0 {
@@ -159,6 +171,7 @@ public actor AudioBackfillManager {
                 case .unreadableVerifiedMedia:
                     totalFailed += 1
                     if recentSpeechAt == nil { resumeAfterUnreadable = cursor }
+                    else { recentFailures.append(batch.id) }
                 case .transcribed(let sentenceCount):
                     totalProcessed += 1
                     totalSentences += sentenceCount
@@ -170,6 +183,7 @@ public actor AudioBackfillManager {
                     break
                 case .failed:
                     totalFailed += 1
+                    if recentSpeechAt != nil { recentFailures.append(batch.id) }
                 }
             }
 
@@ -177,6 +191,20 @@ public actor AudioBackfillManager {
         }
 
         Log.info("[AudioBackfill] Complete: \(totalProcessed) transcribed, \(totalSilence) silence, \(totalFailed) failed, \(totalSentences) total sentences", category: .processing)
+
+        // A full refresh can make progress and still encounter failed rows.
+        // Skip only those IDs next time. Do not skip a new arrival between
+        // them, or advance on a query error, cancellation or deferral.
+        if recentSpeechAt != nil, !queryFailed, !Task.isCancelled, totalDeferred == 0 {
+            if recentAttemptedIDs.count == Self.recentRefreshLimit, !recentFailures.isEmpty {
+                if deferredIDs.count + recentFailures.count > AudioTranscriptionQueries.recentRetryCapacity {
+                    deferredIDs.removeAll()
+                }
+                failedRecentIDs = deferredIDs.union(recentFailures)
+            } else {
+                failedRecentIDs.removeAll()
+            }
+        }
 
         return BackfillResult(
             attemptedCount: attemptedBatches,
