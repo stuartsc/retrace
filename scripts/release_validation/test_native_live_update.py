@@ -115,7 +115,7 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("Database/Context/CompanionCandidatePersistence.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Database/Tests/CompanionEligibilityTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("UI/Tests/LiveContextRecordingFixture.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2701.3.4")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2701.3.5")
         self.assertIn("Database/AudioPrivacyCleanup.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Storage/Audio/RegisteredAACEncoder.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("UI/ViewModels/SimpleTimelineViewModel.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)

@@ -9,8 +9,8 @@ import XCTest
 @testable import App
 
 /// From a committed recording to the same search entry point used by Timeline.
-/// Final recognition events are controlled. AAC, native coverage, SQLite/FTS,
-/// query parsing, revision selection and exact result revalidation are real.
+/// Final recognition events are controlled. Audio storage, native coverage,
+/// SQLite/FTS, query parsing, revision selection and exact revalidation are real.
 final class SavedDraftSearchLatencyTests: XCTestCase {
     func testBothSavedDraftsReachTimelineSearchWith500WaitingAndNoQualityPermit() async throws {
         try await checkSearch(runs: 5, delayNativeInput: false)
@@ -20,14 +20,50 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
         try await checkSearch(runs: 1, delayNativeInput: true)
     }
 
-    private func checkSearch(runs: Int, delayNativeInput: Bool) async throws {
+    #if DEBUG
+    func testRegisteredAACDraftsReachSearchFromFirstCommitThroughManifestRelease() async throws {
+        try await checkSearch(runs: 2, delayNativeInput: true, media: .registeredAAC)
+    }
+
+    func testRecoveryPCMDraftsReachSearchFromFirstCommitThroughManifestRelease() async throws {
+        try await checkSearch(runs: 2, delayNativeInput: true, media: .recoveryPCM)
+    }
+    func testRegisteredDraftWaitsForItsManifestBeforeAppearingInSearch() async throws {
+        try await checkSearch(runs: 1, delayNativeInput: false, media: .registeredAAC, inspectHold: true)
+    }
+
+    func testRecoveryDraftWaitsForItsManifestBeforeAppearingInSearch() async throws {
+        try await checkSearch(runs: 1, delayNativeInput: false, media: .recoveryPCM, inspectHold: true)
+    }
+    #endif
+
+    private enum Media: String { case ordinaryAAC, registeredAAC, recoveryPCM }
+
+    private static func search(for source: AudioSource, at origin: Date) -> SearchQuery {
+        SearchQuery(text: source == .microphone ? "courier" : "Keira",
+            filters: .init(startDate: origin, endDate: origin.addingTimeInterval(15)), limit: 4)
+    }
+
+    private func checkSearch(runs: Int, delayNativeInput: Bool, media: Media = .ordinaryAAC,
+                             inspectHold: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Retrace-DraftSearch-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let services = ServiceContainer(databasePath: root.appendingPathComponent("test.db").path,
                                        storageConfig: .init(storageRootPath: root.path))
         let database = await services.database
+        #if DEBUG
+        if media != .ordinaryAAC {
+            // Use the actual registration and privacy services with a private
+            // store, stopping before the device and background workers start.
+            await services.setInitializationBoundaryForTesting(remainder: {})
+            try await services.initialize()
+        } else {
+            try await database.initialize()
+        }
+        #else
         try await database.initialize()
+        #endif
         let pointer = await database.getConnection()
         let db = try XCTUnwrap(pointer)
         let queries = AudioTranscriptionQueries(db: db)
@@ -36,8 +72,19 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
             retraceImageExtractor: HEVCStorageExtractor(storageRoot: root.path), database: database)
         try await adapter.initialize()
         await services.installTranscriptCommandTestAdapter(adapter)
+        func closeStore() async throws {
+            if media != .ordinaryAAC {
+                try await services.shutdown()
+            } else {
+                await adapter.shutdown()
+                try await database.close()
+            }
+        }
         let coordinator = AppCoordinator(services: services)
         let writer = AudioSegmentWriter(storageRoot: root)
+        #if DEBUG
+        if media == .recoveryPCM { await writer.simulateUnsupportedAACForTesting() }
+        #endif
         let fixture = try DraftFixture.load()
         // Metadata creates contention for the real worker selector. Only the
         // two fresh sources under measurement need unique, real captured media.
@@ -73,8 +120,27 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                 let receipts = DraftReceipts()
                 let manager = AudioProcessingManager(transcriptionService: unavailableWorker, transcriptionQueries: queries,
                     audioWriter: writer, governor: governor, config: .init(maxBufferDuration: 15), onPersistedBatch: { receipt in
-                        await receipts.set(receipt)
+                        if !inspectHold { await receipts.set(receipt) }
                     })
+                if media != .ordinaryAAC {
+                    let reader = try await services.registeredAudioReader()
+                    await manager.setWindowedQualityReader(services.windowedQualityReader())
+                    let attached = await manager.setPersistedBatchRegistration { receipt in
+                        if inspectHold {
+                            // This callback has not returned the manifest yet.
+                            // The insertion is durable, but it cannot publish text.
+                            let row = try await queries.getRetainedFirstPassEntry(id: receipt.rawBatchID)
+                            XCTAssertEqual(row?.transcriptStatus, "awaiting_media")
+                            XCTAssertEqual(row?.audioPath, receipt.relativePath)
+                            XCTAssertEqual(row?.text, "")
+                            let page = try await coordinator.searchAudio(query: Self.search(for: receipt.source, at: origin))
+                            XCTAssertTrue(page.hits.isEmpty)
+                            await receipts.set(receipt)
+                        }
+                        return try await reader.register(receipt)
+                    }
+                    XCTAssertTrue(attached)
+                }
                 let mic = FirstPassFinalizationFixture(.pendingOnce, text: fixture.expectedText(.microphone))
                 let mac = FirstPassFinalizationFixture(.pendingOnce, text: fixture.expectedText(.system))
                 let live: LiveTranscriptionController? = delayNativeInput
@@ -105,10 +171,18 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                             source: source, sampleIdentity: identity, systemAudioAdmission: source == .system ? admission : nil,
                             microphoneRouteAdmission: source == .microphone && delayNativeInput ? admission : nil))
                         let receipt = try await receipts.awaitReceipt(source)
+                        switch media {
+                        case .ordinaryAAC:
+                            XCTAssertTrue(receipt.relativePath.hasSuffix(".m4a"))
+                            XCTAssertFalse(RegisteredAACPath.requiresManifest(receipt.relativePath))
+                        case .registeredAAC:
+                            XCTAssertTrue(RegisteredAACPath.requiresManifest(receipt.relativePath))
+                        case .recoveryPCM:
+                            XCTAssertTrue(AudioRecoveryPath.isRecording(receipt.relativePath))
+                        }
                         let window = try XCTUnwrap(trace.timing(for: receipt.rawBatchID))
                         let text = fixture.expectedText(source)
-                        let query = SearchQuery(text: source == .microphone ? "courier" : "Keira",
-                            filters: .init(startDate: origin, endDate: origin.addingTimeInterval(15)), limit: 4)
+                        let query = Self.search(for: source, at: origin)
                         var polls = 0
                         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
                         while true {
@@ -126,16 +200,20 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
                                 XCTAssertEqual(exact.source, source)
                                 let pcm = try AudioFileDecoder.decodeToPCM(fileURL: root.appendingPathComponent(receipt.relativePath))
                                 XCTAssertEqual(pcm.data.count, 240_000 * 2)
+                                if media == .recoveryPCM { XCTAssertEqual(pcm.data, samples) }
                                 XCTAssertGreaterThanOrEqual(seen, window.completed)
+                                if inspectHold { break } // An intentional registration hold is not a speed sample.
                                 let elapsed = Double(seen - window.completed) / 1_000_000
                                 let upper = Double(seen - window.began) / 1_000_000
-                                observations.append(String(format: "DRAFT_SEARCH_SAMPLE source=%@ run=%d postcommit_ms=%.3f upper_ms=%.3f polls=%d",
-                                    source.rawValue, run + 1, elapsed, upper, polls))
+                                observations.append(String(format: "DRAFT_SEARCH_SAMPLE source=%@ run=%d postcommit_ms=%.3f upper_ms=%.3f polls=%d media=%@",
+                                    source.rawValue, run + 1, elapsed, upper, polls, media.rawValue))
                                 XCTAssertLessThan(upper, 2_000, "Upper bound includes the raw recording transaction")
                                 break
                             }
                             guard ContinuousClock.now < deadline else {
-                                XCTFail("No saved \(source.rawValue) draft in Timeline search. \(page.notice ?? "")")
+                                let row = try await queries.getRetainedFirstPassEntry(id: receipt.rawBatchID)
+                                XCTFail("No \(source.rawValue) hit. State \(row?.transcriptStatus ?? "missing"), " +
+                                        "has text \(row?.text.isEmpty == false), search notice \(page.notice != nil)")
                                 throw DraftTestError.missingHit
                             }
                             try await Task.sleep(for: .milliseconds(5))
@@ -164,14 +242,12 @@ final class SavedDraftSearchLatencyTests: XCTestCase {
             XCTAssertGreaterThan(requested, 0)
         } catch {
             sqlite3_trace_v2(db, 0, nil, nil)
-            await adapter.shutdown()
-            try await database.close()
+            try await closeStore()
             throw error
         }
         sqlite3_trace_v2(db, 0, nil, nil)
-        await adapter.shutdown()
-        try await database.close()
-        XCTAssertEqual(observations.count, 2 * runs)
+        try await closeStore()
+        XCTAssertEqual(observations.count, inspectHold ? 0 : 2 * runs)
         print(observations.joined(separator: "\n"))
     }
 
@@ -285,6 +361,14 @@ private final class RawAudioCommitTrace: @unchecked Sendable {
     private var times: [Int64: Timing] = [:]
     func timing(for id: Int64) -> Timing? { lock.withLock { times[id] } }
 
+    // Plain AAC commits a pending row directly. Registered AAC and recovery
+    // PCM first commit the original with a bound status, then publish its
+    // manifest. Include that wait by timing from the earlier transaction.
+    private static func isRawRecordingInsert(_ sql: String) -> Bool {
+        (sql.hasPrefix("INSERT INTO audio_captures (") && sql.contains("'pending', 'raw'"))
+            || (sql.hasPrefix("INSERT INTO main.audio_captures(") && sql.contains("'raw'"))
+    }
+
     func install(_ db: OpaquePointer) throws {
         let code = sqlite3_trace_v2(db, UInt32(SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE), { kind, opaque, statement, detail in
             guard let opaque, let statement else { return 0 }
@@ -302,7 +386,7 @@ private final class RawAudioCommitTrace: @unchecked Sendable {
                     trace.started = AudioCaptureClock.nowNanos()
                     trace.inserted = nil
                 }
-            } else if sql.hasPrefix("INSERT INTO audio_captures ("), sql.contains("'pending', 'raw'"),
+            } else if RawAudioCommitTrace.isRawRecordingInsert(sql),
                       sqlite3_get_autocommit(writer) == 0, sqlite3_changes(writer) == 1 {
                 trace.lock.withLock { trace.inserted = sqlite3_last_insert_rowid(writer) }
             } else if sql.hasPrefix("COMMIT") || sql.hasPrefix("ROLLBACK") {

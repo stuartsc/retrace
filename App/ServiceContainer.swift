@@ -1357,13 +1357,10 @@ public actor ServiceContainer {
     }
 
     private func readWindowedQualityAudio(_ batch: UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data) {
-        guard let connection = await database.getConnection() else {
-            throw MarkerAudioMediaError.unavailable
-        }
-        let queries = AudioTranscriptionQueries(db: connection)
+        let reader = try getPendingAudioSelectionReader()
         let markers = try timelineMarkers(), media = try registeredAudioReader()
-        return try await WindowedExcerptAudio.readRegistered(batch, storeID: database.activityStoreID(),
-            queries: queries, markers: markers, media: media)
+        return try await reader.readRegisteredRecording(batch, storeID: database.activityStoreID(),
+                                                         markers: markers, media: media)
     }
 
     public func markerMedia() async throws -> MarkerAudioMediaService {

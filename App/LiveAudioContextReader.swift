@@ -121,6 +121,18 @@ public actor LiveAudioContextReader: PendingAudioQueueReading, AutomaticAudioRev
         try await automaticRead { try await $0.pendingRawBatchMatches(batch) }
     }
 
+    /// Each identity check runs on our read connection. Do not borrow an
+    /// unrelated transaction from the capture writer or hold a SQLite
+    /// transaction across the media read. The writer validates again at commit.
+    func readRegisteredRecording(_ batch: UntranscribedBatch, storeID: UUID,
+                                 markers: TimelineMarkerService, media: MarkerAudioMediaService) async throws
+        -> (manifest: AudioMediaManifest, bytes: Data) {
+        try await automaticRead { queries in
+            try await WindowedExcerptAudio.readRegistered(batch, storeID: storeID, queries: queries,
+                                                          markers: markers, media: media)
+        }
+    }
+
     public func getRetainedFirstPassEntry(id: Int64) async throws -> AudioTranscription? {
         try await automaticRead { try await $0.getRetainedFirstPassEntry(id: id) }
     }

@@ -1051,6 +1051,21 @@ public actor AudioProcessingManager {
         try await queries.noteBlankRetirement(recording, receipt: result)
     }
 
+    /// A failed registration check does not establish that the audio is
+    /// undecodable. Keep this classification local to the verified read.
+    static func nativeReadFailure(_ error: any Error) -> NativeDraftReceipt.Save {
+        switch error {
+        case is CancellationError: return .cancelled
+        case AudioContextReadError.connectionBusy: return .readerBusy
+        case AudioContextReadError.budgetExceeded: return .readBudget
+        case AudioContextReadError.closed: return .readerMissing
+        case is AudioPrivacyIntervalError: return .privacyCheck
+        case PendingAudioCompletionError.staleRow: return .staleRow
+        case is ExactAudioDecodeError: return .decodeFailed
+        default: return .verificationFailed
+        }
+    }
+
     private func scheduleNativePublication(_ persisted: PersistedAudioBatch) {
         guard governor != nil, let id = persisted.rawBatchID,
               persisted.windowedExcerpt != nil || nativeFirstPassBatches[id] != nil,
@@ -1091,7 +1106,13 @@ public actor AudioProcessingManager {
                             outcome = .readerMissing
                             throw PendingAudioCompletionError.staleRow
                         }
-                        let verified = try await reader.decode(row, at: url)
+                        let verified: (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia)
+                        do {
+                            verified = try await reader.decode(row, at: url)
+                        } catch {
+                            outcome = Self.nativeReadFailure(error)
+                            throw error
+                        }
                         publicationBatch.verifiedQualityMedia = verified.media
                         decoded = AudioBatch(audioData: verified.audio.data, source: row.source,
                             startTimestamp: row.startTime, endTimestamp: row.endTime, duration: verified.audio.duration,
