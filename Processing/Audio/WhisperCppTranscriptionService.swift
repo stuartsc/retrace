@@ -25,7 +25,6 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
     internal static let defaultUseGPU = false
     internal static let recallFirstNoSpeechThreshold: Float = 1.0
     internal static let recallFirstLogprobThreshold: Float = -10.0
-    internal static let recallFirstEntropyThreshold: Float = 8.0
     internal static let recallFirstTemperatureIncrement: Float = 0.2
     internal static let recallFirstMaxInitialTimestamp: Float = 1.0
     private static let metalBackendAvailable = WhisperCppTranscriptionService.probeMetalBackend()
@@ -679,7 +678,9 @@ public actor WhisperCppTranscriptionService: TranscriptionProtocol {
         params.no_context = true
         params.no_speech_thold = recallFirstNoSpeechThreshold
         params.logprob_thold = recallFirstLogprobThreshold
-        params.entropy_thold = recallFirstEntropyThreshold
+        // Keep whisper.cpp's native repetition check. It rejects readings BELOW
+        // the threshold, using at most 32 tokens (maximum entropy ln(32)).
+        // An unreachable threshold forces even fluent speech into random retries.
         params.temperature_inc = recallFirstTemperatureIncrement
         params.max_initial_ts = recallFirstMaxInitialTimestamp
     }

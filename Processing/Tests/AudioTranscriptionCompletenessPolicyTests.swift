@@ -771,7 +771,6 @@ final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
     func testWhisperDecoderPolicyDisablesInternalNoSpeechSkip() {
         XCTAssertEqual(WhisperCppTranscriptionService.recallFirstNoSpeechThreshold, 1.0)
         XCTAssertLessThanOrEqual(WhisperCppTranscriptionService.recallFirstLogprobThreshold, -10.0)
-        XCTAssertGreaterThanOrEqual(WhisperCppTranscriptionService.recallFirstEntropyThreshold, 8.0)
     }
 
     func testAutoLanguageHintUsesTranscriptionModeNotDetectionOnlyMode() {

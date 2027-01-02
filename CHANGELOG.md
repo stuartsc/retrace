@@ -6,6 +6,8 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep Whisper’s built-in repetition check. A setting above its maximum score forced good readings of longer speech through repeated, less predictable retries. The rule for checking faint speech is unchanged.
+
 - Recover a newly recorded AAC file after an interrupted save. Journal its exact sample identity and digest before writing the single audio copy. Recheck the complete recording before releasing any recovered text. A failed final sync can no longer create a second copy of the words through the fallback.
 - Keep verified audio remaining after a partial erasure available to local transcription. Check the current media generation again at publication, and keep the recording clock available when the Pause & review control is hidden.
 - Stop a scheduled slow review from updating a transcript after its minute has expired, even if the Mac sleeps or a load check arrives late. A fresh recording can use the slot once the earlier work has stopped.
