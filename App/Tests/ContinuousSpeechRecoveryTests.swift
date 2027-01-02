@@ -27,7 +27,7 @@ final class ContinuousSpeechRecoveryTests: XCTestCase {
         XCTAssertEqual(manifest?.sha256, draftRequest.encodedSHA256)
         let unpublished = try await queries.searchTranscriptions(query: "lighthouse")
         XCTAssertTrue(unpublished.isEmpty)
-        try await waitForSavedWaiter(fixture.governor, "saved speech waiting in the governor")
+        try await waitForSavedWaiter(fixture, kind: .freshTranscription, "saved speech waiting in the governor")
 
         for _ in 0..<25 { await fixture.previewSecond() }
         let blocked = await governor.snapshot()
@@ -88,16 +88,18 @@ final class ContinuousSpeechRecoveryTests: XCTestCase {
         await fixture.previewSecond()
         let older = try await capturePending(fixture, at: now.addingTimeInterval(-3_600))
         releaseThirdCommit.continuation.finish()
-        try await waitForSavedWaiter(fixture.governor, "initial older recording reservation")
+        try await waitForSavedWaiter(fixture, kind: .overdueTranscription, "initial older recording reservation")
 
         let first = try await capturePending(fixture, at: now.addingTimeInterval(-10))
+        try await waitForSavedWaiter(fixture, kind: .freshTranscription, "first fresh recording waiting in the governor")
         try await advancePreviewToCommit(fixture, at: 3, maximumSeconds: 40, expected: first.audioPath,
             failure: "The first fresh recording never passed the older reservation")
-        try await waitForSavedWaiter(fixture.governor, "older recording reserved again after the first fresh turn")
+        try await waitForSavedWaiter(fixture, kind: .overdueTranscription, "older recording reserved again after the first fresh turn")
 
         // The first overtake has protected the next older reservation. The new
         // first-pass row must still get a turn once the native cooldown ends.
         let second = try await capturePending(fixture, at: now.addingTimeInterval(-8))
+        try await waitForSavedWaiter(fixture, kind: .freshTranscription, "second fresh recording waiting in the governor")
         for _ in 0..<89 { await fixture.previewSecond() }
         let resting = await fixture.governor.snapshot()
         XCTAssertNil(resting.activeKind)
@@ -151,9 +153,13 @@ final class ContinuousSpeechRecoveryTests: XCTestCase {
         return try XCTUnwrap(pending)
     }
 
-    private func waitForSavedWaiter(_ governor: BackgroundProcessingGovernor, _ event: String) async throws {
-        _ = try await waitFor(event) {
-            let status = await governor.snapshot()
+    private func waitForSavedWaiter(_ fixture: ContinuousSpeechFixture, kind: BackgroundProcessingKind,
+                                    _ event: String) async throws {
+        let _: Bool = try await waitFor(event) {
+            // The single worker awaits each acquire before requesting another. Once
+            // the requested kind changes, the old waiter has already been removed.
+            guard await fixture.probe.lastRequestedKind == kind else { return nil }
+            let status = await fixture.governor.snapshot()
             return status.waitingCount == 1 && status.activeKind == nil && status.waitReason == .audioPacing ? true : nil
         }
     }
@@ -193,7 +199,7 @@ final class ContinuousSpeechRecoveryTests: XCTestCase {
         let transcriber = ContinuousSpeechTranscriber(release: releaseInference?.stream)
         let manager = AudioProcessingManager(transcriptionService: transcriber,
             transcriptionQueries: queries, audioWriter: AudioSegmentWriter(storageRoot: root),
-            governor: governor, config: .init(maxBufferDuration: 1))
+            governor: ObservedSpeechGovernor(governor: governor, probe: probe), config: .init(maxBufferDuration: 1))
         let registered = await manager.setPersistedBatchRegistration { try await media.register($0) }
         XCTAssertTrue(registered)
         await manager.setWindowedQualityReader(.init(privacyPermit: { try privacy.permit() },
@@ -287,6 +293,9 @@ private struct ContinuousSpeechTimeout: Error {
 private actor ContinuousSpeechProbe {
     private var drafts: [UUID: NativeFirstPassBatch] = [:]
     private(set) var commits: [CommittedAudioBatchReceipt] = []
+    private(set) var lastRequestedKind: BackgroundProcessingKind?
+
+    func recordRequest(_ kind: BackgroundProcessingKind) { lastRequestedKind = kind }
 
     func draft(for recording: UUID) -> NativeFirstPassBatch? { drafts[recording] }
 
@@ -301,6 +310,32 @@ private actor ContinuousSpeechProbe {
 
     func commit(at ordinal: Int) -> CommittedAudioBatchReceipt? {
         commits.indices.contains(ordinal) ? commits[ordinal] : nil
+    }
+}
+
+private struct ObservedSpeechGovernor: FreshTranscriptionProgressReporting {
+    let governor: BackgroundProcessingGovernor
+    let probe: ContinuousSpeechProbe
+
+    func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
+        await probe.recordRequest(kind)
+        return try await governor.acquire(kind)
+    }
+
+    func tryAcquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit? {
+        try await governor.tryAcquire(kind)
+    }
+
+    func isRestingPacedTranscription(_ kind: BackgroundProcessingKind) async -> Bool {
+        await governor.isRestingPacedTranscription(kind)
+    }
+
+    func release(_ permit: BackgroundProcessingPermit) async { await governor.release(permit) }
+
+    func mayContinue(_ permit: BackgroundProcessingPermit) async -> Bool { await governor.mayContinue(permit) }
+
+    func noteFreshTranscriptionCommitted(_ permit: BackgroundProcessingPermit) async {
+        await governor.noteFreshTranscriptionCommitted(permit)
     }
 }
 
