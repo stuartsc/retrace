@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- A first reading that detected a faint voice but returned no words can now share a reserved retry with unfinished drafts, even during continuous recording. The retry uses the existing processing allowance. Ordinary quiet recordings stay out of this priority slot.
 - On reopening a conversation, recheck a previously verified repeated ending immediately. Both recordings remain playable until their current words, audio and privacy state agree. Fresh recognition still gives way to scrolling and dictation.
 - A Dashboard refresh now reaches playable speech after a run of failed recordings. Each click still tries up to three. New arrivals keep priority, and the original files stay available for another attempt.
 - Keep a missed recording in line for its independent third reading even when newer speech arrives or the database is briefly busy. A changed source still invalidates the reading.

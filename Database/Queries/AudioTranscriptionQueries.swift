@@ -525,6 +525,7 @@ public actor AudioTranscriptionQueries {
             \(batch.windowedExcerpt == nil ? "" : "AND transcript_status = ?9")
             \(batch.retainedFirstPass == nil ? "" : "AND text = ?10 AND detected_language IS ?11")
             \(automaticStatus == nil ? "" : "AND transcript_status = ?12")
+            \(batch.hasPendingFaintBlankRepair ? "AND (\(Self.pendingFaintBlankRepairSQL))" : "")
             """) { statement in
             sqlite3_bind_int(statement, 7, batch.needsFirstPassRepair ? 1 : 0)
             if let excerpt = batch.windowedExcerpt {
@@ -3581,8 +3582,13 @@ public actor AudioTranscriptionQueries {
         }
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let order = newestFirst ? "DESC" : "ASC"
+        // Only recent repairs and exact reservations can take the protected
+        // turn. Keep the high-volume pending page (including its cursor)
+        // and oldest-first scans on the original, cheap projection.
+        let checkFaintRepair = status == "needs_repair" && (timeRange != nil || id != nil)
+        let repairColumn = checkFaintRepair ? ", " + Self.pendingFaintBlankRepairSQL : ""
         let sql = """
-            SELECT \(Self.automaticBatchColumns) FROM audio_captures
+            SELECT \(Self.automaticBatchColumns)\(repairColumn) FROM audio_captures
             WHERE transcript_status = ?
             \(timeRange == nil ? "" : "AND start_time BETWEEN ? AND ?")
             \(excludeLowEnergy ? "AND COALESCE(quality_flags, '') != ?" : "")
@@ -3632,9 +3638,19 @@ public actor AudioTranscriptionQueries {
                 throw DatabaseError.queryExecutionFailed(String(cString: sqlite3_errmsg(db)))
             }
             if !failedIDs.isEmpty, failedIDs.contains(sqlite3_column_int64(statement, 0)) { continue }
-            return try automaticBatch(from: statement)
+            var batch = try automaticBatch(from: statement)
+            if checkFaintRepair {
+                batch.hasPendingFaintBlankRepair = sqlite3_column_int(statement, 12) == 1
+            }
+            return batch
         }
     }
+
+    private static let pendingFaintBlankRepairSQL = """
+        transcript_status = 'needs_repair' AND transcription_pass = 1 AND audio_variant = 'raw'
+        AND text = '' AND batch_audio_path IS NULL AND session_id IS NULL AND confidence IS NULL
+        AND quality_flags = '\(AudioPreparationMetadata.faintBlankPending)'
+        """
 
     private static let automaticBatchColumns = """
         id, start_time, end_time, source, audio_path, audio_size,
@@ -5667,6 +5683,8 @@ public struct UntranscribedBatch: Sendable {
     }
     public let windowedExcerpt: Excerpt?
     public var needsFirstPassRepair: Bool { retainedFirstPass != nil }
+    /// Exact evidence on recent or reserved repair reads. Other selectors cannot claim a protected slot.
+    package fileprivate(set) var hasPendingFaintBlankRepair = false
 
     /// Build the expected snapshot from the actual committed Live arrival,
     /// never from current text that someone could have edited in the meantime.

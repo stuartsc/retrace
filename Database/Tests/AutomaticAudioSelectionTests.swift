@@ -18,6 +18,28 @@ final class AutomaticAudioSelectionTests: XCTestCase {
 
     override func tearDown() async throws { try await database.close() }
 
+    func testFaintReservationCannotOutliveItsRawBlankEvidence() async throws {
+        let id = try await seed(at: now.addingTimeInterval(-20))
+        try await queries.updateBatchOutcome(id: id, text: "", transcriptStatus: "needs_repair",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: AudioPreparationMetadata.faintBlankPending)
+        let selected = try await queries.getNewestRepairBatch(recentAt: now)
+        let batch = try XCTUnwrap(selected)
+        XCTAssertTrue(batch.hasPendingFaintBlankRepair)
+        let unchanged = try await queries.automaticPendingRawBatchMatches(batch, isRepair: true)
+        XCTAssertTrue(unchanged)
+        let reserved = try await queries.selectPendingAudio(.reservedRepair(id: id))
+        XCTAssertEqual(reserved?.hasPendingFaintBlankRepair, true)
+
+        // Keep the same file, time, words and repair flag. The generic
+        // repair still exists but has lost the authority for a protected turn.
+        try exec("UPDATE audio_captures SET quality_flags = quality_flags || ',other' WHERE id=\(id)")
+        let changed = try await queries.automaticPendingRawBatchMatches(batch, isRepair: true)
+        XCTAssertFalse(changed)
+        let other = try await queries.selectPendingAudio(.reservedRepair(id: id))
+        XCTAssertEqual(other?.needsFirstPassRepair, true)
+        XCTAssertEqual(other?.hasPendingFaintBlankRepair, false)
+    }
+
     func testRecentManualRetryUsesExactIDsBeyondSQLParameterPage() async throws {
         _ = try await seed(at: now.addingTimeInterval(-86_401))
         let oldest = try await seed(at: now.addingTimeInterval(-700))
