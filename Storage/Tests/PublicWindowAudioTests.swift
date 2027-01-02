@@ -49,9 +49,17 @@ final class PublicWindowAudioTests: XCTestCase {
     }
 
     func testExportPublicAACWindows() async throws {
+        try await exportPublicAAC(to: "RETRACE_PUBLIC_AAC_EXPORT", isolated: false)
+    }
+
+    func testExportPublicAACUtterances() async throws {
+        try await exportPublicAAC(to: "RETRACE_PUBLIC_AAC_UTTERANCES", isolated: true)
+    }
+
+    private func exportPublicAAC(to key: String, isolated: Bool) async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let exportPath = env["RETRACE_PUBLIC_AAC_EXPORT"] else {
-            throw XCTSkip("Set RETRACE_PUBLIC_AAC_EXPORT to measure the AAC path on the pinned public speech pack")
+        guard let exportPath = env[key] else {
+            throw XCTSkip("Set \(key) to measure the AAC path on the pinned public speech pack")
         }
         guard env["RETRACE_TEST_DISABLE_FILE_LOGGING"] == "1", env["RETRACE_TEST_NONINTERACTIVE"] == "1",
               let packPath = env["RETRACE_RECORDED_PASS_DIR"] else { throw Failure.invalidEnvironment }
@@ -71,7 +79,7 @@ final class PublicWindowAudioTests: XCTestCase {
         guard output >= 0 else { throw Failure.fileOperation("open export directory", errno) }
         defer { Darwin.close(output) }
 
-        let windows = try await Self.encodeWindows(clips: clips, output: output)
+        let windows = try await Self.encodeWindows(clips: clips, output: output, isolated: isolated)
         try Task.checkCancellation()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -133,7 +141,7 @@ final class PublicWindowAudioTests: XCTestCase {
         return clips
     }
 
-    private static func encodeWindows(clips: [Data], output: Int32) async throws -> [Window] {
+    private static func encodeWindows(clips: [Data], output: Int32, isolated: Bool) async throws -> [Window] {
         let files = FileManager.default
         let scratch = files.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("retrace-public-aac-\(UUID().uuidString)", isDirectory: true)
@@ -145,9 +153,17 @@ final class PublicWindowAudioTests: XCTestCase {
             if scratchNeedsCleanup { try? files.removeItem(at: scratch) }
         }
         let writer = AudioSegmentWriter(storageRoot: scratch, compactContainerPadding: true)
-        let leading = Data(count: 6_400 * bytesPerFrame)
-        let trailing = Data(count: 48_000 * bytesPerFrame)
-        let cohorts = [
+        let leading = Data(count: isolated ? 0 : 6_400 * bytesPerFrame)
+        let trailing = Data(count: isolated ? 0 : 48_000 * bytesPerFrame)
+        // Use the original clip boundaries so a restart test can deliver
+        // a recording and its verified neighbour as two separate files.
+        var offset = 0
+        let utterances = clips.map { clip in
+            let start = offset
+            offset += clip.count / bytesPerFrame
+            return start..<offset
+        }
+        let cohorts = isolated ? [("utterance", utterances)] : [
             ("adjacent", sharedWindows + [1_443_040..<1_672_319]),
             ("room", sharedWindows + [1_443_040..<1_683_360, 1_603_360..<1_819_519])
         ]
