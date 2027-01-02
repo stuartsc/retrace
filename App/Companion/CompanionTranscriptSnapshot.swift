@@ -9,7 +9,7 @@ public enum CompanionTranscriptSnapshot {
                                            source: AudioSource = .microphone) throws -> [V23TranscriptReference] {
         guard (1...1024).contains(rows.count), Set(rows.map(\.id)).count == rows.count,
               let path = rows.first.flatMap(firstPassMediaPath), !path.isEmpty, path.utf8.count <= 1024,
-              !path.contains("\0"), rows.allSatisfy({ row in
+              !path.contains("\0"), AudioPrivacySuccessorPath.generation(path) == nil, rows.allSatisfy({ row in
                   source.isNativeCaptureTrack && row.source == source && row.transcriptionPass == 1 && firstPassMediaPath(row) == path &&
                   !AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) &&
                   (["transcribed", "needs_repair"].contains(row.transcriptStatus) ||
@@ -43,7 +43,8 @@ public enum CompanionTranscriptSnapshot {
     /// Search can return rows that are still waiting for local repair.
     /// Their state is normal and must not abort a neighbour's context proof.
     static func permitsContextReference(_ row: AudioTranscription) -> Bool {
-        !AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags) &&
+        (row.batchAudioPath ?? row.audioPath).flatMap(AudioPrivacySuccessorPath.generation) == nil &&
+            !AudioPreparationMetadata.isLocalConfirmedWording(row.qualityFlags) &&
             !AudioPreparationMetadata.hasMixedCaption(row.qualityFlags) &&
             (row.transcriptStatus == "transcribed" || isNativeDraft(row))
     }

@@ -5,6 +5,11 @@ import Foundation
 
 // MARK: - Audio Models
 
+/// Result of one explicit Timeline request. No case authorises media removal.
+public enum SelectedTranscriptionResult: Sendable, Equatable {
+    case saved, reviewQueued, noSpeechDetected, changed, verificationUnavailable, modelUnavailable, busy, failed, cancelled
+}
+
 /// Presentation rules only. These never classify audio or authorise removal.
 public enum TranscriptDisplayText {
     /// Detailed history can show labelled sounds, but never decoder sentinels.

@@ -10,6 +10,57 @@ import XCTest
 
 final class ConfirmedAudioBoundaryTests: XCTestCase {
     #if DEBUG
+    func testHiddenReviewControlRetainsHardwareProofAfterAnEarlierErasure() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = DatabaseManager(testingUnencryptedDatabasePath: root.appendingPathComponent("fixture.sqlite").path)
+        try await database.initialize()
+        let pointer = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(pointer))
+        let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
+        let interval = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: interval, clickedAt: click.date, clock: click)
+        _ = try await database.prepareAudioPrivacyMedia(id: interval)
+        _ = try await database.confirmAudioErasure(id: interval, peer: nil)
+
+        // The review control is hidden. AudioBufferManager still supplies the
+        // original tap clock for safe retries. Never infer it from civil time.
+        let start = click.date.addingTimeInterval(30)
+        let range = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(),
+            startSample: 0, sampleCount: 16_000, sampleRate: 16_000, approximateOrigin: start)
+        func receipt(at nanos: UInt64?) -> RecoveryRecording {
+            let clock = nanos.map { AudioPrivacySampleMap(boot: click.boot,
+                packets: [.init(frame: 0, count: 16_000, nanos: $0, uncertainty: 0)]) }
+            let batch = AudioBatch(audioData: Data(count: 32_000), source: .microphone, startTimestamp: start,
+                endTimestamp: start.addingTimeInterval(1), duration: 1, sampleRate: 16_000, channels: 1,
+                sourceRanges: [.init(source: range, batchStartSample: 0)], privacySampleMap: nil, recoverySampleMap: clock)
+            let id = UUID()
+            let path = "audio/2027/01/15/batch_1800000030000_microphone_\(id.uuidString.lowercased())_bound1.m4a"
+            return batch.recoveryIntent(id: id, path: path, bytes: 1024,
+                digest: String(repeating: "e", count: 64), deferForLowEnergy: false)
+        }
+        for bad in [receipt(at: nil), receipt(at: click.nanos - 3_000_000_000)] {
+            do {
+                _ = try await queries.commitRecoveryRecording(bad)
+                XCTFail("Missing or erased hardware time cannot be replaced by the later wall clock")
+            } catch is AudioPrivacyIntervalError {}
+        }
+        let fresh = receipt(at: click.nanos + 30_000_000_000)
+        XCTAssertNotNil(fresh.privacySampleMap)
+        let saved = try await queries.commitRecoveryRecording(fresh)
+        let id = try XCTUnwrap(saved)
+        let entry = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(entry?.transcriptStatus, "awaiting_media")
+        let pending = try await queries.getUntranscribedBatches()
+        XCTAssertTrue(pending.isEmpty)
+        try await queries.acknowledgeRecoveryManifest(fresh, rawID: id)
+        let ready = try await queries.getUntranscribedBatches()
+        XCTAssertEqual(ready.map(\.id), [id])
+        XCTAssertFalse(try XCTUnwrap(ready.first).requiresVerifiedRecoveryPCM)
+        try await database.close()
+    }
+
     func testStagedRecoveryWaveErasesAllSamplesWithoutARecordingRow() async throws {
         try await eraseStagedRecovery(leadingFrames: 0, commitBeforeHold: false)
     }
@@ -22,7 +73,17 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         try await eraseStagedRecovery(leadingFrames: 48_000, commitBeforeHold: false, overlapsEarlierCut: true)
     }
 
-    private func eraseStagedRecovery(leadingFrames: Int64, commitBeforeHold: Bool, overlapsEarlierCut: Bool = false) async throws {
+    func testInterruptedRegisteredAACRespectsReadersAndKeepsExactSurvivorAfterCrash() async throws {
+        try await eraseStagedRecovery(leadingFrames: 48_000, commitBeforeHold: true, aac: true)
+    }
+
+    func testInterruptedRegisteredAACNeverReappearsAfterAFullCutOrOverlappingCuts() async throws {
+        try await eraseStagedRecovery(leadingFrames: 0, commitBeforeHold: false, aac: true)
+        try await eraseStagedRecovery(leadingFrames: 48_000, commitBeforeHold: false, overlapsEarlierCut: true, aac: true)
+    }
+
+    private func eraseStagedRecovery(leadingFrames: Int64, commitBeforeHold: Bool, overlapsEarlierCut: Bool = false,
+                                    aac: Bool = false) async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -32,8 +93,9 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         try await db.initialize()
         let store = try await db.activityStoreID()
         let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: Date(timeIntervalSince1970: 1_800_000_000))
-        let stagedWAVE = try await Self.stageWAVE(root: root, click: click, leadingFrames: leadingFrames)
-        let (recording, originalURL, pcm, wav, writer) = stagedWAVE
+        let (recording, originalURL, _, originalBytes, writer) = try await Self.stageRecovery(
+            root: root, click: click, leadingFrames: leadingFrames, aac: aac)
+        XCTAssertEqual(recording.isRegisteredAAC, aac)
         let relative = recording.relativePath
         let connection = await db.getConnection()
         let recordingSQL = try XCTUnwrap(connection)
@@ -43,6 +105,7 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
             XCTAssertNotNil(raw)
         }
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
+        if aac { _ = try await markers.setCompanionEnrollment(enabled: true) }
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
             output: AudioPrivacyOutput(), check: { try await db.requireAudioPrivacyAccess(to: $0) })
         let interval = UUID()
@@ -94,7 +157,7 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
             _ = try await media.reconcileStagedRecovery(recording, interval: interval, click: click, database: db)
             XCTFail("A missing original without a retired cut must remain pending")
         } catch is AudioPrivacyIntervalError {}
-        try wav.write(to: originalURL)
+        try originalBytes.write(to: originalURL)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)
         _ = try await db.pendingPrivacyMedia(interval, after: nil)
         try PipelineSQL.execute(recordingSQL, """
@@ -166,27 +229,47 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
             let saved = try await reopenedMarkers.audioManifest(relativePath: survivorPath)
             let survivor = try XCTUnwrap(saved)
             XCTAssertEqual(survivor.frameCount, keptFrames)
-            XCTAssertTrue(survivor.hasRecoveryPCMOrigin)
+            XCTAssertEqual(survivor.hasRecoveryPCMOrigin, !aac)
             XCTAssertNil(survivor.originalZeroCoverage)
             let companion = try await reopenedMarkers.companionBatchCandidate(manifestID: survivor.id)
             XCTAssertNil(companion)
             let bytes = try await reopenedMedia.verifiedBytes(for: survivor)
-            let expected = try RecordingPCM.canonical24(RecordingPCM.encode(Data(pcm.prefix(Int(keptFrames) * 2))),
-                                                        expectedFrames: keptFrames)
+            let sourceSamples = try ExactAudioDecoder.canonical24(originalBytes, expectedFrames: recording.frameCount)
+            let expected = Data(sourceSamples.prefix(Int(keptFrames) * 3))
             XCTAssertEqual(try ExactAudioDecoder.canonical24(bytes, expectedFrames: keptFrames, requireALAC: true), expected)
             XCTAssertEqual(survivor.sourceRanges.map(\.source.startSample), [0])
             XCTAssertEqual(survivor.sourceRanges.map(\.source.sampleCount), [keptFrames])
+            if aac {
+                let selected = try await replay.getOldestUntranscribedBatch()
+                let pending = try XCTUnwrap(selected)
+                XCTAssertEqual(pending.audioPath, survivorPath)
+                let registered = try await WindowedExcerptAudio.readRegistered(pending, storeID: store,
+                    queries: replay, markers: reopenedMarkers, media: reopenedMedia)
+                XCTAssertEqual(registered.manifest, survivor)
+                XCTAssertEqual(registered.bytes, bytes)
+            }
         }
         try await reopenedMarkers.close()
         try await reopenedDB.close()
     }
     /// The transcript tests use the same staged WAVE and confirmed privacy-cut owner.
-    static func makeRecoveryQualitySurvivor(root: URL, database: DatabaseManager) async throws
+    static func makeRecoveryQualitySurvivor(root: URL, database: DatabaseManager, aac: Bool = false) async throws
         -> (manifest: AudioMediaManifest, bytes: Data, pcm: Data) {
         let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000,
             date: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)))
         let leadingFrames: Int64 = 48_000
-        let (recording, original, pcm, _, writer) = try await stageWAVE(root: root, click: click, leadingFrames: leadingFrames)
+        let (recording, original, pcm, originalBytes, writer) = try await stageRecovery(
+            root: root, click: click, leadingFrames: leadingFrames, aac: aac)
+        if aac {
+            let connection = await database.getConnection()
+            let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+            let erasedStart = recording.start.addingTimeInterval(Double(leadingFrames) / 16_000 + 0.25)
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Erasedfixturetoken",
+                startTime: erasedStart, endTime: erasedStart.addingTimeInterval(0.25), source: recording.source,
+                confidence: 0.99, words: [], audioPath: recording.relativePath, batchAudioPath: recording.relativePath)
+            let visible = try await queries.searchTranscriptions(query: "Erasedfixturetoken")
+            XCTAssertEqual(visible.count, 1)
+        }
         let store = try await database.activityStoreID()
         let markers = TimelineMarkerService(storageRoot: root, nativeStoreID: { store })
         let media = MarkerAudioMediaService(storageRoot: root, markers: markers, nativeStoreID: { store },
@@ -199,6 +282,13 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         XCTAssertTrue(retired)
         XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
         try await writer.finishRecoveryRecording(recording)
+        if aac {
+            let cleanup = try await database.retireConfirmedAudioText(id: interval)
+            XCTAssertTrue(cleanup.transcriptPagesClean)
+            let connection = await database.getConnection()
+            XCTAssertEqual(try PipelineSQL.integers(try XCTUnwrap(connection),
+                "SELECT COUNT(*) FROM audio_captures WHERE text='Erasedfixturetoken'"), [0])
+        }
         let directory = original.deletingLastPathComponent()
         let children = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         XCTAssertEqual(children.count, 1)
@@ -206,14 +296,20 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
         let path = (recording.relativePath as NSString).deletingLastPathComponent + "/" + name
         let saved = try await markers.audioManifest(relativePath: path)
         let manifest = try XCTUnwrap(saved)
-        XCTAssertTrue(manifest.hasRecoveryPCMOrigin)
+        XCTAssertEqual(manifest.hasRecoveryPCMOrigin, !aac)
         XCTAssertEqual(manifest.frameCount, leadingFrames)
         let bytes = try await media.verifiedBytes(for: manifest)
         try await markers.close()
+        if aac {
+            let sourcePCM = try ExactAudioDecoder.canonical24(originalBytes, expectedFrames: recording.frameCount)
+            XCTAssertEqual(try ExactAudioDecoder.canonical24(bytes, expectedFrames: leadingFrames, requireALAC: true),
+                           Data(sourcePCM.prefix(Int(leadingFrames) * 3)))
+            return (manifest, bytes, try AudioFileDecoder.decodeVerifiedALAC(bytes, expectedFrames: leadingFrames).data)
+        }
         return (manifest, bytes, Data(pcm.prefix(Int(leadingFrames) * 2)))
     }
 
-    private static func stageWAVE(root: URL, click: AudioPrivacyInstant, leadingFrames: Int64) async throws
+    private static func stageRecovery(root: URL, click: AudioPrivacyInstant, leadingFrames: Int64, aac: Bool = false) async throws
         -> (RecoveryRecording, URL, Data, Data, AudioSegmentWriter) {
         let fm = FileManager.default
         let start = click.date.addingTimeInterval(-300 - Double(leadingFrames) / 16_000)
@@ -225,6 +321,23 @@ final class ConfirmedAudioBoundaryTests: XCTestCase {
                                attributes: [.posixPermissions: 0o700])
         let samples = (0..<frameCount).map { Int16(truncatingIfNeeded: $0 * 919) }
         let pcm = samples.withUnsafeBytes { Data($0) }
+        if aac {
+            let writer = AudioSegmentWriter(storageRoot: root)
+            let source = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+                sampleCount: frameCount, sampleRate: 16_000, approximateOrigin: start)
+            let map = AudioPrivacySampleMap(boot: click.boot,
+                packets: [.init(frame: 0, count: frameCount, nanos: 600_000_000_000 - UInt64(leadingFrames) * 62_500, uncertainty: 0)])
+            let saved = try await writer.writeRecording(audioData: pcm, sampleRate: 16_000, channels: 1,
+                timestamp: start, source: .microphone, requiresAACRegistration: true) { id, path, bytes, digest in
+                RecoveryRecording(id: id, relativePath: path, bytes: bytes, start: start,
+                    end: start.addingTimeInterval(Double(frameCount) / 16_000), source: .microphone, frameCount: frameCount,
+                    sha256: digest, sourceRanges: [.init(source: source, batchStartSample: 0)],
+                    sourceMappingIncomplete: false, privacySampleMap: map, deferForLowEnergy: false)
+            }
+            if AudioRecoveryPath.isRecording(saved.filePath) { throw XCTSkip("Native AAC encoder unavailable") }
+            let url = root.appendingPathComponent(saved.filePath)
+            return (try XCTUnwrap(saved.recovery), url, pcm, try Data(contentsOf: url), writer)
+        }
         let wav = try RecordingPCM.encode(pcm)
         try wav.write(to: originalURL)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalURL.path)

@@ -87,9 +87,9 @@ public struct NativeFirstPassBatch: Sendable, Equatable {
     }
 }
 
-/// The recogniser may have accepted a finalisation boundary without
-/// acknowledging it by the first-pass deadline. Only the original stream
-/// can supply that answer. Never start another speech request for it.
+/// The original stream may still be pulling input or finalising a boundary
+/// when the active wait ends. Only an ordered acknowledgement from that
+/// stream can supply the late answer. Never start another request for it.
 package enum NativeDraftReply: Sendable {
     case immediate(NativeFirstPassText?)
     case pending(AsyncStream<NativeFirstPassText>)

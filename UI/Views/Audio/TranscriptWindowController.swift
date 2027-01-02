@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import App
 import Database
@@ -112,7 +113,9 @@ public class TranscriptWindowController: NSObject {
     private var hostingView: FirstMouseHostingView<TranscriptContentView>?
     private var playback: TranscriptAudioPlayback?
     private var revealTask: Task<Void, Never>?
-    private var openTask: Task<Void, Never>?
+    private var openTask: Task<Void, Never>? {
+        didSet { updateTranscriptionAvailability() }
+    }
     private var openingTimestamp: Date?
     private var timelineScrollRequest: UUID?
     private var openGeneration = UUID()
@@ -120,6 +123,17 @@ public class TranscriptWindowController: NSObject {
     private var refreshGeneration = UUID()
     private let presentWindow: (NSPanel) -> Void
     private let activateApplication: () -> Void
+    private let selectedTranscription = SelectedRecordingTranscription()
+    private var transcribeRecording: (@MainActor (AudioTranscription) async -> SelectedTranscriptionResult)?
+    private var transcriptionTask: Task<Void, Never>? {
+        didSet { updateTranscriptionAvailability() }
+    }
+    private var transcriptionRequest: UUID?
+    private var transcriptionTimestamp: Date?
+    private var transcribablePage: UUID?
+    private var transcriptionRefreshTimestamp: Date?
+    private var timelineAllowsTranscription: (() -> Bool)?
+    private var timelineSelectionObservation: AnyCancellable?
 
     /// Whether the transcript window is currently visible
     public private(set) var isVisible = false
@@ -127,6 +141,10 @@ public class TranscriptWindowController: NSObject {
     /// Provides the current timeline timestamp for auto-refresh
     public var currentTimestampProvider: (() -> Date?)? {
         didSet {
+            timelineSelectionObservation = nil
+            timelineAllowsTranscription = nil
+            invalidateSelectedTranscription()
+            transcribablePage = nil
             cancelOpen()
             speakerTask?.cancel()
             // Keep the old task owned until it returns; a replacement provider must
@@ -140,7 +158,9 @@ public class TranscriptWindowController: NSObject {
     /// Timer for periodic refresh while the window is visible
     private var privacyObserver: NSObjectProtocol?
     private var refreshTimer: Timer?
-    private var refreshTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>? {
+        didSet { updateTranscriptionAvailability() }
+    }
     private var loadRecordings: (@Sendable (Date) async throws -> TranscriptRecordingPage)?
     private var loadExactCommand: (@Sendable (V23TranscriptReference) async throws -> (AudioTranscription, CompanionController, TranscriptPublicationGuard))?
     private var lastRefreshAttemptAt: Date?
@@ -166,11 +186,13 @@ public class TranscriptWindowController: NSObject {
     init(playback: TranscriptAudioPlayback, presentWindow: @escaping (NSPanel) -> Void,
          loadRecordings: (@Sendable (Date) async throws -> TranscriptRecordingPage)? = nil,
          commandCoordinator: AppCoordinator? = nil,
-         loadExactCommand: (@Sendable (V23TranscriptReference) async throws -> (AudioTranscription, CompanionController, TranscriptPublicationGuard))? = nil) {
+         loadExactCommand: (@Sendable (V23TranscriptReference) async throws -> (AudioTranscription, CompanionController, TranscriptPublicationGuard))? = nil,
+         transcribeRecording: (@MainActor (AudioTranscription) async -> SelectedTranscriptionResult)? = nil) {
         self.playback = playback
         self.presentWindow = presentWindow
         activateApplication = {}
         self.loadRecordings = loadRecordings
+        self.transcribeRecording = transcribeRecording
         self.coordinator = commandCoordinator; self.loadExactCommand = loadExactCommand
         super.init()
         observeAudioPrivacy()
@@ -199,6 +221,7 @@ public class TranscriptWindowController: NSObject {
 
     deinit {
         speakerTask?.cancel()
+        transcriptionTask?.cancel()
         if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
     }
 
@@ -213,6 +236,7 @@ public class TranscriptWindowController: NSObject {
         playback?.stop(reason: .closed)
         revealTask?.cancel()
         self.coordinator = coordinator
+        transcribeRecording = { row in await coordinator.transcribeSelectedRecording(row) }
         loadExactCommand = { reference in
             let privacyFence = try coordinator.audioPresentationFence()
             let reader = try await coordinator.liveContextSearch()
@@ -267,6 +291,27 @@ public class TranscriptWindowController: NSObject {
         playback = TranscriptAudioPlayback(coordinator: coordinator, surface: .timeline)
     }
 
+    func configureTimelineSelection(viewModel: SimpleTimelineViewModel) {
+        currentTimestampProvider = { [weak viewModel] in viewModel?.currentTimestamp }
+        timelineAllowsTranscription = { [weak viewModel] in
+            guard let viewModel else { return false }
+            return viewModel.foregroundImagesActive && !viewModel.evidence.isPresentingEvidence
+                && !viewModel.isActivelyScrolling && !viewModel.isLoading
+        }
+        // Cancel within the selection or lifecycle change, including moves that
+        // return to the same timestamp before the next panel poll.
+        let selectionChanges = viewModel.$currentIndex.removeDuplicates().dropFirst().map { _ in true }
+            .merge(with: viewModel.selectedFrameReplacements.map { _ in true })
+        let presentationChanges = viewModel.$foregroundImagesActive.removeDuplicates().dropFirst().map { !$0 }
+            .merge(with: viewModel.evidence.$isPresentingEvidence.removeDuplicates().dropFirst())
+        let scrolling = viewModel.$isActivelyScrolling.removeDuplicates().dropFirst()
+        let loading = viewModel.$isLoading.removeDuplicates().dropFirst()
+        timelineSelectionObservation = Publishers.Merge4(selectionChanges, presentationChanges, scrolling, loading).sink { [weak self] invalidated in
+            if invalidated { self?.invalidateSelectedTranscription() }
+            else { Task { @MainActor [weak self] in self?.updateTranscriptionAvailability() } }
+        }
+    }
+
     // MARK: - Show/Hide
 
     /// Keep an exact selected transcript pinned. A timeline poll must not replace
@@ -298,6 +343,8 @@ public class TranscriptWindowController: NSObject {
                               authorization: RetraceForegroundAuthorization) async throws {
         guard self.coordinator === coordinator, let loadExactCommand else { throw RetraceCommandError.unavailable }
         let token = try authorization.effect {
+            invalidateSelectedTranscription()
+            transcribablePage = nil
             cancelOpen()
             refreshGeneration = UUID()
             refreshTask?.cancel()
@@ -359,7 +406,8 @@ public class TranscriptWindowController: NSObject {
         try publication.withAdmission {
             render(transcriptions: page.transcriptions, timestamp: timestamp, isTruncated: page.isTruncated, recordingSummary: page.recordingSummary,
                  speakers: page.speakers, recordingReferences: page.references,
-                 enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront, exact: exact)
+                 enrichmentNotice: page.enrichmentNotice, bringToFront: bringToFront, exact: exact,
+                 transcriptionPage: publication.id)
             enrichmentPublication = publication
             preparedTimestamp = timestamp; preparedIsExact = exact
             let id = publication.id
@@ -435,6 +483,8 @@ public class TranscriptWindowController: NSObject {
             await openTask.value
             return
         }
+        invalidateSelectedTranscription()
+        transcribablePage = nil
         cancelOpen()
         refreshTask?.cancel()
         let generation = openGeneration
@@ -480,13 +530,18 @@ public class TranscriptWindowController: NSObject {
     /// Show the transcript window with transcription data
     public func show(transcriptions: [AudioTranscription], timestamp: Date,
                      isTruncated: Bool = false, bringToFront: Bool = true) {
+        invalidateSelectedTranscription()
         render(transcriptions: transcriptions, timestamp: timestamp, isTruncated: isTruncated, bringToFront: bringToFront)
     }
 
     private func render(transcriptions: [AudioTranscription], timestamp: Date,
                      isTruncated: Bool = false, recordingSummary: String? = nil, speakers: [CompanionSpeakerPresentation] = [],
                      recordingReferences: [V23TranscriptReference] = [], enrichmentNotice: String? = nil,
-                     bringToFront: Bool = true, exact: Bool = false, recordingsAreUpdating: Bool = false) {
+                     bringToFront: Bool = true, exact: Bool = false, recordingsAreUpdating: Bool = false,
+                     transcriptionPage: UUID? = nil) {
+        if exact || (transcriptionTimestamp != nil && transcriptionTimestamp != timestamp) {
+            invalidateSelectedTranscription()
+        }
         if exactCommandGeneration != nil { cancelOpen() }
         Log.info("[TranscriptWindowController] show requested timestamp=\(Log.timestamp(from: timestamp)) count=\(transcriptions.count) existingWindow=\(window != nil) visible=\(isVisible)", category: .ui)
         let wasVisible = isVisible
@@ -495,6 +550,11 @@ public class TranscriptWindowController: NSObject {
         playback.retainSelection(in: transcriptions.map(TranscriptAudioRequest.init))
         if exact { timelineScrollRequest = nil }
         else if timelineScrollRequest == nil || bringToFront || !wasVisible { timelineScrollRequest = UUID() }
+        let page = !exact && transcribeRecording != nil ? transcriptionPage : nil
+        transcribablePage = page
+        let transcribe = page.map { id in
+            { [weak self] (row: AudioTranscription) -> Void in self?.startSelectedTranscription(row, onPage: id) }
+        }
 
         let contentView = TranscriptContentView(
             transcriptions: transcriptions,
@@ -508,7 +568,10 @@ public class TranscriptWindowController: NSObject {
             speakers: speakers, recordingReferences: recordingReferences, enrichmentNotice: enrichmentNotice,
             recordingSummary: recordingSummary,
             timelineScrollRequest: timelineScrollRequest,
-            recordingsAreUpdating: recordingsAreUpdating
+            recordingsAreUpdating: recordingsAreUpdating,
+            selectedTranscription: !exact && transcribeRecording != nil ? selectedTranscription : nil,
+            onTranscribe: transcribe,
+            onCancelTranscription: { [weak self] in self?.cancelSelectedTranscription() }
         )
 
         lastRefreshedTimestamp = timestamp
@@ -561,10 +624,14 @@ public class TranscriptWindowController: NSObject {
         if !wasVisible {
             startRefreshTimer()
         }
+        updateTranscriptionAvailability()
     }
 
     /// Hide the transcript window
     public func hide() {
+        invalidateSelectedTranscription()
+        transcribablePage = nil
+        timelineSelectionObservation = nil
         clearEnrichmentObserver()
         clearExactCommandObserver()
         cancelOpen()
@@ -591,6 +658,73 @@ public class TranscriptWindowController: NSObject {
     public func bringToFront() {
         guard isVisible, let window else { return }
         presentWindow(window)
+    }
+
+    private func isCurrentTranscriptionSelection(at timestamp: Date) -> Bool {
+        isVisible && timelineScrollRequest != nil && openTask == nil && exactCommandGeneration == nil
+            && currentTimestampProvider?() == timestamp && timelineAllowsTranscription?() != false
+    }
+
+    private func updateTranscriptionAvailability() {
+        let canStart = transcribablePage != nil && transcriptionTask == nil && refreshTask == nil
+            && hostingView.map { isCurrentTranscriptionSelection(at: $0.rootView.timestamp) } == true
+        if selectedTranscription.canStart != canStart { selectedTranscription.canStart = canStart }
+    }
+
+    private func startSelectedTranscription(_ row: AudioTranscription, onPage page: UUID) {
+        guard transcribablePage == page, let publication = enrichmentPublication, publication.id == page,
+              let view = hostingView?.rootView, let transcribeRecording,
+              transcriptionTask == nil, refreshTask == nil, isCurrentTranscriptionSelection(at: view.timestamp),
+              view.panelItems.contains(where: { view.transcriptionCandidate(for: $0) == row }) else { return }
+        let timestamp = view.timestamp
+        do {
+            try publication.withAdmission {
+                transcriptionTimestamp = timestamp
+                let request = UUID()
+                transcriptionRequest = request
+                selectedTranscription.phase = .transcribing(row.source)
+                transcriptionTask = Task { [weak self] in
+                    let result: SelectedTranscriptionResult
+                    if !Task.isCancelled, self?.transcribablePage == page, self?.refreshTask == nil,
+                       self?.isCurrentTranscriptionSelection(at: timestamp) == true {
+                        result = await transcribeRecording(row)
+                    } else {
+                        result = .cancelled
+                    }
+                    self?.finishSelectedTranscription(request, at: timestamp, result: result)
+                }
+            }
+        } catch {
+            transcriptionTimestamp = timestamp
+            selectedTranscription.phase = .finished(.changed)
+        }
+    }
+
+    private func cancelSelectedTranscription() {
+        guard case .transcribing = selectedTranscription.phase else { return }
+        selectedTranscription.phase = .cancelling
+        transcriptionTask?.cancel()
+    }
+
+    private func invalidateSelectedTranscription() {
+        transcriptionTask?.cancel()
+        transcriptionRequest = nil
+        transcriptionTimestamp = nil
+        transcriptionRefreshTimestamp = nil
+        if selectedTranscription.phase != .idle { selectedTranscription.phase = .idle }
+        if selectedTranscription.canStart { selectedTranscription.canStart = false }
+    }
+
+    private func finishSelectedTranscription(_ request: UUID, at timestamp: Date, result: SelectedTranscriptionResult) {
+        transcriptionTask = nil
+        guard transcriptionRequest == request else { return }
+        guard isCurrentTranscriptionSelection(at: timestamp) else { invalidateSelectedTranscription(); return }
+        transcriptionRequest = nil
+        selectedTranscription.phase = .finished(result)
+        if result != .cancelled {
+            transcriptionRefreshTimestamp = timestamp
+            refreshIfNeeded()
+        }
     }
 
     // MARK: - Auto-Refresh
@@ -632,12 +766,17 @@ public class TranscriptWindowController: NSObject {
 
     @discardableResult
     func refreshIfNeeded(now: Date = Date()) -> Task<Void, Never>? {
+        if let transcriptionTimestamp, currentTimestampProvider?() != transcriptionTimestamp {
+            invalidateSelectedTranscription()
+        }
+        updateTranscriptionAvailability()
         guard isVisible, timelineScrollRequest != nil, openTask == nil, exactCommandGeneration == nil,
               let provider = currentTimestampProvider,
               let currentTimestamp = provider(),
-              let loadRecordings else { return nil }
+              let loadRecordings, refreshTask == nil else { return nil }
 
-        guard TranscriptRefreshPolicy.shouldStartRefresh(
+        let transcriptionNeedsRefresh = transcriptionRefreshTimestamp == currentTimestamp
+        guard transcriptionNeedsRefresh || TranscriptRefreshPolicy.shouldStartRefresh(
             isVisible: isVisible,
             isRefreshInFlight: refreshTask != nil,
             currentTimestamp: currentTimestamp,
@@ -648,13 +787,17 @@ public class TranscriptWindowController: NSObject {
             return nil
         }
 
+        if transcriptionNeedsRefresh { transcriptionRefreshTimestamp = nil }
         let generation = refreshGeneration
         // Back off after unsuccessful reads too, rather than retrying each timer tick.
         lastRefreshedTimestamp = currentTimestamp
         lastRefreshAttemptAt = now
         refreshTask = Task { [weak self, currentTimestamp] in
             defer {
-                if self?.refreshGeneration == generation { self?.refreshTask = nil }
+                if let self, self.refreshGeneration == generation {
+                    self.refreshTask = nil
+                    if self.transcriptionRefreshTimestamp != nil { self.refreshIfNeeded() }
+                }
             }
 
             let start = CFAbsoluteTimeGetCurrent()
@@ -696,6 +839,9 @@ public class TranscriptWindowController: NSObject {
 
 extension TranscriptWindowController: NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
+        invalidateSelectedTranscription()
+        transcribablePage = nil
+        timelineSelectionObservation = nil
         clearEnrichmentObserver()
         clearExactCommandObserver()
         cancelOpen()

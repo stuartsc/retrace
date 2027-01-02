@@ -37,19 +37,25 @@ public struct WindowedExcerptAudioSelection: Equatable, Sendable {
 }
 
 enum WindowedExcerptAudio {
-    /// A pending recovery recording needs the same registered bytes even when
-    /// the full reader gets there before a late draft. Check its queue identity
+    /// Registered originals need the same verified bytes even when the full
+    /// reader gets there before a late draft. Check their queue identity
     /// both sides of the file read. The writer checks it again after inference.
     static func readRegistered(_ batch: UntranscribedBatch, storeID: UUID, queries: AudioTranscriptionQueries,
                                markers: TimelineMarkerService, media: MarkerAudioMediaService) async throws
         -> (manifest: AudioMediaManifest, bytes: Data) {
-        guard batch.requiresVerifiedRecoveryMedia || AudioRecoveryPath.isRecording(batch.audioPath) else {
+        let recovery = batch.requiresVerifiedRecoveryMedia || AudioRecoveryPath.isRecording(batch.audioPath)
+        if !recovery, batch.windowedExcerpt != nil {
             return try await WindowedExcerptAudio.readQuality(batch, storeID: storeID,
                 queries: queries, markers: markers, media: media)
         }
+        func matches(_ manifest: AudioMediaManifest) async throws -> Bool {
+            if recovery { return try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) }
+            guard batch.audioPath.hasSuffix(".m4a"), !manifest.hasRecoveryPCMOrigin else { return false }
+            return try await queries.pendingRawBatchMatches(batch)
+        }
         guard let manifest = try await markers.audioManifest(relativePath: batch.audioPath, recordMetrics: false),
               manifest.nativeStoreID == storeID, manifest.source == batch.source,
-              try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
+              try await matches(manifest) else {
             throw MarkerAudioMediaError.unavailable
         }
         let bytes: Data
@@ -61,8 +67,12 @@ enum WindowedExcerptAudio {
         } else {
             bytes = try await media.verifiedBytes(for: manifest, recordMetrics: false)
         }
+        if batch.requiresVerifiedRecoveryMedia,
+           try await markers.audioManifest(relativePath: batch.audioPath, recordMetrics: false) != manifest {
+            throw MarkerAudioMediaError.unavailable
+        }
         try BackgroundProcessingContext.checkCancellation()
-        guard try await queries.pendingRecoveryMediaMatches(batch, manifest: manifest) else {
+        guard try await matches(manifest) else {
             throw MarkerAudioMediaError.unavailable
         }
         return (manifest, bytes)

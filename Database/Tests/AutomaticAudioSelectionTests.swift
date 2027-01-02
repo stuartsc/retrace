@@ -18,6 +18,175 @@ final class AutomaticAudioSelectionTests: XCTestCase {
 
     override func tearDown() async throws { try await database.close() }
 
+    func testSelectedPendingAACRequiresTheExactUnmodifiedRowAndARegisteredProof() async throws {
+        let start = Schema.dateToTimestamp(now)
+        let path = "audio/2027/01/15/batch_\(start)_microphone_1_FIXTURE.m4a"
+        let id = try await seed(at: now, path: path)
+        let store = try await database.activityStoreID()
+        let fetched = try await queries.getRetainedFirstPassEntry(id: id)
+        let row = try XCTUnwrap(fetched)
+        let wrongStore = try await queries.selectedPendingRecording(row, storeID: UUID())
+        XCTAssertNil(wrongStore)
+        let selected = try await queries.selectedPendingRecording(row, storeID: store)
+        let batch = try XCTUnwrap(selected)
+        XCTAssertEqual(batch.startTimeMilliseconds, start)
+        XCTAssertEqual(batch.audioSize, 60_598)
+
+        let samples = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: now)
+        let manifest = AudioMediaManifest(nativeStoreID: store, relativePath: path, sha256: String(repeating: "a", count: 64),
+            frameCount: samples.sampleCount, sourceRanges: [.init(source: samples, batchStartSample: 0)])
+        let proof = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest,
+            privacyFence: NativeMutationFence(), selectedRecording: row, isCurrent: { true })
+        let missingProof = try await finishPendingAAC(batch, media: nil)
+        XCTAssertFalse(missingProof)
+        try exec("UPDATE audio_captures SET created_at=created_at+1000 WHERE id=\(id)")
+        let changed = try await queries.getRetainedFirstPassEntry(id: id)
+        let changedRow = try XCTUnwrap(changed)
+        let rebound = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest,
+            privacyFence: NativeMutationFence(), selectedRecording: changedRow, isCurrent: { true })
+        let reboundCommit = try await finishPendingAAC(batch, media: rebound)
+        XCTAssertFalse(reboundCommit)
+        try exec("UPDATE audio_captures SET created_at=created_at-1000 WHERE id=\(id)")
+        let repairStatus = "UPDATE audio_captures SET transcript_status='needs_repair' WHERE id=\(id)"
+        for edit in [repairStatus, "UPDATE audio_captures SET text='Manual words' WHERE id=\(id)",
+                     "UPDATE audio_captures SET created_at=created_at+1000 WHERE id=\(id)",
+                     "UPDATE audio_captures SET audio_size=audio_size+1 WHERE id=\(id)",
+                     "UPDATE audio_captures SET audio_path='audio/other.m4a' WHERE id=\(id)",
+                     "UPDATE audio_captures SET transcript_status='transcribed' WHERE id=\(id)"] {
+            try exec(edit)
+            let finished = try await finishPendingAAC(batch, media: proof)
+            XCTAssertFalse(finished, edit)
+            try PipelineSQL.execute(connection, """
+                UPDATE audio_captures SET text='',transcript_status='pending',created_at=?,audio_size=?,audio_path=? WHERE id=?
+                """, [.integer(Schema.dateToTimestamp(row.createdAt)), .integer(batch.audioSize), .text(path), .integer(id)])
+        }
+        let competing = try await queries.insertTranscription(sessionID: nil, text: "A competing transcript",
+            startTime: row.startTime, endTime: row.endTime, source: row.source, confidence: nil, words: [],
+            audioPath: path, batchAudioPath: path)
+        let superseded = try await queries.selectedPendingRecording(row, storeID: store)
+        XCTAssertNil(superseded)
+        let supersededCommit = try await finishPendingAAC(batch, media: proof)
+        XCTAssertFalse(supersededCommit)
+        try await queries.deleteTranscription(id: competing)
+        let committed = try await finishPendingAAC(batch, media: proof)
+        XCTAssertTrue(committed)
+        let replayed = try await finishPendingAAC(batch, media: proof)
+        XCTAssertFalse(replayed)
+        let after = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(after?.text, "Authored fixture words.")
+    }
+
+    func testPendingAACAwaitingRegistrationCannotBeCompletedAsLegacyMedia() async throws {
+        let start = Schema.dateToTimestamp(now)
+        let path = "audio/2027/01/15/batch_\(start)_microphone_1_FIXTURE_bound1.m4a"
+        let id = try await seed(at: now, path: path)
+        let pending = try await queries.getOldestUntranscribedBatch()
+        let batch = try XCTUnwrap(pending)
+        let written = try await finishPendingAAC(batch, media: nil)
+        XCTAssertFalse(written)
+        let unchanged = try await queries.getContextEntry(id: id)
+        XCTAssertEqual(unchanged?.transcriptStatus, "pending")
+        XCTAssertEqual(unchanged?.text, "")
+    }
+
+    func testRegisteredAACAllowsAClockCorrectionWithoutMovingTheStoredSelection() async throws {
+        let start = Schema.dateToTimestamp(now)
+        let path = "audio/2027/01/15/batch_\(start)_microphone_1_RESET.m4a"
+        let id = try await queries.insertRawBatch(startTime: now, endTime: now.addingTimeInterval(-20),
+            source: .microphone, audioPath: path, audioSize: 60_598)
+        let store = try await database.activityStoreID()
+        let row = try await queries.getRetainedFirstPassEntry(id: id)
+        let original = try XCTUnwrap(row)
+        let selected = try await queries.selectedPendingRecording(original, storeID: store)
+        let batch = try XCTUnwrap(selected)
+        let ranges = [0, 1].map { index in
+            AudioBatchSourceRange(source: .init(recordingGeneration: UUID(), continuityID: UUID(),
+                startSample: 0, sampleCount: 80_000, sampleRate: 16_000,
+                approximateOrigin: index == 0 ? now : now.addingTimeInterval(-25)),
+                batchStartSample: Int64(index * 80_000))
+        }
+        let manifest = AudioMediaManifest(nativeStoreID: store, source: .microphone, relativePath: path,
+            sha256: String(repeating: "a", count: 64), frameCount: 160_000, sampleRate: 16_000, sourceRanges: ranges)
+        let media = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest,
+            privacyFence: NativeMutationFence(), selectedRecording: original, isCurrent: { true })
+        let saved = try await finishPendingAAC(batch, media: media)
+        XCTAssertTrue(saved)
+        let updated = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(updated?.startTime, original.startTime)
+        XCTAssertEqual(updated?.endTime, original.endTime)
+    }
+
+    func testRegisteredPendingAACUsesManifestPrivacyAndRechecksMediaAtCommit() async throws {
+        let start = Schema.dateToTimestamp(now)
+        let path = "audio/2027/01/15/batch_\(start)_microphone_1_FIXTURE.m4a"
+        let id = try await seed(at: now, path: path)
+        let store = try await database.activityStoreID()
+        let pending = try await queries.getOldestUntranscribedBatch()
+        let batch = try XCTUnwrap(pending)
+        let samples = LiveAudioSampleIdentity(recordingGeneration: UUID(), continuityID: UUID(), startSample: 0,
+            sampleCount: 160_000, sampleRate: 16_000, approximateOrigin: now)
+        let click = AudioPrivacyInstant(boot: UUID(), nanos: 900_000_000_000, date: now.addingTimeInterval(86_400))
+        let clock = AudioPrivacySampleMap(boot: click.boot,
+            packets: [.init(frame: 0, count: samples.sampleCount, nanos: 800_000_000_000, uncertainty: 0)])
+        func manifest(store: UUID, path: String, source: AudioSource = .microphone, rate: Int = 16_000,
+                      frames: Int64 = 160_000) -> AudioMediaManifest {
+            .init(nativeStoreID: store, source: source, relativePath: path, sha256: String(repeating: "a", count: 64),
+                frameCount: frames, sampleRate: rate, sourceRanges: [.init(source: samples, batchStartSample: 0)],
+                privacySampleMap: clock)
+        }
+        let registered = manifest(store: store, path: path)
+        let fence = NativeMutationFence()
+        let rejected: [UntranscribedBatch.VerifiedMedia] = [
+            .init(rowID: id, manifest: registered, isCurrent: { true }),
+            .init(rowID: id + 1, manifest: registered, privacyFence: fence, isCurrent: { true }),
+            .init(rowID: id, manifest: manifest(store: UUID(), path: path), privacyFence: fence, isCurrent: { true }),
+            .init(rowID: id, manifest: manifest(store: store, path: "audio/other.m4a"), privacyFence: fence, isCurrent: { true }),
+            .init(rowID: id, manifest: manifest(store: store, path: path, source: .system), privacyFence: fence, isCurrent: { true }),
+            .init(rowID: id, manifest: manifest(store: store, path: path, rate: 48_000), privacyFence: fence, isCurrent: { true }),
+            .init(rowID: id, manifest: manifest(store: store, path: path, frames: 1), privacyFence: fence, isCurrent: { true })
+        ]
+        for proof in rejected {
+            let finished = try await finishPendingAAC(batch, media: proof)
+            XCTAssertFalse(finished)
+        }
+
+        let hold = UUID()
+        _ = try await database.holdFiveMinutesOfAudio(id: hold, clickedAt: click.date, clock: click)
+        _ = try await database.prepareAudioPrivacyMedia(id: hold)
+        // The row predates the civil hold. Only the manifest exposes the overlapping boot samples.
+        let readable = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(readable?.transcriptStatus, "pending")
+        let proof = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: registered, privacyFence: fence, isCurrent: { true })
+        let hiddenMedia = try await finishPendingAAC(batch, media: proof)
+        XCTAssertFalse(hiddenMedia)
+        _ = try await database.cancelAudioPrivacyHold(id: hold)
+
+        let fileVersion = NativeMutationFence()
+        await queries.setPendingTransactionWillCommitForTesting { fileVersion.invalidate() }
+        let changed = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: registered, privacyFence: fence,
+            isCurrent: { (try? fileVersion.withAdmission { true }) ?? false })
+        let changedCommit = try await finishPendingAAC(batch, media: changed)
+        XCTAssertFalse(changedCommit)
+        let stillPending = try await queries.getRetainedFirstPassEntry(id: id)
+        XCTAssertEqual(stillPending?.text, "")
+
+        await queries.setPendingTransactionWillCommitForTesting { fence.invalidate() }
+        let revokedCommit = try await finishPendingAAC(batch, media: proof)
+        XCTAssertFalse(revokedCommit)
+        await queries.setPendingTransactionWillCommitForTesting(nil)
+        let renewed = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: registered,
+            privacyFence: NativeMutationFence(), isCurrent: { true })
+        let accepted = try await finishPendingAAC(batch, media: renewed)
+        XCTAssertTrue(accepted)
+    }
+
+    private func finishPendingAAC(_ batch: UntranscribedBatch, media: UntranscribedBatch.VerifiedMedia?) async throws -> Bool {
+        try await queries.updatePendingRawBatchOutcome(batch, text: "Authored fixture words.",
+            transcriptStatus: "needs_review", detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil,
+            verifiedExcerptMedia: media)
+    }
+
     func testPendingSummaryIsBoundedAndReportsOldestAndEmptySeparately() async throws {
         let empty = try await queries.getPendingAudioSummary(limit: 2)
         XCTAssertEqual(empty.pendingCountLowerBound, 0)

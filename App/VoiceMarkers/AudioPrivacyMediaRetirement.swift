@@ -55,7 +55,7 @@ extension MarkerAudioMediaService {
     /// Exclusive source-owner path for a durable, confirmed erasure. Only verified surviving samples are registered.
     func reconcilePrivacyFile(_ work: AudioPrivacyMediaWork, interval: UUID, click: AudioPrivacyInstant,
                               database: DatabaseManager) async throws {
-        if AudioRecoveryPath.isRecording(work.original),
+        if AudioRecoveryPath.isRecording(work.original) || RegisteredAACPath.journalID(work.original) != nil,
            try await AudioSegmentWriter(storageRoot: root).hasStagedRecoveryRecording(relativePath: work.original) {
             throw MarkerAudioMediaError.incompleteCoverage
         }
@@ -96,7 +96,7 @@ extension MarkerAudioMediaService {
         try await reconcilePrivacyFile(work, interval: leader.id, click: leader.click, original: original, staging: source, joint: (cuts, works), database: database)
     }
 
-    /// Apply erasure directly to a recovery WAV whose native or media registration was interrupted.
+    /// Apply erasure directly to journalled AAC or WAV after interrupted registration.
     /// The metadata journal owns the original until the same confirmed cut retires it.
     func reconcileStagedRecovery(_ recording: RecoveryRecording, interval: UUID, click: AudioPrivacyInstant,
                                  database: DatabaseManager) async throws -> Bool {
@@ -111,7 +111,9 @@ extension MarkerAudioMediaService {
                      : errno == ENOENT else { throw MarkerAudioMediaError.invalidMedia }
         let read: @Sendable () throws -> Data = {
             let bytes = try Self.readBytes(relativePath: recording.relativePath, root: root, expectedSize: recording.bytes)
-            let decoded = try AudioFileDecoder.decodeRecoveryPCM(bytes)
+            let decoded = try recording.isRegisteredAAC
+                ? AudioFileDecoder.decodeOriginalAAC(bytes, expectedFrames: recording.frameCount)
+                : AudioFileDecoder.decodeRecoveryPCM(bytes)
             guard Self.hash(bytes) == recording.sha256, Int64(decoded.data.count) == recording.frameCount * 2 else {
                 throw MarkerAudioMediaError.invalidMedia
             }
@@ -133,11 +135,12 @@ extension MarkerAudioMediaService {
         let store = try await nativeStoreID()
         let original = AudioMediaManifest(id: Self.manifestID(storeID: store, path: recording.relativePath, hash: recording.sha256),
             nativeStoreID: store, source: recording.source, relativePath: recording.relativePath, sha256: recording.sha256,
-            frameCount: recording.frameCount, sourceRanges: recording.sourceRanges, privacySampleMap: timing)
+            frameCount: recording.frameCount, sourceRanges: recording.sourceRanges,
+            originalZeroCoverage: recording.originalZeroCoverage, privacySampleMap: timing)
         if let existing = try await markers.audioManifest(relativePath: recording.relativePath) {
             guard existing.id == original.id, existing.nativeStoreID == store, existing.sha256 == original.sha256,
                   existing.source == original.source, existing.sampleRate == original.sampleRate, existing.sourceRanges == original.sourceRanges,
-                  existing.frameCount == original.frameCount, existing.originalZeroCoverage == nil,
+                  existing.frameCount == original.frameCount, existing.originalZeroCoverage == recording.originalZeroCoverage,
                   existing.privacySampleMap == nil || existing.privacySampleMap == timing else { throw MarkerAudioMediaError.invalidMedia }
         }
         let cuts = try await database.stagedBlankPrivacyCuts(for: interval, original: original)
@@ -225,7 +228,7 @@ extension MarkerAudioMediaService {
             if let joint { try await database.publishStagedPrivacyCuts(joint.0, works: joint.1, original: original, replacement: replacement) }
             else { try await database.publishPrivacyMapping(interval, work: work, original: original, replacement: replacement) }
         }
-        if original.hasRecoveryPCMOrigin, joint != nil {
+        if joint != nil, original.hasRecoveryPCMOrigin || RegisteredAACPath.journalID(original.relativePath) != nil {
             let saved = try await database.publishedPrivacySuccessor(interval, work: work, originalSHA: original.sha256)
             if let replacement = try await stagedSuccessor(saved, original: original, removing: cuts) {
                 guard try Self.digest(relativePath: replacement.relativePath, root: root) == replacement.sha256 else {
@@ -311,7 +314,7 @@ extension MarkerAudioMediaService {
     private func stagedSuccessor(_ saved: PublishedPrivacySuccessor?, original: AudioMediaManifest,
                                  removing cuts: [Range<Int64>]) async throws -> AudioMediaManifest? {
         guard let originalTiming = original.privacySampleMap,
-              original.hasRecoveryPCMOrigin || original.originalZeroCoverage?.covers(
+              original.hasRecoveryPCMOrigin || RegisteredAACPath.journalID(original.relativePath) != nil || original.originalZeroCoverage?.covers(
                   track: original.source, frames: original.frameCount, ranges: original.sourceRanges) == true else {
             throw MarkerAudioMediaError.invalidMedia
         }

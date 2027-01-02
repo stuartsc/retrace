@@ -16,11 +16,18 @@ public struct RecoveryRecording: Codable, Equatable, Sendable {
     public let sourceMappingIncomplete: Bool
     public let privacySampleMap: AudioPrivacySampleMap?
     public let deferForLowEnergy: Bool
+    public let originalZeroCoverage: OriginalZeroAudioCoverage?
+
+    package static let registeredAACMaximumFrames: Int64 = 120 * 16_000
+    package static let registeredAACMaximumBytes = 16 * 1_024 * 1_024
+
+    package var isRegisteredAAC: Bool { RegisteredAACPath.journalID(relativePath) != nil }
 
     public init(id: UUID, relativePath: String, bytes: Int64, start: Date, end: Date,
                 source: AudioSource, frameCount: Int64, sha256: String,
                 sourceRanges: [AudioBatchSourceRange], sourceMappingIncomplete: Bool,
-                privacySampleMap: AudioPrivacySampleMap?, deferForLowEnergy: Bool) {
+                privacySampleMap: AudioPrivacySampleMap?, deferForLowEnergy: Bool,
+                originalZeroCoverage: OriginalZeroAudioCoverage? = nil) {
         self.id = id
         self.relativePath = relativePath
         self.bytes = bytes
@@ -33,17 +40,32 @@ public struct RecoveryRecording: Codable, Equatable, Sendable {
         self.sourceMappingIncomplete = sourceMappingIncomplete
         self.privacySampleMap = privacySampleMap
         self.deferForLowEnergy = deferForLowEnergy
+        self.originalZeroCoverage = originalZeroCoverage
     }
 
     public var isValid: Bool {
-        guard source.isNativeCaptureTrack, (1...960_000).contains(frameCount),
-              bytes == frameCount * 2 + 52,
-              (0.001...253_402_300_799).contains(start.timeIntervalSince1970), end >= start,
-              end.timeIntervalSince1970 <= 253_402_300_799,
+        let captureDateRange = 0.001...253_402_300_799.0
+        let aacID = RegisteredAACPath.journalID(relativePath)
+        guard source.isNativeCaptureTrack, captureDateRange.contains(start.timeIntervalSince1970),
               sha256.utf8.count == 64, sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              relativePath.hasPrefix("audio/"), AudioRecoveryPath.isRecording(relativePath),
-              relativePath.hasSuffix("/batch_\(Int64(start.timeIntervalSince1970 * 1000))_\(source.rawValue)_\(id.uuidString.lowercased())_recovery.wav"),
-              sourceRanges.count <= 256 else { return false }
+              relativePath.hasPrefix("audio/"), sourceRanges.count <= 256 else { return false }
+        let baseName = "/batch_\(Int64(start.timeIntervalSince1970 * 1000))_\(source.rawValue)_\(id.uuidString.lowercased())"
+        if let aacID {
+            // The file's exact frames still identify this capture if the wall clock steps back.
+            guard aacID == id, relativePath.hasSuffix(baseName + RegisteredAACPath.suffix),
+                  (1...Self.registeredAACMaximumFrames).contains(frameCount),
+                  (1...Int64(Self.registeredAACMaximumBytes)).contains(bytes),
+                  captureDateRange.contains(end.timeIntervalSince1970), !sourceRanges.isEmpty else { return false }
+            if let originalZeroCoverage {
+                guard !sourceMappingIncomplete, originalZeroCoverage.covers(track: source, frames: frameCount,
+                    ranges: sourceRanges) else { return false }
+            }
+        } else {
+            guard AudioRecoveryPath.isRecording(relativePath), relativePath.hasSuffix(baseName + "_recovery.wav"),
+                  (1...960_000).contains(frameCount), bytes == frameCount * 2 + 52,
+                  end >= start, end.timeIntervalSince1970 <= captureDateRange.upperBound,
+                  originalZeroCoverage == nil else { return false }
+        }
         var last: Int64 = 0
         for range in sourceRanges {
             guard range.source.isValid, range.batchStartSample >= last,

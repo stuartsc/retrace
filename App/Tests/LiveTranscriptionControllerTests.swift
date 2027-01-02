@@ -612,6 +612,114 @@ final class LiveTranscriptionControllerTests: XCTestCase {
         XCTAssertEqual(requested, [160], "A late acknowledgement must use the original request")
     }
 
+    func testSettledSpeechCrossingTheRecordingBoundaryDoesNotRequestTheSameAudioAgain() async throws {
+        let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let whole = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        let source = whole.range.source
+        let suffix = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, startSample: 80, sampleCount: 80,
+            sampleRate: source.sampleRate, approximateOrigin: source.approximateOrigin)
+        let cut = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: 2, relativePath: "audio/suffix.m4a",
+            encodedSHA256: String(repeating: "b", count: 64), frameCount: suffix.sampleCount,
+            source: .microphone, sampleRate: 16_000, channels: 1,
+            ranges: [.init(source: suffix, batchStartSample: 0)], mappingIncomplete: false))
+        try await recognizer.emitUpdate("Do not approve this change.")
+        try await recognizer.emitAcknowledgement(through: 160)
+        // Enqueuing the acknowledgement is asynchronous. A successful full
+        // read proves that the controller has consumed it before the cut.
+        let complete = try await owner.firstPass(for: whole)
+        XCTAssertEqual(complete?.text, "Do not approve this change.")
+        let initialRequests = await recognizer.requestedSamples
+        let result = try await owner.firstPassLookup(for: cut)
+        XCTAssertNil(result.text)
+        XCTAssertEqual(result.outcome, .unsliceable)
+        // A following recording overlaps that same settled phrase, but
+        // the recogniser has not finalised its own tail yet.
+        _ = try await queueFirstPassPacket(packet(start: 160, continuing: source),
+            rowID: 3, on: owner, recognizer: recognizer)
+        let overlap = try firstPassBatch(packet(start: 80, continuing: source), rowID: 4)
+        let early = try await owner.firstPassLookup(for: overlap)
+        XCTAssertNil(early.text)
+        XCTAssertEqual(early.outcome, .unsliceable)
+        let intact = try await owner.firstPass(for: whole)
+        XCTAssertEqual(intact?.text, "Do not approve this change.")
+        let requested = await recognizer.requestedSamples
+        XCTAssertEqual(requested, initialRequests, "The settled edge cannot change. Hand it to recovery immediately.")
+    }
+
+    func testLateFirstPassDeliversNaturalFinalizationAfterInputTimeout() async throws {
+        let recognizer = FirstPassFinalizationFixture(.alwaysPending)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        let started = ContinuousClock.now
+        guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("Still-pending input should leave time for a natural finalization")
+        }
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, .milliseconds(900))
+        let initialRequests = await recognizer.requestedSamples
+        XCTAssertGreaterThan(initialRequests.count, 1)
+        XCTAssertTrue(initialRequests.allSatisfy { $0 == 160 })
+
+        // Give any continuing active retries several chances to run before native speech arrives.
+        try await Task.sleep(for: .milliseconds(80))
+        try await recognizer.emitUpdate("Naturally finalized words")
+        try await recognizer.emitAcknowledgement(through: 160)
+        try await recognizer.emitAcknowledgement(through: 160)
+
+        var iterator = stream.makeAsyncIterator()
+        let received = await iterator.next()
+        let draft = try XCTUnwrap(received)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(5))
+        XCTAssertEqual(draft.batch, batch)
+        XCTAssertEqual(draft.text, "Naturally finalized words")
+        XCTAssertEqual(draft.recognisedRanges, [0..<160])
+        XCTAssertTrue(try XCTUnwrap(draft.publicationGrant).withPublicationAdmission { true })
+        let duplicate = await iterator.next()
+        XCTAssertNil(duplicate)
+        let finalRequests = await recognizer.requestedSamples
+        XCTAssertEqual(finalRequests, initialRequests, "After input timeout the reply may only listen for native events")
+    }
+
+    func testLateFirstPassInputTimeoutReplyClosesOnRouteRevocationOrRecordingStop() async throws {
+        for stopRecording in [false, true] {
+            let route = NativeMutationFence()
+            let recognizer = FirstPassFinalizationFixture(.alwaysPending)
+            let owner = await startFirstPassOwner(microphone: DraftFixtureRecognizer(), system: recognizer)
+            let batch = try await queueFirstPassPacket(packet(source: .system, route: route),
+                rowID: 1, on: owner, recognizer: recognizer)
+            guard case .pending(let stream) = try await owner.firstPassReply(for: batch) else {
+                return XCTFail("The active route should admit a reply after input timeout")
+            }
+            let initialRequests = await recognizer.requestedSamples
+            if stopRecording {
+                try await recognizer.emitUpdate("Recording stopped before finalization")
+                await owner.setRecording(false)
+            } else {
+                route.invalidate()
+                try await recognizer.emitUpdate("Words from the revoked route")
+                try await recognizer.emitAcknowledgement(through: 160)
+            }
+            var iterator = stream.makeAsyncIterator()
+            let received = await iterator.next()
+            XCTAssertNil(received)
+            let finalRequests = await recognizer.requestedSamples
+            XCTAssertEqual(finalRequests, initialRequests)
+        }
+    }
+
+    func testLateFirstPassDoesNotReserveAReplyForIncompatibleNativeInput() async throws {
+        let recognizer = FirstPassFinalizationFixture(.invalidInput)
+        let owner = await startFirstPassOwner(microphone: recognizer)
+        let batch = try await queueFirstPassPacket(packet(), rowID: 1, on: owner, recognizer: recognizer)
+        guard case .immediate(let draft) = try await owner.firstPassReply(for: batch) else {
+            return XCTFail("Native input refusal must not reserve a reply")
+        }
+        XCTAssertNil(draft)
+        let requested = await recognizer.requestedSamples
+        XCTAssertEqual(requested, [160])
+    }
+
     func testLateFirstPassEndsWhenPlaybackRouteIsRevoked() async throws {
         let route = NativeMutationFence()
         let recognizer = FirstPassFinalizationFixture(.acceptWithoutAcknowledging)

@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2701.2.5"
+VERIFIED_TRANSCRIPTION_BUILD = "2701.2.6"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "fef8e5dd76d3c40a309ffe57eb4a47a95efb690c7fe2a025fc0d118b1012e774"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "d62d6fa6f90cba356a4eb694b72e1d889a70c8e97041d4bcc9712950e78620d2"
 VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY = "libwhisper.1.dylib"
 _REVIEWED_WHISPER_DYLIB_SHA256 = "ad9745629c9063c89af1320b2cf45cbf73df739aabcaba775b75b2d6cf8fadc6"
 # Each entry pins the change status, Git mode and bytes independently of Swift.
@@ -545,6 +545,10 @@ VERIFIED_TRANSCRIPTION_WHISPER_SHA256 = {
     path: digest for path, (_, _, digest) in VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()
 }
 VERIFIED_TRANSCRIPTION_SOURCES = {
+    "Database/AudioPrivacyCleanup.swift",
+    "Storage/Audio/RegisteredAACEncoder.swift",
+    "UI/ViewModels/SimpleTimelineViewModel.swift",
+    "UI/Views/FullscreenTimeline/TimelineTapeView.swift",
     "UI/Views/Audio/TranscriptTimelineSelection.swift",
     "Shared/Models/VoiceRecognition.swift",
     "Processing/Audio/OlderCaptionReview.swift",
@@ -663,6 +667,7 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 VERIFIED_TRANSCRIPTION_TESTS = {
+    "Storage/Tests/RegisteredAACEncoderTests.swift",
     "UI/Tests/TranscriptPanelViewportTests.swift",
     "UI/Tests/TranscriptCommandLifecycleTests.swift",
     "App/Tests/ContinuousSpeechRecoveryTests.swift",
@@ -763,6 +768,8 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "UI/Tests/WindowedExcerptPlaybackTests.swift",
 }
 VERIFIED_TRANSCRIPTION_NEW_FILES = {
+    "Storage/Audio/RegisteredAACEncoder.swift",
+    "Storage/Tests/RegisteredAACEncoderTests.swift",
     "UI/Views/Audio/TranscriptTimelineSelection.swift",
     "UI/Tests/TranscriptPanelViewportTests.swift",
     "App/Tests/ContinuousSpeechRecoveryTests.swift",

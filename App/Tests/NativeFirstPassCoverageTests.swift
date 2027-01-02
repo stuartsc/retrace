@@ -238,6 +238,31 @@ final class NativeFirstPassCoverageTests: XCTestCase {
         XCTAssertNil(coverage.result(for: batch))
     }
 
+    func testSealedStartOnlyVetoesIrreconcilableSpeechWhileTheTailIsOpen() throws {
+        let source = identity()
+        let following = try proof(.init(recordingGeneration: source.recordingGeneration,
+            continuityID: source.continuityID, startSample: 8_000, sampleCount: 16_000,
+            sampleRate: source.sampleRate, approximateOrigin: source.approximateOrigin))
+        let split = try streamed([("Please ", 0..<8_000), ("confirm", 8_000..<16_000)], on: source)
+        let midWord = try streamed([("Please ", 0..<9_000), ("confirm", 9_000..<16_000)], on: source)
+        for (event, blocks) in [(update(source, text: "Please confirm", final: true), true),
+                                (midWord, true), (split, false), (update(source, text: "[music]", final: true), false)] {
+            var ledger = NativeFirstPassCoverage()
+            try ledger.receive(.update(event))
+            XCTAssertNil(ledger.unavailableReason(for: following), "No ordered finalisation yet")
+            try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+                continuityID: source.continuityID, throughSample: 12_000))
+            XCTAssertNil(ledger.unavailableReason(for: following), "The crossing update is still open")
+            try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+                continuityID: source.continuityID, throughSample: 16_000))
+            XCTAssertEqual(ledger.unavailableReason(for: following), blocks ? .unsliceable : nil)
+            XCTAssertNil(ledger.result(for: following), "The ending has not been acknowledged")
+            try ledger.receive(.finalized(recordingGeneration: source.recordingGeneration,
+                continuityID: source.continuityID, throughSample: 24_000))
+            XCTAssertEqual(ledger.result(for: following) == nil, blocks)
+        }
+    }
+
     func testCrossingBatchEdgesRequireCompleteExactTokens() throws {
         let source = identity()
         let request = LiveAudioSampleIdentity(recordingGeneration: source.recordingGeneration,

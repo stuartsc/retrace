@@ -5,7 +5,7 @@ import Shared
 import Database
 import Storage
 
-private enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableVerifiedMedia(Int64) }
+enum PendingAudioCompletionError: Error { case staleRow, modelUnavailable, unreadableVerifiedMedia(Int64) }
 
 public protocol PendingAudioQueueReading: Sendable {
     func automaticPendingRawBatchMatches(_ batch: UntranscribedBatch, isRepair: Bool) async throws -> Bool
@@ -48,7 +48,7 @@ extension UntranscribedBatch {
     }
 }
 
-/// Read registered media for a tagged excerpt, an original recovery recording or a
+/// Read registered media for a pending recording, a tagged excerpt or a
 /// privacy replacement. The App supplies bytes checked against its durable digest.
 public struct WindowedExcerptQualityReader: Sendable {
     public typealias Read = @Sendable (UntranscribedBatch) async throws -> (manifest: AudioMediaManifest, bytes: Data)
@@ -67,52 +67,85 @@ public struct WindowedExcerptQualityReader: Sendable {
         self.read = read
     }
 
-    /// Some early fallbacks have a context-store manifest but predate
-    /// both the main database catalogue and the host clock. A lookup error
-    /// must leave them pending, never authorise an unverified path read.
+    /// An AAC can be registered before any words arrive. A lookup failure is
+    /// distinct from a confirmed legacy recording with no registration.
     func shouldVerify(_ batch: UntranscribedBatch) async throws -> Bool {
-        if batch.requiresRegisteredFirstPassMedia { return true }
-        guard AudioRecoveryPath.isRecording(batch.audioPath), let registeredOriginal else { return false }
+        if batch.requiresRegisteredFirstPassMedia || batch.selectedPendingRow != nil
+                || RegisteredAACPath.requiresManifest(batch.audioPath) { return true }
+        guard AudioRecoveryPath.isRecording(batch.audioPath) || batch.audioPath.hasSuffix(".m4a"),
+              let registeredOriginal else { return false }
         try BackgroundProcessingContext.checkCancellation()
         return try await registeredOriginal(batch.audioPath)
+    }
+
+    /// Only a successful negative lookup may take the legacy decoder path.
+    /// Both queues must retry catalogue outages and changed originals without
+    /// marking the recording as corrupt or replacing its existing words.
+    static func decodeIfRegistered(_ batch: UntranscribedBatch, at url: URL?,
+                                   using reader: Self?) async throws
+        -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia)? {
+        do {
+            let required = batch.requiresRegisteredFirstPassMedia || batch.selectedPendingRow != nil
+                || RegisteredAACPath.requiresManifest(batch.audioPath)
+            guard try await reader?.shouldVerify(batch) ?? required else { return nil }
+            guard let reader, let url else { throw PendingAudioCompletionError.staleRow }
+            return try await reader.decode(batch, at: url)
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            try BackgroundProcessingContext.checkCancellation()
+            throw PendingAudioCompletionError.unreadableVerifiedMedia(batch.id)
+        }
     }
 
     func decode(_ batch: UntranscribedBatch, at url: URL) async throws
         -> (audio: AudioFileDecoder.DecodedAudio, media: UntranscribedBatch.VerifiedMedia) {
         try BackgroundProcessingContext.checkCancellation()
-        let isRecoverySuccessor = batch.requiresVerifiedRecoveryMedia
+        let isPrivacySuccessor = batch.requiresVerifiedRecoveryMedia
         let originalPCM = AudioRecoveryPath.isRecording(batch.audioPath)
-        guard batch.requiresRegisteredFirstPassMedia || originalPCM, let before = SavedAACVersion(url) else {
+        let rawAAC = !batch.requiresRegisteredFirstPassMedia && batch.audioPath.hasSuffix(".m4a")
+        guard batch.requiresRegisteredFirstPassMedia || originalPCM || rawAAC, let before = SavedAACVersion(url) else {
             throw PendingAudioCompletionError.staleRow
         }
         let fence = try privacyPermit()
-        if isRecoverySuccessor || originalPCM, fence == nil {
+        if isPrivacySuccessor || originalPCM || rawAAC, fence == nil {
             throw PendingAudioCompletionError.staleRow
         }
         let (manifest, bytes) = try await read(batch)
         try BackgroundProcessingContext.checkCancellation()
         try fence?.withAdmission {}
         guard manifest.source == batch.source, manifest.relativePath.utf8.elementsEqual(batch.audioPath.utf8),
-              Int64(bytes.count) == (isRecoverySuccessor ? before.size : batch.audioSize),
+              Int64(bytes.count) == (isPrivacySuccessor ? before.size : batch.audioSize),
               SavedAACVersion(url) == before else { throw PendingAudioCompletionError.staleRow }
         let audio: AudioFileDecoder.DecodedAudio
-        if isRecoverySuccessor || originalPCM {
-            guard manifest.hasRecoveryPCMOrigin, manifest.sampleRate == 16_000 else {
+        if isPrivacySuccessor || originalPCM {
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard manifest.sampleRate == 16_000, digest == manifest.sha256 else {
                 throw PendingAudioCompletionError.staleRow
             }
-            if isRecoverySuccessor {
+            if isPrivacySuccessor {
+                guard AudioPrivacySuccessorPath.generation(batch.audioPath) == manifest.id else {
+                    throw PendingAudioCompletionError.staleRow
+                }
+                // Both origins publish the same lossless successor format.
+                // The App and writer separately check its saved origin.
                 audio = try AudioFileDecoder.decodeVerifiedALAC(bytes, expectedFrames: manifest.frameCount)
             } else {
-                let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-                guard digest == manifest.sha256 else { throw PendingAudioCompletionError.staleRow }
+                guard manifest.hasRecoveryPCMOrigin else { throw PendingAudioCompletionError.staleRow }
                 audio = try AudioFileDecoder.decodeRecoveryPCM(bytes, expectedFrames: manifest.frameCount)
             }
+        } else if rawAAC {
+            guard manifest.sampleRate == 16_000, !manifest.hasRecoveryPCMOrigin,
+                  before.size == batch.audioSize,
+                  SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == manifest.sha256 else {
+                throw PendingAudioCompletionError.staleRow
+            }
+            audio = try AudioFileDecoder.decodeOriginalAAC(bytes, expectedFrames: manifest.frameCount)
         } else {
             audio = try AudioFileDecoder.decodeVerified(bytes, expectedFrames: manifest.frameCount)
         }
         try BackgroundProcessingContext.checkCancellation()
         let media = UntranscribedBatch.VerifiedMedia(rowID: batch.id, manifest: manifest, privacyFence: fence,
-            isCurrent: {
+            selectedRecording: batch.selectedPendingRow, isCurrent: {
                 SavedAACVersion(url) == before && AudioRefinementMediaReader.accessIsCurrent(fence)
             })
         guard media.isCurrent() else { throw PendingAudioCompletionError.staleRow }
@@ -431,7 +464,14 @@ public actor AudioProcessingManager {
     private var lastRepairWasRecent = false
     /// In-memory only: repair row id -> failure count and next eligible time. Bounded.
     private var repairFailures: [Int64: (attempts: Int, retryAt: Date)] = [:]
-    private var unreadableUntil: [Int64: ContinuousClock.Instant] = [:]
+    private struct MediaRetry {
+        let deadline: ContinuousClock.Instant
+        let verificationFailures: Int
+    }
+    private var mediaRetries: [Int64: MediaRetry] = [:]
+    private static let verifiedMediaRetryDelays: [Duration] = [
+        .seconds(5), .seconds(10), .seconds(20), .seconds(40), .seconds(80), .seconds(120),
+    ]
     private var activePendingRowID: Int64?
     private var activeRepairRowID: Int64?
     private static let repairFailureBackoff: TimeInterval = 600
@@ -570,24 +610,31 @@ public actor AudioProcessingManager {
     }
 
     private func isRepairInBackoff(_ id: Int64, now: Date = Date()) -> Bool {
-        if let deadline = unreadableUntil[id], deadline > .now { return true }
+        if let retry = mediaRetries[id], retry.deadline > .now { return true }
         guard let failure = repairFailures[id] else { return false }
         return failure.retryAt > now
     }
 
-    private func deferAudioRetry(_ id: Int64, delay: Duration) {
-        let now = ContinuousClock.now
-        unreadableUntil = unreadableUntil.filter { $0.value > now }
-        if unreadableUntil[id] == nil, unreadableUntil.count >= Self.repairFailureTableLimit,
-           let first = unreadableUntil.min(by: { $0.value < $1.value })?.key {
-            unreadableUntil[first] = nil
+    private func deferAudioRetry(_ id: Int64, delay: Duration, verificationFailures: Int = 0) {
+        // Keep expired failure counts until success or eviction so recurring
+        // failures progressively yield more turns to other recordings.
+        if mediaRetries[id] == nil, mediaRetries.count >= Self.repairFailureTableLimit,
+           let first = mediaRetries.min(by: { $0.value.deadline < $1.value.deadline })?.key {
+            mediaRetries[first] = nil
         }
-        unreadableUntil[id] = now.advanced(by: delay)
+        mediaRetries[id] = MediaRetry(deadline: .now.advanced(by: delay), verificationFailures: verificationFailures)
     }
 
-    private func deferredMediaIDs() -> [Int64] {
+    private func deferVerifiedMediaRetry(_ id: Int64) {
+        let delays = Self.verifiedMediaRetryDelays
+        let previous = min(mediaRetries[id]?.verificationFailures ?? 0, delays.count - 1)
+        deferAudioRetry(id, delay: delays[previous], verificationFailures: previous + 1)
+    }
+
+    private func deferredMedia() -> (ids: [Int64], nextRetry: ContinuousClock.Instant?) {
         let now = ContinuousClock.now
-        return unreadableUntil.compactMap { $0.value > now ? $0.key : nil }
+        let deferred = mediaRetries.filter { $0.value.deadline > now }
+        return (Array(deferred.keys), deferred.values.map(\.deadline).min())
     }
 
     func noteRepairFailure(_ id: Int64, now: Date = Date()) {
@@ -816,7 +863,8 @@ public actor AudioProcessingManager {
         }
         let persistedBatch = await persistRawBatch(batch)
         if persistedBatch.pendingRecord == nil, transcriptionQueries != nil,
-           let path = persistedBatch.savedBatchPath, AudioRecoveryPath.isRecording(path) {
+           let path = persistedBatch.savedBatchPath,
+           AudioRecoveryPath.isRecording(path) || RegisteredAACPath.journalID(path) != nil {
             // A journal owns this recording until its exact SQLite registration
             // is known. The rowless fallback would publish it a second time.
             recoveryRegistrationEpoch &+= 1
@@ -881,7 +929,7 @@ public actor AudioProcessingManager {
     private static func matchesRecovery(_ manifest: AudioMediaManifest, _ item: RecoveryRecording) -> Bool {
         manifest.sha256 == item.sha256 && manifest.relativePath == item.relativePath &&
         manifest.source == item.source && manifest.frameCount == item.frameCount && manifest.sampleRate == 16_000 &&
-        manifest.sourceRanges == item.sourceRanges && manifest.originalZeroCoverage == nil &&
+        manifest.sourceRanges == item.sourceRanges && manifest.originalZeroCoverage == item.originalZeroCoverage &&
         (manifest.privacySampleMap == nil || (!item.sourceMappingIncomplete && manifest.privacySampleMap == item.privacySampleMap))
     }
 
@@ -896,7 +944,7 @@ public actor AudioProcessingManager {
                     fileSize: item.bytes, frameCount: item.frameCount, sampleRate: 16_000, channels: 1,
                     source: item.source, startTimestamp: item.start, endTimestamp: item.end,
                     sourceRanges: item.sourceRanges, sourceMappingIncomplete: item.sourceMappingIncomplete,
-                    privacySampleMap: item.privacySampleMap)
+                    originalZeroCoverage: item.originalZeroCoverage, privacySampleMap: item.privacySampleMap)
                 guard let manifest = try await registerPersistedBatch(receipt),
                       Self.matchesRecovery(manifest, item) else { throw PendingAudioCompletionError.staleRow }
                 try await queries.acknowledgeRecoveryManifest(item, rawID: id)
@@ -960,7 +1008,8 @@ public actor AudioProcessingManager {
                     var publicationBatch = saved
                     let decoded: AudioBatch
                     outcome = .decodeFailed
-                    if let row = saved.pendingRecord, row.requiresVerifiedRecoveryPCM,
+                    if let row = saved.pendingRecord,
+                       row.requiresVerifiedRecoveryPCM || RegisteredAACPath.requiresManifest(row.audioPath),
                        self.nativeFirstPassBatches[id] != nil {
                         guard let reader = self.windowedQualityReader else {
                             outcome = .readerMissing
@@ -1119,17 +1168,7 @@ public actor AudioProcessingManager {
                 let shouldPrioritise = AudioSpeechActivityPolicy.shouldPrioritiseSavedSpeech(
                     batch.audioData, sampleRate: batch.sampleRate, channels: batch.channels)
                 let makeIntent: AudioSegmentWriter.RecoveryBuilder = { id, path, bytes, digest in
-                    let frames = Int64(batch.audioData.count / 2)
-                    // A missing hardware anchor means timing is unproven. Keep
-                    // the bytes. Never fabricate the missing part of the map.
-                    let map = batch.recoverySampleMap.flatMap { candidate in
-                        candidate.frames(in: 0..<UInt64.max, boot: candidate.boot, frameCount: frames) == 0..<frames
-                            ? candidate : nil
-                    }
-                    return RecoveryRecording(id: id, relativePath: path, bytes: bytes, start: batch.startTimestamp,
-                        end: batch.endTimestamp, source: batch.source, frameCount: frames,
-                        sha256: digest, sourceRanges: batch.sourceRanges,
-                        sourceMappingIncomplete: batch.sourceMappingIncomplete, privacySampleMap: map,
+                    batch.recoveryIntent(id: id, path: path, bytes: bytes, digest: digest,
                         deferForLowEnergy: !shouldPrioritise)
                 }
                 let (batchPath, batchSize, recovery) = try await writer.writeRecording(
@@ -1137,7 +1176,10 @@ public actor AudioProcessingManager {
                     sampleRate: batch.sampleRate,
                     channels: batch.channels,
                     timestamp: batch.startTimestamp,
-                    source: batch.source, makeIntent: transcriptionQueries == nil ? nil : makeIntent
+                    source: batch.source,
+                    requiresAACRegistration: registerPersistedBatch != nil && windowedQualityReader != nil
+                        && batch.source.isNativeCaptureTrack && !batch.sourceRanges.isEmpty,
+                    makeIntent: transcriptionQueries == nil ? nil : makeIntent
                 )
                 interruptedSave = recovery
                 savedBatchPath = batchPath
@@ -1171,7 +1213,7 @@ public actor AudioProcessingManager {
                             pendingRecord = UntranscribedBatch(id: rawBatchID,
                                 startTime: batch.startTimestamp, endTime: batch.endTimestamp,
                                 source: batch.source, audioPath: batchPath, audioSize: batchSize,
-                                requiresVerifiedRecoveryPCM: recovery?.sourceRanges.isEmpty == false)
+                                requiresVerifiedRecoveryPCM: recovery?.isRegisteredAAC == false && recovery?.sourceRanges.isEmpty == false)
                         }
                     } catch {
                         Log.error("[AudioProcessingManager] Failed to insert raw batch DB record: \(error)", category: .processing)
@@ -1209,7 +1251,8 @@ public actor AudioProcessingManager {
                 fileURL: fileURL, fileSize: fileSize, frameCount: Int64(batch.audioData.count / (max(batch.channels, 1) * 2)),
                 sampleRate: batch.sampleRate, channels: batch.channels, source: batch.source,
                 startTimestamp: batch.startTimestamp, endTimestamp: batch.endTimestamp, sourceRanges: batch.sourceRanges,
-                sourceMappingIncomplete: batch.sourceMappingIncomplete, originalZeroCoverage: batch.originalZeroCoverage,
+                sourceMappingIncomplete: batch.sourceMappingIncomplete,
+                originalZeroCoverage: interruptedSave == nil ? batch.originalZeroCoverage : interruptedSave?.originalZeroCoverage,
                 privacySampleMap: interruptedSave == nil ? batch.privacySampleMap : interruptedSave?.privacySampleMap)
             do {
                 try await onPersistedBatch?(receipt)
@@ -1361,8 +1404,11 @@ public actor AudioProcessingManager {
             var protectRepair = false
             var protectedRepairAdvancesCursor = false
             var divertedPermit: BackgroundProcessingPermit?
+            // Keep request-time exclusions for this permit, even if their
+            // deadlines pass while admission is paced. The live selection can
+            // still promote fresh speech and validate the chosen row.
+            let (deferred, nextMediaRetry) = deferredMedia()
             do {
-                let deferred = deferredMediaIDs()
                 let currentSpeech = try await queueReader.selectPendingAudio(.fresh(excluding: deferred))
                 if (freshArrivalPending || preferRecent), let currentSpeech {
                     fresh = currentSpeech
@@ -1425,9 +1471,10 @@ public actor AudioProcessingManager {
                         kind = .recentTranscription
                     } else if fresh == nil {
                         if recentScanIncomplete { continue }
-                        if !deferred.isEmpty, try await nextUnownedRepair(queueReader) == nil, !hasMoreRepairCandidates {
+                        if let nextMediaRetry, try await nextUnownedRepair(queueReader) == nil, !hasMoreRepairCandidates {
                             guard generation == pendingGeneration else { continue }
-                            await waitToRetryAudio(for: .seconds(5))
+                            let delay = ContinuousClock.now.duration(to: nextMediaRetry)
+                            if delay > .zero { await waitToRetryAudio(for: delay) }
                             continue
                         }
                     }
@@ -1502,7 +1549,7 @@ public actor AudioProcessingManager {
                         let row: UntranscribedBatch
                         if recentRepair {
                             guard let selected = fresh else { return false }
-                            if !protectRepair, try await queueReader.selectPendingAudio(.fresh(excluding: deferredMediaIDs())) != nil {
+                            if !protectRepair, try await queueReader.selectPendingAudio(.fresh(excluding: deferred)) != nil {
                                 if Self.hasSpokenDraft(selected) { interruptedRepairID = selected.id }
                                 return false
                             }
@@ -1515,7 +1562,6 @@ public actor AudioProcessingManager {
                                   repair.audioSize == selected.audioSize else { return false }
                             row = repair
                         } else if kind.isFirstPass {
-                            let deferred = deferredMediaIDs()
                             let selection: AudioTranscriptionQueries.PendingAudioSelection
                             if let reserved {
                                 selection = .reservedFirstPass(id: reserved.id, excluding: deferred)
@@ -1619,7 +1665,8 @@ public actor AudioProcessingManager {
                             savedBatchURL: writer.storageRoot.appendingPathComponent(row.audioPath),
                             pendingRecord: row)
                         try await processPersistedBatch(pending)
-                        if activeRepairRowID == row.id { repairFailures[row.id] = nil }
+                        if isRepair { repairFailures[row.id] = nil }
+                        mediaRetries[row.id] = nil
                         return false
                     }
                 } onCancel: { permit.cancellation.cancel() }
@@ -1629,7 +1676,7 @@ public actor AudioProcessingManager {
                 if activeRepairRowID == id {
                     noteRepairFailure(id)
                 } else {
-                    deferAudioRetry(id, delay: .seconds(5))
+                    deferVerifiedMediaRetry(id)
                 }
             } catch where readingQueue {
                 retryDelay = Self.queueReadBackoff(error, failures: &queueReadFailures, validating: validatingSelection)
@@ -1777,21 +1824,17 @@ public actor AudioProcessingManager {
         }
         do {
             if let pending = persistedBatch.pendingRecord,
-               try await windowedQualityReader?.shouldVerify(pending) ?? requiresVerifiedMedia {
-                guard let windowedQualityReader, let url = persistedBatch.savedBatchURL else {
-                    throw PendingAudioCompletionError.staleRow
-                }
-                let verified = try await windowedQualityReader.decode(pending, at: url)
+               let verified = try await WindowedExcerptQualityReader.decodeIfRegistered(
+                    pending, at: persistedBatch.savedBatchURL, using: windowedQualityReader) {
                 persistedBatch.verifiedQualityMedia = verified.media
                 batch = AudioBatch(audioData: verified.audio.data, source: pending.source,
                     startTimestamp: pending.startTime, endTimestamp: pending.endTime, duration: verified.audio.duration,
                     sampleRate: verified.audio.sampleRate, channels: 1)
             } else { batch = try loadBatchForTranscription(persistedBatch) }
         } catch is CancellationError { throw CancellationError() }
+        catch let failed as PendingAudioCompletionError { throw failed }
         catch {
-            // A failed verified read leaves the same pending row for a later permit.
-            if let row = persistedBatch.pendingRecord,
-               requiresVerifiedMedia || AudioRecoveryPath.isRecording(row.audioPath) {
+            if let row = persistedBatch.pendingRecord, AudioRecoveryPath.isRecording(row.audioPath) {
                 try BackgroundProcessingContext.checkCancellation()
                 throw PendingAudioCompletionError.unreadableVerifiedMedia(row.id)
             }
@@ -2628,5 +2671,25 @@ public struct AudioProcessingStatistics: Sendable {
     public var averageWordsPerTranscription: Double {
         guard totalTranscriptionsGenerated > 0 else { return 0 }
         return Double(totalWordsTranscribed) / Double(totalTranscriptionsGenerated)
+    }
+}
+
+extension AudioBatch {
+    package func recoveryIntent(id: UUID, path: String, bytes: Int64, digest: String,
+                                deferForLowEnergy: Bool) -> RecoveryRecording {
+        let frames = Int64(audioData.count / 2)
+        let aac = RegisteredAACPath.journalID(path) != nil
+        // Showing the review control is optional. The tap clock is still
+        // needed to distinguish new speech from a previously erased interval.
+        // Never substitute a civil timestamp for missing hardware samples.
+        let map = recoverySampleMap.flatMap { candidate in
+            candidate.frames(in: 0..<UInt64.max, boot: candidate.boot, frameCount: frames) == 0..<frames
+                ? candidate : nil
+        }
+        return RecoveryRecording(id: id, relativePath: path, bytes: bytes, start: startTimestamp,
+            end: endTimestamp, source: source, frameCount: frames, sha256: digest, sourceRanges: sourceRanges,
+            sourceMappingIncomplete: sourceMappingIncomplete, privacySampleMap: map,
+            deferForLowEnergy: deferForLowEnergy,
+            originalZeroCoverage: aac && !sourceMappingIncomplete ? originalZeroCoverage : nil)
     }
 }

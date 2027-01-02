@@ -40,7 +40,7 @@ extension ServiceContainer {
                     catch { recoveryChecked = false }
                 }
                 if blankChecked, recoveryChecked {
-                    await note(.stagedAudio, "blank and recovery PCM staging checked after capture drained")
+                    await note(.stagedAudio, "blank, AAC and recovery PCM staging checked after capture drained")
                 }
             } catch {}
         }

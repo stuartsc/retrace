@@ -1,3 +1,4 @@
+import Database
 import Foundation
 import XCTest
 import Processing
@@ -781,6 +782,85 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         }
     }
 
+
+    func testQuietRecoveryRejectsLateResultsWithoutASamplerTick() async throws {
+        let database = DatabaseManager()
+        try await database.initialize()
+        addTeardownBlock { try await database.close() }
+        let connection = await database.getConnection()
+        let queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
+
+        for sleep in [false, true] {
+            let start = Date(timeIntervalSince1970: 1_767_225_600)
+            let path = "audio/2026/01/01/batch_1767225600000_microphone_\(UUID()).m4a"
+            _ = try await queries.insertTranscription(sessionID: nil, text: "Keep this original draft.",
+                startTime: start, endTime: start.addingTimeInterval(2), source: .microphone, confidence: nil,
+                words: [], audioPath: path, batchAudioPath: path)
+            let original = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+            let recording = try XCTUnwrap(original)
+
+            let awake = QuietGrantClock(), asleep = QuietGrantClock()
+            let grant = ConsumableBackgroundGrant()
+            let events = AutomaticReviewEvents()
+            let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { awake.now },
+                reviewSampleTime: { awake.now + asleep.now }, reviewLog: { events.append($0) })
+            awake.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(awake.now, lowPower: true))
+            let ordinary = try await governor.acquire(.localAudioRefinement)
+            let firstFresh = Task { try await governor.acquire(.freshTranscription) }
+            defer { firstFresh.cancel() }
+            try await waitForQueue(governor, count: 1)
+            awake.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(awake.now, lowPower: true))
+            XCTAssertTrue(ordinary.cancellation.isCancelled)
+            await governor.release(ordinary)
+            let saved = try await firstFresh.value
+            await governor.noteFreshTranscriptionCommitted(saved)
+            await governor.release(saved)
+
+            awake.advance(15)
+            grant.grant()
+            await governor.updateEnvironment(quietReviewEnvironment(awake.now, lowPower: true))
+            let offer = try await governor.tryAcquire(.localAudioRefinement)
+            let retry = try XCTUnwrap(offer)
+            let contextPermit = await governor.idleLowPowerContextPermitID(retry)
+            XCTAssertEqual(contextPermit, retry.id)
+            await governor.noteAutomaticReviewSubmitted(retry)
+
+            awake.advance(10)
+            let nextFresh = Task { try await governor.acquire(.freshTranscription) }
+            defer { nextFresh.cancel() }
+            try await waitForQueue(governor, count: 1)
+            awake.advance(16)
+            await governor.updateEnvironment(quietReviewEnvironment(awake.now, lowPower: true))
+            XCTAssertFalse(retry.cancellation.isCancelled, "The quiet retry can continue at 26 seconds")
+
+            let deadlineClock = sleep ? asleep : awake
+            deadlineClock.advance(33)
+            XCTAssertFalse(retry.cancellation.isCancelled)
+            deadlineClock.advance(1)
+            // SQLite is the first work to resume at the deadline. The governor has not sampled again.
+            let committed = try await BackgroundProcessingContext.$permit.withValue(retry) {
+                try await queries.markWordingReviewed(batchAudioPath: path, expected: recording,
+                    mediaIsCurrent: { true })
+            }
+            XCTAssertFalse(committed, "An expired quiet retry cannot publish a review")
+            XCTAssertTrue(retry.cancellation.isCancelled)
+            let after = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+            XCTAssertEqual(after, recording)
+            let held = await governor.snapshot()
+            XCTAssertEqual(held.activeKind, .localAudioRefinement)
+            XCTAssertEqual(held.waitingCount, 1, "The native slot remains owned until release")
+
+            let rest = await governor.finishAutomaticReview(retry)
+            XCTAssertEqual(rest, .seconds(15))
+            let elapsed = sleep ? 26_000 : 60_000
+            XCTAssertEqual(Array(events.values.suffix(2)),
+                [.revoked(reason: .timeout, elapsedMs: elapsed), .released(elapsedMs: elapsed)])
+            await governor.release(try await nextFresh.value)
+            await governor.close()
+        }
+    }
 
     func testOnlyAnUnusedQuietRetrySurvivesAnEmptyScan() async throws {
         enum Scan: CaseIterable { case empty, preparationFailure, noLookup, submitted, heldPastBudget, callerCancelled, speechResumed }

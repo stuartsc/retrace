@@ -292,6 +292,7 @@ public actor LiveTranscriptionController {
         let until = started.advanced(by: .seconds(1))
         var requested = false
         var waitedForInput = false
+        var checkedThrough: Int64?
         var outcome = "interrupted"
         defer {
             if waitedForInput {
@@ -308,6 +309,15 @@ public actor LiveTranscriptionController {
             if let text = firstPassText(for: batch, lane: lane, fence: fence) {
                 outcome = text.text.isEmpty ? "empty" : "covered"
                 return (.immediate(text), text.text.isEmpty ? .empty : .covered)
+            }
+            // Finalisation seals this prefix. Asking again cannot supply
+            // token times for an update that already straddles the cut.
+            if lane.coverageFence === fence, checkedThrough != lane.coverage.finalizedThrough {
+                checkedThrough = lane.coverage.finalizedThrough
+                if lane.coverage.unavailableReason(for: batch) == .unsliceable {
+                    outcome = "unsliceable"
+                    return (.immediate(nil), .unsliceable)
+                }
             }
             guard version == lane.revision, lane.snapshot.state == .listening, !pressure.stopNative else {
                 return (.immediate(nil), lookupUnavailable(lane, otherwise: .interrupted))
@@ -336,8 +346,9 @@ public actor LiveTranscriptionController {
             try await Task.sleep(until: min(until, nextCheck), clock: .continuous)
         }
         try Task.checkCancellation()
-        outcome = requested ? "ack_timeout" : "input_timeout"
-        guard requested else { return (.immediate(nil), .inputTimeout) }
+        let timeout: NativeDraftReceipt.Lookup = requested ? .ackTimeout : .inputTimeout
+        outcome = timeout.rawValue
+        guard requested || (reservesLate && waitedForInput) else { return (.immediate(nil), timeout) }
         guard stillOwnsFirstPass(lane, version: version, fence: fence),
               admitsFirstPass(batch, lane: lane, fence: fence) else { return (.immediate(nil), .interrupted) }
         if lane.coverageFence === fence, let reason = lane.coverage.unavailableReason(for: batch) {
@@ -349,15 +360,16 @@ public actor LiveTranscriptionController {
             discardInvalidLateFirstPass(lane)
             let expires = until.advanced(by: .seconds(4))
             if lane.pendingFirstPass == nil, expires > .now {
-                // The final event can arrive during the last sleep. Apply the
-                // late timing and write rules even in this narrow race, and
-                // anchor expiry to the request rather than actor resumption.
+                // The analyser can settle this boundary naturally even if it
+                // had not pulled the last input when polling stopped. Listen
+                // only on this lane, without retrying or delaying CPU fallback.
+                // A final event during the last sleep uses the same deadline.
                 let reply = reserveLateFirstPass(batch, lane: lane, fence: fence, expires: expires)
                 resolveLateFirstPass(lane)
-                return (.pending(reply), .ackTimeout)
+                return (.pending(reply), timeout)
             }
         }
-        return (.immediate(nil), .ackTimeout)
+        return (.immediate(nil), timeout)
     }
 
     private func lookupUnavailable(_ lane: Lane, otherwise: NativeDraftReceipt.Lookup) -> NativeDraftReceipt.Lookup {

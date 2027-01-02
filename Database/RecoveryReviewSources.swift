@@ -5,6 +5,13 @@ import SQLCipher
 /// A narrow index of recordings admitted by the recovery and privacy writers.
 /// Its sample clock is separate from transcript sentence times.
 enum RecoveryReviewSources {
+    // The existing on-disk discriminator already distinguishes an original
+    // WAVE (0) from its ALAC successor (1). AAC-origin ALAC has its own value.
+    enum SuccessorOrigin: Int64 {
+        case recoveryWave = 1
+        case aac = 2
+    }
+
     static func installed(_ db: OpaquePointer) throws -> Bool {
         try installed(db, table: "retrace_recovery_review_sources")
     }
@@ -54,6 +61,13 @@ enum RecoveryReviewSources {
     static func record(_ db: OpaquePointer, path: String, rawID: Int64, start: Int64,
                        source: AudioSource, digest: String, isSuccessor: Bool,
                        originalFrames: Int64? = nil) throws {
+        try record(db, path: path, rawID: rawID, start: start, source: source, digest: digest,
+            origin: isSuccessor ? .recoveryWave : nil, originalFrames: originalFrames)
+    }
+
+    static func record(_ db: OpaquePointer, path: String, rawID: Int64, start: Int64,
+                       source: AudioSource, digest: String, origin: SuccessorOrigin?,
+                       originalFrames: Int64? = nil) throws {
         if try !installed(db) { try install(db) }
         // A retired receipt alone is never authority to reconstruct the index.
         // A retried publication may see a first-pass row, one or more derived
@@ -65,7 +79,7 @@ enum RecoveryReviewSources {
             """, [.integer(rawID), .text(path), .integer(start), .text(source.rawValue),
                   .text(path), .text(path), .text(source.rawValue)]) == [1] else { return }
         let binding: [PipelineSQL.Value] = [.text(path), .integer(rawID), .integer(start),
-            .text(source.rawValue), .text(digest), .integer(isSuccessor ? 1 : 0),
+            .text(source.rawValue), .text(digest), .integer(origin?.rawValue ?? 0),
             .integer(originalFrames ?? 0)]
         try PipelineSQL.execute(db, "INSERT OR IGNORE INTO main.retrace_recovery_review_sources VALUES(?,?,?,?,?,?,?)", binding)
         guard try PipelineSQL.integers(db, """
@@ -150,25 +164,83 @@ enum RecoveryReviewSources {
     static let isPendingSuccessorSQL = """
         EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources m
             WHERE m.raw_id=audio_captures.id AND m.path=audio_captures.audio_path
-              AND m.source=audio_captures.source AND m.start_time=audio_captures.start_time AND m.is_successor=1)
+              AND m.source=audio_captures.source AND m.start_time=audio_captures.start_time AND m.is_successor IN (1,2))
         """
 
     static func successorStartSQL(path: String, source: String) -> String {
         """
         (SELECT m.start_time FROM main.retrace_recovery_review_sources m
-         WHERE m.path=\(path) AND m.source=\(source) AND m.is_successor=1)
+         WHERE m.path=\(path) AND m.source=\(source) AND m.is_successor IN (1,2))
         """
     }
 
     static func isSuccessorPath(_ path: String) -> Bool {
-        // Privacy successors take a canonical UUID name in the native date folder.
-        guard path.utf8.count == 57, path.hasSuffix(".m4a") else { return false }
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 5, parts[0] == "audio",
-              parts[1].utf8.count == 4, parts[2].utf8.count == 2, parts[3].utf8.count == 2,
-              parts[1...3].allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return false }
-        let name = parts[4].dropLast(4)
-        guard let id = UUID(uuidString: String(name)) else { return false }
-        return id.uuidString.lowercased() == name
+        AudioPrivacySuccessorPath.generation(path) != nil
+    }
+
+    /// Requires the authenticated privacy ledger, a retired predecessor, and
+    /// the exact replacement clock and pending envelope. No pathname grants access.
+    static func aacSuccessorIsCurrent(_ db: OpaquePointer, id: Int64, path: String,
+                                      source: AudioSource, start: Int64, end: Int64,
+                                      manifest: AudioMediaManifest? = nil) throws -> Bool {
+        guard let generation = AudioPrivacySuccessorPath.generation(path), try installed(db),
+              try installed(db, table: "retrace_audio_erasure_playback"),
+              try installed(db, table: "retrace_audio_erasure_files"),
+              try installed(db, table: "retrace_registered_audio_clock"),
+              try installed(db, table: "retrace_audio_privacy_clock") else { return false }
+        var binding: [PipelineSQL.Value] = [.integer(id), .text(path), .text(source.rawValue),
+            .integer(start), .text(generation.uuidString)]
+        let clock: String
+        let verifyTimestamps: ((AudioPrivacyInstant) throws -> Bool)?
+        if let manifest {
+            guard !manifest.hasRecoveryPCMOrigin, manifest.id == generation,
+                  (1...1_920_000).contains(manifest.frameCount),
+                  (try? CompanionBounds.digest(manifest.sha256)) != nil,
+                  let map = manifest.privacySampleMap, let first = map.packets.first, let last = map.packets.last,
+                  map.frames(in: 0..<UInt64.max, boot: map.boot, frameCount: manifest.frameCount) == 0..<manifest.frameCount,
+                  first.nanos >= first.uncertainty,
+                  let lo = Int64(exactly: first.nanos - first.uncertainty) else { return false }
+            let (latest, overflow) = last.nanos.addingReportingOverflow(last.uncertainty + UInt64(last.count) * 62_500)
+            guard !overflow, let hi = Int64(exactly: latest) else { return false }
+            clock = "AND m.digest=? AND p.frames=? AND c.boot=? AND c.lo=? AND c.hi=?"
+            binding += [.text(manifest.sha256), .integer(manifest.frameCount), .text(map.boot.uuidString),
+                .integer(lo), .integer(hi)]
+            verifyTimestamps = { click in
+                let bounds = try AudioPrivacySQL.successorTimestamps(first: first, last: last,
+                    frames: manifest.frameCount, clock: click)
+                return bounds == (start, end)
+            }
+        } else {
+            clock = ""
+            verifyTimestamps = nil
+        }
+        return try PipelineSQL.query(db, """
+            SELECT i.click,q.nanos,q.boot FROM main.retrace_recovery_review_sources m
+                JOIN main.retrace_audio_erasure_playback p ON p.row_id=m.raw_id AND p.new_path=m.path AND p.sha=m.digest
+                JOIN main.retrace_audio_erasure_files f ON f.interval_id=p.interval_id AND f.path=p.old_path
+                JOIN main.retrace_audio_privacy_interval i ON i.id=p.interval_id
+                JOIN main.retrace_registered_audio_clock c ON c.path=m.path AND c.sha=m.digest
+                JOIN main.retrace_audio_privacy_clock q ON q.id=i.id AND q.boot=c.boot
+                WHERE m.raw_id=? AND m.path=? AND m.source=? AND m.start_time=? AND m.is_successor=2
+                  AND i.state='deleted_interval' AND i.media_ready=1 AND f.stage='retired'
+                  AND f.replacement_id=? AND f.new_id=f.replacement_id AND f.replacement_path=m.path
+                  \(clock)
+            """, binding) { row in
+                guard let verifyTimestamps else { return true }
+                guard let nanos = UInt64(exactly: sqlite3_column_int64(row, 1)),
+                      let boot = sqlite3_column_text(row, 2),
+                      let bootID = UUID(uuidString: String(cString: boot)) else { return false }
+                let date = Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 0))
+                do { return try verifyTimestamps(.init(boot: bootID, nanos: nanos, date: date)) }
+                catch AudioPrivacyIntervalError.conflict { return false }
+            } == [true]
+    }
+
+    static func isAACSuccessor(_ db: OpaquePointer, path: String, source: AudioSource, digest: String) throws -> Bool {
+        guard isSuccessorPath(path), try installed(db) else { return false }
+        return try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM main.retrace_recovery_review_sources
+                WHERE path=? AND source=? AND digest=? AND is_successor=2)
+            """, [.text(path), .text(source.rawValue), .text(digest)]) == [1]
     }
 }

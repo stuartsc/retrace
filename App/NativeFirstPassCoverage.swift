@@ -6,7 +6,7 @@ import Shared
 struct NativeFirstPassCoverage {
     private var source: LiveAudioSampleIdentity?
     private var lowerBound: Int64 = 0
-    private var finalizedThrough: Int64 = 0
+    private(set) var finalizedThrough: Int64 = 0
     private var spans: [VoiceRecognitionUpdate] = []
 
     mutating func reset() { self = .init() }
@@ -45,14 +45,25 @@ struct NativeFirstPassCoverage {
         }
     }
 
-    /// Diagnose a missed lookup only. This never grants permission, advances
-    /// a boundary, or converts a late acknowledgement into a published draft.
+    /// Determine when waiting longer cannot produce an intact answer. This
+    /// never grants permission, advances coverage, or publishes partial text.
     func unavailableReason(for batch: NativeFirstPassBatch) -> NativeDraftReceipt.Lookup? {
         let request = batch.range.source
         guard let source else { return nil }
         guard sameSource(source, request), request.startSample >= lowerBound else { return .intervalGap }
-        guard request.startSample + request.sampleCount <= finalizedThrough else { return nil }
-        return result(for: batch) == nil ? .unsliceable : nil
+        let start = request.startSample, end = start + request.sampleCount
+        if end <= finalizedThrough { return result(for: batch) == nil ? .unsliceable : nil }
+
+        // The five-second overlap can start inside a sealed speech update.
+        // An acknowledgement of the following tail cannot repair that cut.
+        guard start < finalizedThrough,
+              let crossing = spans.first(where: { $0.startSample < start && $0.endSample > start }),
+              crossing.endSample <= finalizedThrough,
+              TranscriptDisplayText.spokenWords(crossing.text) != nil else { return nil }
+        guard Self.hasExactTiming(crossing),
+              Self.timedSlice(crossing, samples: start..<end, cues: Self.soundLabels(in: crossing.text)) != nil
+        else { return .unsliceable }
+        return nil
     }
 
     func covers(_ batch: NativeFirstPassBatch) -> Bool {

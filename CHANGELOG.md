@@ -6,6 +6,16 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Recover a newly recorded AAC file after an interrupted save. Journal its exact sample identity and digest before writing the single audio copy. Recheck the complete recording before releasing any recovered text. A failed final sync can no longer create a second copy of the words through the fallback.
+- Keep verified audio remaining after a partial erasure available to local transcription. Check the current media generation again at publication, and keep the recording clock available when the Pause & review control is hidden.
+- Stop a scheduled slow review from updating a transcript after its minute has expired, even if the Mac sleeps or a load check arrives late. A fresh recording can use the slot once the earlier work has stopped.
+- Keep the next healthy recording moving while a missing or changed file awaits a retry, even if macOS delays processing. Repeatedly unavailable recordings wait progressively longer, up to two minutes. Restoring the exact original lets processing resume.
+- In Timeline, choose **Transcribe** on a waiting recording at the playhead. Cancel it without affecting recording. Changing the selected moment or closing Timeline cancels the request. If saved words still need another pass, Timeline says so.
+- Check registered audio before recognition and again when saving text. If a recording changes or restarts before registration finishes, keep it waiting for its own audio. Preserve valid recordings through clock changes.
+- If the database silently skips a transcript sentence or status change, keep the original recording queued for a retry. Report a successful transcription only after every write succeeds.
+- Keep recording during Live speech. When a recording closes, wait up to one second for matching words. Even if speech recognition is still reading the audio, it can send a final answer over the next four seconds without another request. A newer transcript or manual edit takes precedence.
+- If settled words cross a recording boundary with no reliable split, allow recovery to start immediately.
+
 - Open Audio Recordings at the selected time, including when several recordings overlap. Use **Jump to selected time** to get back after scrolling. Show a gap if the loaded recordings do not cover the selection.
 - Keep the audio panel open as saved words arrive. Show the original entries while speaker details load, then update the same view. A late update cannot replace a newer explicit selection.
 

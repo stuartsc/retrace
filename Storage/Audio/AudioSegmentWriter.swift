@@ -3,8 +3,8 @@ import Darwin
 import Foundation
 import Shared
 
-/// The exclusive public link exists. Its durable intent must remain the sole
-/// owner if the filesystem cannot acknowledge the final directory write.
+/// A complete intent owns the original. Recovery must verify and complete an
+/// interrupted publication before a caller can use its public path.
 public struct InterruptedRecordingWrite: Error {
     public let recording: RecoveryRecording
 }
@@ -103,7 +103,7 @@ public actor AudioSegmentWriter {
         }
 
         // Convert PCM to M4A (AAC compression)
-        try await convertPCMToM4A(
+        try convertPCMToM4A(
             pcmData: sentenceData,
             outputURL: outputURL,
             sampleRate: sampleRate,
@@ -127,11 +127,10 @@ public actor AudioSegmentWriter {
         pcmData: Data,
         outputURL: URL,
         sampleRate: Int,
-        channels: Int
-    ) async throws {
-
-        // Remove existing file if present
-        try? FileManager.default.removeItem(at: outputURL)
+        channels: Int,
+        replaceExisting: Bool = true
+    ) throws {
+        if replaceExisting { try? FileManager.default.removeItem(at: outputURL) }
 
         // Create PCM format matching input data (Int16, interleaved)
         guard let inputFormat = AVAudioFormat(
@@ -214,14 +213,18 @@ public actor AudioSegmentWriter {
 
     public typealias RecoveryBuilder = @Sendable (UUID, String, Int64, String) -> RecoveryRecording
 
-    /// Metadata is only built if the native AAC encoder refuses this format.
+    /// A registered native AAC batch and a journalled PCM recovery both retain
+    /// their exact capture identity until the owning store acknowledges it.
     public func writeRecording(
         audioData: Data, sampleRate: Int, channels: Int, timestamp: Date,
-        source: AudioSource, makeIntent: RecoveryBuilder?
+        source: AudioSource, requiresAACRegistration: Bool = false, makeIntent: RecoveryBuilder?
     ) async throws -> (filePath: String, fileSize: Int64, recovery: RecoveryRecording?) {
 
         guard !audioData.isEmpty else {
             throw StorageError.fileWriteFailed(path: "audio batch", underlying: "Empty audio data")
+        }
+        guard (0.001...253_402_300_799).contains(timestamp.timeIntervalSince1970) else {
+            throw StorageError.fileWriteFailed(path: "audio batch", underlying: "Invalid recording date")
         }
 
         // The day belongs to the capture clock, using stable filename digits.
@@ -235,11 +238,17 @@ public actor AudioSegmentWriter {
 
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
-        // Generate unique filename: batch_{timestamp}_{source}_{hash}_{uuid}.m4a
         let timestampMs = Int(timestamp.timeIntervalSince1970 * 1000)
+        if requiresAACRegistration, let makeIntent {
+            return try writeRegisteredAAC(audioData, sampleRate: sampleRate, channels: channels,
+                timestamp: timestamp, timestampMs: timestampMs, day: datePath, source: source, makeIntent: makeIntent)
+        }
+
+        // Generate unique filename: batch_{timestamp}_{source}_{hash}_{uuid}.m4a
         let hash = String(audioData.hashValue.magnitude & 0xFFFF, radix: 16, uppercase: true)
         let uuid = UUID().uuidString.prefix(8)
-        let filename = "batch_\(timestampMs)_\(source.rawValue)_\(hash)_\(uuid).m4a"
+        let suffix = requiresAACRegistration ? RegisteredAACPath.suffix : ".m4a"
+        let filename = "batch_\(timestampMs)_\(source.rawValue)_\(hash)_\(uuid)\(suffix)"
         let outputURL = outputDir.appendingPathComponent(filename)
 
         guard !FileManager.default.fileExists(atPath: outputURL.path) else {
@@ -247,17 +256,7 @@ public actor AudioSegmentWriter {
         }
 
         do {
-            #if DEBUG
-            if simulateUnsupportedAAC {
-                throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioConverterErr_FormatNotSupported))
-            }
-            #endif
-            try await convertPCMToM4A(
-                pcmData: audioData,
-                outputURL: outputURL,
-                sampleRate: sampleRate,
-                channels: channels
-            )
+            try encodeBatchAAC(audioData, to: outputURL, sampleRate: sampleRate, channels: channels)
         } catch {
             // AVAudioFile can create the container before discovering that
             // the machine cannot encode it. No row or reader owns that file.
@@ -280,16 +279,63 @@ public actor AudioSegmentWriter {
         return (relativePath, fileSize, nil)
     }
 
+    private func encodeBatchAAC(_ pcm: Data, to url: URL, sampleRate: Int, channels: Int,
+                                replaceExisting: Bool = true) throws {
+        #if DEBUG
+        if simulateUnsupportedAAC {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioConverterErr_FormatNotSupported))
+        }
+        #endif
+        try convertPCMToM4A(pcmData: pcm, outputURL: url, sampleRate: sampleRate, channels: channels,
+            replaceExisting: replaceExisting)
+    }
+
+    private func writeRegisteredAAC(_ pcm: Data, sampleRate: Int, channels: Int, timestamp: Date, timestampMs: Int,
+                                    day: String, source: AudioSource, makeIntent: @escaping RecoveryBuilder) throws
+        -> (filePath: String, fileSize: Int64, recovery: RecoveryRecording?) {
+        let frames = Int64(pcm.count / 2)
+        guard source.isNativeCaptureTrack, sampleRate == 16_000, channels == 1, pcm.count.isMultiple(of: 2),
+              (1...RecoveryRecording.registeredAACMaximumFrames).contains(frames) else {
+            throw StorageError.fileWriteFailed(path: "audio batch", underlying: "Invalid native AAC recording format")
+        }
+        let id = UUID()
+        let path = "audio/\(day)/batch_\(timestampMs)_\(source.rawValue)_\(id.uuidString.lowercased())\(RegisteredAACPath.suffix)"
+        let store = RecoveryRecordingStore(root: storageRoot)
+        do {
+            let intent = try store.writeRegisteredAAC(id: id, relativePath: path, start: timestamp, frameCount: frames,
+                compact: compactContainerPadding, makeIntent: makeIntent, verifyZero: { pcm.allSatisfy { $0 == 0 } }) {
+                do {
+                    #if DEBUG
+                    if simulateUnsupportedAAC {
+                        throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioConverterErr_FormatNotSupported))
+                    }
+                    #endif
+                    return try RegisteredAACEncoder.encode(pcm)
+                } catch where Self.isUnsupportedAAC(error) {
+                    throw RecoveryRecordingStore.AACFormatRejection(original: error)
+                }
+            }
+            return (path, intent.bytes, intent)
+        } catch let failure as RecoveryRecordingStore.AACFormatRejection {
+            return try recoverUnsupportedAAC(failure.original, pcm: pcm, sampleRate: sampleRate, channels: channels,
+                source: source, timestampMs: timestampMs, day: day, makeIntent: makeIntent)
+        }
+    }
+
+    private static func isUnsupportedAAC(_ error: Error) -> Bool {
+        let native = error as NSError
+        return (native.domain == NSOSStatusErrorDomain || native.domain == "com.apple.coreaudio.avfaudio") &&
+            native.code == Int(kAudioConverterErr_FormatNotSupported)
+    }
+
     /// Only the missing AAC format has a lossless escape route. A failed
     /// filesystem write, failed authorisation or cancellation stays a failure.
     func recoverUnsupportedAAC(_ error: Error, pcm: Data, sampleRate: Int, channels: Int,
                                source: AudioSource, timestampMs: Int, day: String,
                                makeIntent: RecoveryBuilder? = nil) throws
         -> (filePath: String, fileSize: Int64, recovery: RecoveryRecording?) {
-        let native = error as NSError
-        guard native.domain == NSOSStatusErrorDomain || native.domain == "com.apple.coreaudio.avfaudio",
-              native.code == Int(kAudioConverterErr_FormatNotSupported),
-              source.isNativeCaptureTrack, sampleRate == 16_000, channels == 1 else { throw error }
+        guard Self.isUnsupportedAAC(error), source.isNativeCaptureTrack,
+              sampleRate == 16_000, channels == 1 else { throw error }
         let id = UUID()
         let name = "batch_\(timestampMs)_\(source.rawValue)_\(id.uuidString.lowercased())_recovery.wav"
         let relative = "audio/\(day)/\(name)"
@@ -390,7 +436,7 @@ public actor AudioSegmentWriter {
         let begun = try store.begin(relativePath: path, start: start, end: end, proof: proof, privacySampleMap: privacySampleMap)
         let media = store.media(begun.id)
         do {
-            try await convertPCMToM4A(pcmData: audio, outputURL: media, sampleRate: 16_000, channels: 1)
+            try convertPCMToM4A(pcmData: audio, outputURL: media, sampleRate: 16_000, channels: 1)
         } catch {
             let native = error as NSError
             guard native.domain == NSOSStatusErrorDomain || native.domain == "com.apple.coreaudio.avfaudio",

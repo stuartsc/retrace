@@ -911,12 +911,7 @@ struct AudioTranscriptButton: View {
 
         Log.info("[AudioTranscriptButton] Open requested timestamp=\(Log.timestamp(from: timestamp)) hasNearbyAudio=\(viewModel.hasNearbyAudio)", category: .ui)
 
-        // Wire up the timestamp provider so the window can auto-refresh as timeline moves
-        let vm = viewModel
-        TranscriptWindowController.shared.currentTimestampProvider = { [weak vm] in
-            vm?.currentTimestamp
-        }
-
+        TranscriptWindowController.shared.configureTimelineSelection(viewModel: viewModel)
         await TranscriptWindowController.shared.open(at: timestamp)
     }
 }

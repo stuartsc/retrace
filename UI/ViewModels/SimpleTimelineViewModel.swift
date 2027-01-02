@@ -315,6 +315,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
             let selectedIdentity = frames.indices.contains(currentIndex) ? frames[currentIndex].imageIdentity : nil
             if previousSelection != selectedIdentity {
+                selectedFrameReplacement.send(())
                 cancelForegroundFrameLoad(reason: "selected row replaced")
                 requestCurrentImage()
             }
@@ -334,6 +335,9 @@ public class SimpleTimelineViewModel: ObservableObject {
             }
         }
     }
+
+    private let selectedFrameReplacement = PassthroughSubject<Void, Never>()
+    var selectedFrameReplacements: AnyPublisher<Void, Never> { selectedFrameReplacement.eraseToAnyPublisher() }
 
     /// Current index in the frames array - THE SINGLE SOURCE OF TRUTH
     /// Everything else (currentFrame, currentVideoInfo, currentTimestamp) derives from this
@@ -1773,7 +1777,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     private var activeForegroundIdentity: TimelineImageIdentity?
     private var foregroundFrameReadTask: Task<Void, Never>?
     private var foregroundRequestGeneration: UInt64 = 0
-    private var foregroundImagesActive = true
+    @Published private(set) var foregroundImagesActive = true
     private var cacheExpansionTask: Task<Void, Never>?
     private var pendingCacheExpansionQueue: [CacheMoreFrameDescriptor] = []
     private var pendingCacheExpansionReadIndex = 0

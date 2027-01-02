@@ -620,7 +620,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
 
     public func release(_ permit: BackgroundProcessingPermit) async {
         guard active?.id == permit.id else { return }
-        if automaticReview?.admission == .shortPauseRecovery && reviewDeadlineReached {
+        if let review = automaticReview, review.admission == .shortPauseRecovery || review.recoveringQuietTurn,
+           reviewDeadlineReached {
             revokeActive(reason: .timeout)
         }
         // Explicit/manual probes and fresh OCR never consume the native quiet-
@@ -1164,19 +1165,31 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
                                     usedShortRest: shortRest, recoveringQuietTurn: recovering,
                                     shortPauseRecoveryDeadline: recoveryDeadline,
                                     recoveryStartedAt: recoveryStart, standalone: standalone)
-            reviewLog(.started)
             if let recoveryDeadline {
                 permit.cancellation.expire(at: recoveryDeadline, now: reviewSampleTime)
+            } else if recovering {
+                let awakeStart = activeSince
+                let awakeNow = monotonicNow
+                let continuousNow = reviewSampleTime
+                let continuousStart = continuousNow()
+                // Keep the awake budget and also fence native and SQLite work after sleep,
+                // before the resource monitor can take another sample.
+                permit.cancellation.expire(at: Self.quietCatchUpBudget) {
+                    max(awakeNow() - awakeStart, continuousNow() - continuousStart)
+                }
             }
+            reviewLog(.started)
         }
     }
 
     private var reviewDeadlineReached: Bool {
         guard let review = automaticReview else { return false }
         if let deadline = review.shortPauseRecoveryDeadline { return reviewSampleTime() >= deadline }
-        let budget = review.recoveringQuietTurn ? Self.quietCatchUpBudget : Self.reviewTurnBudget
-        guard monotonicNow() - review.startedAt >= budget else { return false }
-        return review.recoveringQuietTurn || review.admission == .shortPause ||
+        if review.recoveringQuietTurn, let cancellation = active?.cancellation {
+            return cancellation.isCancelled && cancellation.didExpire
+        }
+        guard monotonicNow() - review.startedAt >= Self.reviewTurnBudget else { return false }
+        return review.admission == .shortPause ||
             waiters.contains { $0.kind == .freshTranscription && !$0.cancellation.isCancelled }
     }
 

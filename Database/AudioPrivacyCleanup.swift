@@ -212,8 +212,25 @@ extension DatabaseManager {
 extension DatabaseManager {
     public func requireAudioPrivacyAccess(to manifest: AudioMediaManifest) throws {
         guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
+        try AudioPrivacySQL.requireAccessibleManifest(db, manifest: manifest)
+    }
+
+    public func requireAudioPrivacyAccess(from start: TimeInterval, to end: TimeInterval) throws {
+        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
         guard try AudioPrivacySQL.installed(db) else { return }
-        if let timing = manifest.privacySampleMap { try AudioPrivacySQL.requireAccessibleSamples(db, map: timing, frames: manifest.frameCount) }
+        guard start.isFinite, end.isFinite, end >= start else { throw AudioPrivacyIntervalError.unavailable }
+        let hits = try PipelineSQL.integers(db, """
+            SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval
+              WHERE state IN ('held','deleted_interval') AND start_ms<? AND end_ms>?)
+            """, [.real(max((end * 1_000).rounded(.up),(start * 1_000).rounded(.down) + 1)), .real((start * 1_000).rounded(.down))])
+        guard hits == [0] else { throw AudioPrivacyIntervalError.conflict }
+    }
+}
+
+extension AudioPrivacySQL {
+    static func requireAccessibleManifest(_ db: OpaquePointer, manifest: AudioMediaManifest) throws {
+        guard try installed(db) else { return }
+        if let timing = manifest.privacySampleMap { try requireAccessibleSamples(db, map: timing, frames: manifest.frameCount) }
         let active = try PipelineSQL.integers(db, """
             SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval i
             WHERE i.state IN ('held','deleted_interval') AND (i.media_ready=0 OR EXISTS(
@@ -235,17 +252,6 @@ extension DatabaseManager {
             let hits = try PipelineSQL.integers(db, "SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval i WHERE i.state IN ('held','deleted_interval') AND i.start_ms<? AND i.end_ms>? " + exempt + ")", parameters)
             guard hits == [0] else { throw AudioPrivacyIntervalError.conflict }
         }
-    }
-
-    public func requireAudioPrivacyAccess(from start: TimeInterval, to end: TimeInterval) throws {
-        guard let db = getConnection() else { throw AudioPrivacyIntervalError.unavailable }
-        guard try AudioPrivacySQL.installed(db) else { return }
-        guard start.isFinite, end.isFinite, end >= start else { throw AudioPrivacyIntervalError.unavailable }
-        let hits = try PipelineSQL.integers(db, """
-            SELECT EXISTS(SELECT 1 FROM retrace_audio_privacy_interval
-              WHERE state IN ('held','deleted_interval') AND start_ms<? AND end_ms>?)
-            """, [.real(max((end * 1_000).rounded(.up),(start * 1_000).rounded(.down) + 1)), .real((start * 1_000).rounded(.down))])
-        guard hits == [0] else { throw AudioPrivacyIntervalError.conflict }
     }
 }
 

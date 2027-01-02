@@ -242,8 +242,7 @@ extension DatabaseManager {
 extension DatabaseManager {
     private func recordRecoveryRetirementClaim(_ recording: RecoveryRecording, original: AudioMediaManifest,
                                                cuts: StagedBlankPrivacyCuts, works: [AudioPrivacyMediaWork], db: OpaquePointer) throws {
-        guard recording.isValid, !recording.sourceMappingIncomplete, original.hasRecoveryPCMOrigin,
-              recording.relativePath == original.relativePath, recording.sha256 == original.sha256 else {
+        guard recording.matchesStagedOriginal(original) else {
             throw AudioPrivacyIntervalError.conflict
         }
         let commitment = recording.commitment

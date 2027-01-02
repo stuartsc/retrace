@@ -87,8 +87,7 @@ extension ServiceContainer {
             try await checkpoint()
             let fence = try audioPrivacyOutput.permit()
             do {
-                guard let manifest = try await markers.audioManifest(relativePath: candidate.path, recordMetrics: false),
-                      manifest.hasRecoveryPCMOrigin else { continue }
+                guard let manifest = try await markers.audioManifest(relativePath: candidate.path, recordMetrics: false) else { continue }
                 try await checkpoint()
                 let original = candidate.hasSuccessorPredecessor
                     ? try await markers.audioManifest(relativePath: candidate.originalPath, recordMetrics: false) : nil
