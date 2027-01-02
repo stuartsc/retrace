@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- Use the pending queue’s read connection to check saved audio before and after reading its bytes. This avoids losing fresh words when a Timeline search reaches the busy recording connection. The writer still checks permission and recording identity before publishing.
 - Give missed low-energy recordings a paced turn in busy sessions and retain the exact queue position when new speech crosses the one-day mark. New speech keeps its turns and the oldest queue still advances.
 - Recheck both fast and acoustic ending permissions before comparing or displaying saved recordings. Turning one source off restores both original rows without moving a pinned passage or unfolding the other track.
 - The public speech check verifies the precise spelling and spacing supplied by the second recording when the first page uses a spoken amount. It continues to count every missing reference word, including in older reports.
