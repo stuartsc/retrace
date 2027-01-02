@@ -190,19 +190,106 @@ final class SavedFollowingConfidenceTests: XCTestCase {
         XCTAssertNil(support(weak, saved: saved))
     }
 
+    func testFollowingInsertionProjectsOnlyTheNewWordWhenASeparateCommaDrifts() throws {
+        let saved = "We were quite with the samples, which arrived overnight."
+        let repaired = "We were quite careful with the samples, which arrived overnight."
+        let unpunctuated = repaired.replacingOccurrences(of: "samples,", with: "samples")
+        let prompted = reading(unpunctuated, scores: [0: 0.88, 7: 0.40], baseScore: 0.99)
+        let independent = reading(repaired, scores: [9: 0.86], baseScore: 0.99, timingOffset: 0.02)
+        XCTAssertFalse(accepts(prompted, saved: saved))
+        let projected = try XCTUnwrap(prepared(prompted, saved: saved))
+        XCTAssertTrue(projected.preservesSavedComma)
+        XCTAssertEqual(projected.transcription.text, repaired)
+        XCTAssertEqual(projected.transcription.words.map(\.word), independent.words.map(\.word))
+        XCTAssertEqual(projected.transcription.words.map(\.start), prompted.words.map(\.start))
+        XCTAssertEqual(projected.transcription.words.map(\.end), prompted.words.map(\.end))
+        XCTAssertEqual(projected.transcription.words.map(\.confidence), prompted.words.map(\.confidence))
+        XCTAssertTrue(confirms(prompted, independent, saved: saved))
+        XCTAssertTrue(confirms(prompted, reading(unpunctuated, scores: [:], timingOffset: 0.02), saved: saved))
+        XCTAssertFalse(confirms(prompted, prompted, saved: saved))
+        XCTAssertFalse(confirms(prompted, reading(repaired, scores: [3: 0.89]), saved: saved))
+        XCTAssertFalse(confirms(prompted, reading(repaired, scores: [:], timingOffset: 0.20), saved: saved))
+        XCTAssertFalse(confirms(prompted, reading(repaired.replacingOccurrences(of: "careful", with: "generous"),
+            scores: [:]), saved: saved))
+        let withoutComma = saved.replacingOccurrences(of: "samples,", with: "samples")
+        XCTAssertEqual(prepared(independent, saved: withoutComma)?.transcription.text, unpunctuated)
+    }
+
+    func testHighConfidenceOpenerKeepsItsOwnCommaAndExistingChecks() throws {
+        let original = "the last delivery arrived just in time."
+        let restored = "However, the last delivery arrived just in time."
+        let result = try XCTUnwrap(prepared(reading(restored, scores: [:]), saved: original))
+        XCTAssertFalse(result.preservesSavedComma)
+        XCTAssertEqual(result.transcription.text, restored)
+        XCTAssertTrue(confirms(reading(restored, scores: [:]),
+                               reading(restored, scores: [:], timingOffset: 0.02), saved: original))
+    }
+
+    func testFollowingInsertionDoesNotProjectChangesToProtectedNearbyOrAdditionalFields() {
+        let saved = "We were quite with the samples, which arrived overnight."
+        let rejected = [
+            "We were quite careful with the Samples which arrived overnight.",
+            "We were quite careful with the samples; which arrived overnight.",
+            "We were quite careful with the samples , which arrived overnight.",
+            "We were quite careful with the samples which arrived overnight!",
+            "We were quite careful with the samples which arrived very late.",
+            "We were quite careful with the samples which arrived, overnight.",
+            "We were quite never with the samples which arrived overnight.",
+            "We were quite disapproved with the samples which arrived overnight.",
+            "We were quite delete with the samples which arrived overnight.",
+            "We were quite samples with the samples which arrived overnight.",
+            "We were quite careful with the other samples which arrived overnight."
+        ]
+        for text in rejected {
+            XCTAssertNil(prepared(reading(text, scores: [:]), saved: saved), text)
+        }
+
+        let close = "We started walking, into the gardens near the old gate."
+        XCTAssertNil(prepared(reading("We started walking slowly into the gardens near the old gate.",
+            scores: [:]), saved: close))
+        for field in ["Amelia", "12", "never", "approve", "eventually!"] {
+            let protected = "We were quite with \(field), which arrived yesterday."
+            let proposed = "We were quite careful with \(field) which arrived yesterday."
+            XCTAssertNil(prepared(reading(proposed, scores: [:]), saved: protected), field)
+        }
+    }
+
+    func testProjectedFollowingInsertionRequiresTwoStrongTimedReadings() {
+        let saved = "We were quite with the samples, which arrived overnight."
+        let repaired = "We were quite careful with the samples, which arrived overnight."
+        let unpunctuated = repaired.replacingOccurrences(of: "samples,", with: "samples")
+        let projected = reading(unpunctuated, scores: [:])
+        XCTAssertTrue(confirms(projected, reading(repaired, scores: [:]), saved: saved))
+        XCTAssertFalse(confirms(projected, reading(repaired, scores: [:], timingOffset: 0.20), saved: saved))
+        XCTAssertFalse(confirms(projected, reading(repaired, scores: [2: 0.89]), saved: saved))
+        for scores in [[3: 0.89], [7: 0.34], [7: Double.nan]] {
+            XCTAssertNil(prepared(reading(unpunctuated, scores: scores), saved: saved))
+        }
+        let partial = DetailedTranscriptionResult(text: projected.text, words: projected.words, language: "en",
+            wordTimingCoverage: .partial)
+        XCTAssertNil(prepared(partial, saved: saved))
+    }
+
     private func confirms(_ prompted: DetailedTranscriptionResult, _ independent: DetailedTranscriptionResult,
                           saved: String = SavedFollowingConfidenceTests.saved,
                           duration: Double = SavedFollowingConfidenceTests.duration) -> Bool {
-        guard let first = support(prompted, saved: saved, duration: duration),
-              let second = support(independent, saved: saved, duration: duration) else { return false }
-        return first.admitsIndependent(second, wordingMatches: prompted.text.utf8.elementsEqual(independent.text.utf8))
+        guard let first = prepared(prompted, saved: saved, duration: duration),
+              let second = prepared(independent, saved: saved, duration: duration) else { return false }
+        return first.support.admitsIndependent(second.support,
+            wordingMatches: first.transcription.text.utf8.elementsEqual(second.transcription.text.utf8))
     }
 
     private func support(_ reading: DetailedTranscriptionResult,
                          saved: String = SavedFollowingConfidenceTests.saved,
                          duration: Double = SavedFollowingConfidenceTests.duration)
         -> AudioContextualRefinementManager.SavedFollowingSupport? {
-        AudioContextualRefinementManager.savedFollowingSupport(reading, saved: saved, text: reading.text,
+        prepared(reading, saved: saved, duration: duration)?.support
+    }
+
+    private func prepared(_ reading: DetailedTranscriptionResult, saved: String,
+                          duration: Double = SavedFollowingConfidenceTests.duration)
+        -> AudioContextualRefinementManager.SavedFollowingReading? {
+        AudioContextualRefinementManager.savedFollowingReading(reading, saved: saved, text: reading.text,
             duration: duration)
     }
 

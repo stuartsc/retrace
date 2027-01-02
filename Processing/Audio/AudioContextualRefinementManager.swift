@@ -86,7 +86,7 @@ public actor AudioContextualRefinementManager {
             scores.append(probability)
             edge = word.end
         }
-        let proposed = text.split(whereSeparator: \.isWhitespace)
+        let proposed = reading.text.split(whereSeparator: \.isWhitespace)
         let heard = reading.words.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard proposed.map(String.init) == heard else { return nil }
         return .init(proposed: proposed, scores: scores,
@@ -145,13 +145,102 @@ public actor AudioContextualRefinementManager {
         }
     }
 
-    static func savedFollowingSupport(_ reading: DetailedTranscriptionResult, saved: String, text: String,
-                                      duration: TimeInterval) -> SavedFollowingSupport? {
+    struct SavedFollowingReading {
+        let transcription: DetailedTranscriptionResult
+        let support: SavedFollowingSupport
+        let preservesSavedComma: Bool
+    }
+
+    static func savedFollowingReading(_ reading: DetailedTranscriptionResult, saved: String, text: String,
+                                      duration: TimeInterval) -> SavedFollowingReading? {
         guard let validation = validateSavedFollowing(reading, text: text, duration: duration) else { return nil }
+        if let projected = projectFollowingComma(reading, saved: saved, validation: validation),
+           let fields = validateSavedFollowing(projected, text: projected.text, duration: duration),
+           let insertion = corroboratableFollowingInsertion(projected, saved: saved, text: projected.text,
+                                                              duration: duration, validation: fields) {
+            // Even if every confidence is high, the exact other reading must
+            // meet the joint timing and field-evidence checks.
+            return .init(transcription: projected, support: .init(standard: false, insertion: insertion),
+                         preservesSavedComma: true)
+        }
+        // A changed comma or other retained punctuation in a single-word
+        // insertion must never fall back to the general high-score rule.
+        guard !isFollowingInsertionWithChangedFields(saved: saved, proposed: validation.proposed) else { return nil }
         let standard = reliableSavedFollowing(saved: saved, text: text, validation: validation)
         let insertion = corroboratableFollowingInsertion(reading, saved: saved, text: text, duration: duration,
                                                          validation: validation)
-        return standard || insertion != nil ? .init(standard: standard, insertion: insertion) : nil
+        guard standard || insertion != nil else { return nil }
+        return .init(transcription: reading, support: .init(standard: standard, insertion: insertion),
+                     preservesSavedComma: false)
+    }
+
+    private static func isFollowingInsertionWithChangedFields(saved: String, proposed: [Substring]) -> Bool {
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        // A recogniser can split a comma into its own field. Count lexical
+        // units before comparing the retained bytes, including punctuation.
+        // Existing opener and sentence-end checks remain independent.
+        let before = original.map(followingWordKey).filter { !$0.isEmpty }
+        let heard = proposed.map(followingWordKey).filter { !$0.isEmpty }
+        let index = zip(before, heard).prefix { $0.0 == $0.1 }.count
+        guard index > 0, index < before.count, heard.count > before.count else { return false }
+        // A second unrelated edit must not make a rejected projection
+        // eligible again via the all-high-confidence fallback.
+        guard heard.count == before.count + 1,
+              zip(before.dropFirst(index), heard.dropFirst(index + 1)).allSatisfy({ $0.0 == $0.1 })
+        else {
+            let originalCommas = saved.lazy.filter { $0 == "," }.count
+            let heardCommas = proposed.reduce(0) { $0 + $1.lazy.filter { $0 == "," }.count }
+            return originalCommas != heardCommas
+        }
+        // This looser comparison only detects changes to reject. It never
+        // qualifies a word or punctuation for publication.
+        guard original.count + 1 == proposed.count else { return true }
+        return !original.indices.allSatisfy { i in
+            original[i].utf8.elementsEqual(proposed[i + (i < index ? 0 : 1)].utf8)
+        }
+    }
+
+    private static func projectFollowingComma(_ reading: DetailedTranscriptionResult, saved: String,
+                                              validation: FollowingFields) -> DetailedTranscriptionResult? {
+        func differsByComma(_ a: Substring, _ b: Substring) -> Bool {
+            (a.last == "," && a.dropLast().utf8.elementsEqual(b.utf8)) ||
+                (b.last == "," && b.dropLast().utf8.elementsEqual(a.utf8))
+        }
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        let proposed = validation.proposed
+        guard validation.exact, (6...255).contains(original.count), saved.utf8.count <= 4_096,
+              reading.text.utf8.count <= 4_096, proposed.count == original.count + 1 else { return nil }
+        let index = zip(original, proposed).prefix {
+            $0.0.utf8.elementsEqual($0.1.utf8) || differsByComma($0.0, $0.1)
+        }.count
+        guard index > 0, index < original.count,
+              TranscriptRevisionQuality.admitsPlainInsertion(proposed[index]),
+              TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(proposed[index], in: reading.text) else { return nil }
+        var commaIndex: Int?
+        var words = reading.words
+        for i in original.indices {
+            let heardIndex = i + (i < index ? 0 : 1)
+            let before = original[i]
+            let heard = proposed[heardIndex]
+            if before.utf8.elementsEqual(heard.utf8) { continue }
+            guard commaIndex == nil, i > 0, i < original.count - 1, abs(heardIndex - index) > 1,
+                  differsByComma(before, heard) else { return nil }
+            let (bare, context) = before.last == "," ? (heard, reading.text) : (before, saved)
+            guard TranscriptRevisionQuality.admitsPlainInsertion(bare),
+                  TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(bare, in: context) else { return nil }
+            commaIndex = heardIndex
+            let word = words[heardIndex]
+            words[heardIndex] = .init(word: String(before), start: word.start, end: word.end,
+                                     confidence: word.confidence)
+        }
+        guard commaIndex != nil else { return nil }
+
+        // Insert into the exact saved bytes; only the new word and its
+        // separating space are new. Projection leaves all word times intact.
+        let split = original[index].startIndex
+        let text = String(saved[..<split]) + String(proposed[index]) + " " + String(saved[split...])
+        return .init(text: text, words: words, language: reading.language, duration: reading.duration,
+                     wordTimingCoverage: reading.wordTimingCoverage, whisperArchitecture: reading.whisperArchitecture)
     }
 
     private static func corroboratableFollowingInsertion(_ reading: DetailedTranscriptionResult, saved: String,
@@ -763,16 +852,23 @@ public actor AudioContextualRefinementManager {
         } else {
             completion = nil
         }
-        let transcription = completion?.reading ?? decision.transcription
-
-        // 7. Segment into sentences
-        let sentences = SentenceSegmenter.segment(
-            words: transcription.words,
-            fullText: transcription.text,
-            fallbackDuration: decoded.duration,
-            wordTimingCoverage: transcription.wordTimingCoverage
-        )
-
+        func segment(_ reading: DetailedTranscriptionResult) -> [SentenceSegmenter.Sentence] {
+            SentenceSegmenter.segment(words: reading.words, fullText: reading.text, fallbackDuration: decoded.duration,
+                                      wordTimingCoverage: reading.wordTimingCoverage)
+        }
+        let decodedReading = completion?.reading ?? decision.transcription
+        let decodedSentences = segment(decodedReading)
+        let decodedText = decision.shouldStoreText ? decodedSentences.map(\.text).joined(separator: " ") : ""
+        let following: SavedFollowingReading?
+        if input != nil, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+           decision.audioVariant == .raw, decision.attempts == 1 {
+            following = Self.savedFollowingReading(decodedReading, saved: saved, text: decodedText,
+                                                   duration: decoded.duration)
+        } else {
+            following = nil
+        }
+        let transcription = following?.transcription ?? decodedReading
+        let sentences = following?.preservesSavedComma == true ? segment(transcription) : decodedSentences
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
@@ -803,30 +899,36 @@ public actor AudioContextualRefinementManager {
             return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
+        var writerContext = contextSnapshot
         if let input, let privacyFence, let authority = AudioTranscriptionQueries.automaticReviewAdmission {
-            guard decision.status == .transcribed, decision.qualityFlags.isEmpty,
-                  decision.audioVariant == .raw, decision.attempts == 1,
-                  let support = Self.savedFollowingSupport(transcription, saved: saved, text: candidate,
-                    duration: decoded.duration) else {
+            guard let following, let contextSnapshot,
+                  candidate.utf8.elementsEqual(following.transcription.text.utf8) else {
                 return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
             }
             if let confirmation {
-                guard confirmation.support.admitsIndependent(support,
-                    wordingMatches: contextSnapshot?.supportsWording(candidate) == true) else {
+                let matches: @Sendable (String) -> Bool = { [support = following.support] wording in
+                    confirmation.support.admitsIndependent(support,
+                        wordingMatches: contextSnapshot.supportsWording(wording))
+                }
+                guard matches(candidate),
+                      let confirmedContext = contextSnapshot.verifyingSavedFollowing(media: {
+                          contextSnapshot.admitsMedia()
+                      }, matches: matches) else {
                     return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
                 }
+                writerContext = confirmedContext
             } else {
-                guard !BackgroundProcessingContext.isCancelled, contextSnapshot?.admitsMedia() == true,
+                guard !BackgroundProcessingContext.isCancelled, contextSnapshot.admitsMedia(),
                       AudioRefinementMediaReader.accessIsCurrent(authority) else { return .deferred(phase: .context) }
                 confirmations.removeAll { !$0.current || $0.input == input }
                 if confirmations.count >= 8 { confirmations.removeFirst() }
                 let wording = HMAC<SHA256>.authenticationCode(for: Data(candidate.utf8), using: confirmationKey)
-                confirmations.append(.init(input: input, wording: wording, support: support,
+                confirmations.append(.init(input: input, wording: wording, support: following.support,
                     privacy: privacyFence, authority: authority))
                 return .deferred(phase: .context, reason: "confirm_without_hint")
             }
         }
-        guard contextSnapshot?.supportsWording(candidate) != false else {
+        guard writerContext?.supportsWording(candidate) != false else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
@@ -868,7 +970,7 @@ public actor AudioContextualRefinementManager {
                 guard !records.isEmpty else { return .skipped(reason: "empty_replacement_batch") }
                 inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
                     batchAudioPath: batchPath, with: records, expectedRecording: recording,
-                    expectedContext: contextSnapshot?.text, contextProof: contextSnapshot,
+                    expectedContext: writerContext?.text, contextProof: writerContext,
                     privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: mediaIsCurrent)
             }
             guard !inserted.isEmpty else {

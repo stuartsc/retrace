@@ -266,15 +266,34 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         }
     }
 
+    func testSavedFollowingRetainsOriginalCommaWhenTwoReadingsRecoverAnInteriorWord() async throws {
+        let draft = "We were quite with the samples, which included invoices."
+        let target = "We were quite careful with the samples, which included invoices."
+        let heard = "We were quite careful with the samples which included invoices."
+        try await checkSavedFollowingContext(reading: heard, independent: target,
+            draft: draft, expectedProjection: target)
+        try await checkSavedFollowingContext(reading: target, independent: heard,
+            draft: draft, expectedProjection: target)
+    }
+
+    func testSavedFollowingKeepsDraftWhenSecondReadingWithdrawsProjectedWord() async throws {
+        let draft = "We were quite with the samples, which included invoices."
+        let heard = "We were quite careful with the samples which included invoices."
+        try await checkSavedFollowingContext(reading: heard, independent: draft,
+            expectKept: true, draft: draft)
+    }
+
     private func checkSavedFollowingContext(reading: String = AutomaticReviewBacklogTests.regression,
                                             independent: String? = nil, invalidFirst: Bool = false,
                                             replaceFile: Bool = false,
                                             independentScores: [Int: Double] = [:], expectKept: Bool = false,
-                                            issue: FollowingContextIssue? = nil) async throws {
+                                            issue: FollowingContextIssue? = nil,
+                                            draft: String = AutomaticReviewBacklogTests.original,
+                                            expectedProjection: String? = nil) async throws {
         let initial = try await makeRecoveryReviewFixture(paired: false)
         let targetAge: TimeInterval = 36 * 3_600
         let target = try await saveReviewRecording(initial, target: nil,
-            start: initial.now.addingTimeInterval(-targetAge), issue: nil)
+            start: initial.now.addingTimeInterval(-targetAge), issue: nil, wording: draft)
         let registered = try await initial.markers.audioManifest(relativePath: target.relativePath)
         let targetManifest = try XCTUnwrap(registered)
         let input = try await initial.reader.automaticRecordingForRefinement(batchAudioPath: target.relativePath, inputPass: 1)
@@ -407,9 +426,9 @@ final class AutomaticReviewBacklogTests: XCTestCase {
             XCTAssertEqual(checked.map(\.prompt), Array(repeating: Optional(Self.neighbour), count: opportunities) + [nil])
             XCTAssertEqual(checked.map(\.pcm), Array(repeating: targetPCM, count: opportunities + 1))
             XCTAssertEqual(checked.map(\.automaticallyAdmitted), Array(repeating: true, count: opportunities + 1))
-            if independent == reading && !expectKept {
+            if (independent == reading || expectedProjection != nil) && !expectKept {
                 let revised = try await fixture.queries.searchTranscriptions(query: "invoices")
-                XCTAssertEqual(revised.map(\.text), [Self.expanded])
+                XCTAssertEqual(revised.map(\.text), [expectedProjection ?? Self.expanded])
                 XCTAssertEqual(revised.map(\.transcriptionPass), [3])
                 XCTAssertEqual(revised.map(\.audioPath), [target.relativePath])
                 XCTAssertEqual(try Data(contentsOf: target.fileURL), targetBytes)
@@ -498,7 +517,7 @@ final class AutomaticReviewBacklogTests: XCTestCase {
         let proof = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest, privacyFence: .init(),
             isCurrent: { SavedAACVersion(url) == version })
         if target == nil {
-            try await preserveReviewDraft(id: id, text: Self.original, queries: fixture.queries, media: proof)
+            try await preserveReviewDraft(id: id, text: wording, queries: fixture.queries, media: proof)
             return receipt
         }
         let pending = try await fixture.queries.getUntranscribedBatches()
