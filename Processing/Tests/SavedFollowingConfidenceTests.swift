@@ -360,11 +360,55 @@ final class SavedFollowingConfidenceTests: XCTestCase {
     func testHighConfidenceOpenerKeepsItsOwnCommaAndExistingChecks() throws {
         let original = "the last delivery arrived just in time."
         let restored = "However, the last delivery arrived just in time."
-        let result = try XCTUnwrap(prepared(reading(restored, scores: [:]), saved: original))
+        let first = reading(restored, scores: [:])
+        let result = try XCTUnwrap(prepared(first, saved: original))
         XCTAssertFalse(result.preservesSavedComma)
         XCTAssertEqual(result.transcription.text, restored)
-        XCTAssertTrue(confirms(reading(restored, scores: [:]),
+        XCTAssertEqual(result.transcription.words.map(\.start), first.words.map(\.start))
+        XCTAssertEqual(result.transcription.words.map(\.end), first.words.map(\.end))
+        XCTAssertTrue(confirms(first,
                                reading(restored, scores: [:], timingOffset: 0.02), saved: original))
+    }
+
+    func testHighConfidenceOpenerRequiresMatchingWordAndRightAnchorTiming() {
+        let original = "the last delivery arrived just in time."
+        let restored = "However, " + original
+        let first = reading(restored, scores: [:])
+        XCTAssertFalse(confirms(first, reading(restored, scores: [:], timingOffset: 0.20), saved: original))
+        XCTAssertFalse(confirms(first, reading("Still, " + original, scores: [:]), saved: original))
+
+        for index in 0...2 {
+            var words = first.words
+            let word = words[index]
+            words[index] = TranscriptionWord(word: word.word, start: word.end + 0.01, end: word.end + 0.04,
+                                             confidence: word.confidence)
+            let shifted = DetailedTranscriptionResult(text: first.text, words: words, language: "en",
+                                                       wordTimingCoverage: .complete)
+            XCTAssertFalse(confirms(first, shifted, saved: original), "shifted field \(index)")
+        }
+    }
+
+    func testHighConfidenceOpenerRequiresAnExactSuffixAndUniqueRightAnchors() {
+        let original = "the last delivery arrived just in time."
+        for changed in ["The last delivery arrived just in time.", "the last delivery arrived just in time!",
+                        "the last delivery arrived just  in time."] {
+            let candidate = reading("However, " + changed, scores: [:])
+            XCTAssertFalse(confirms(candidate, candidate, saved: original), changed)
+        }
+        let contraction = "we didn't expect the last delivery."
+        let changedApostrophe = reading("However, we didn’t expect the last delivery.", scores: [:])
+        XCTAssertFalse(confirms(changedApostrophe, changedApostrophe, saved: contraction))
+
+        let repeated = "the last delivery arrived with the last letter."
+        let ambiguous = reading("However, " + repeated, scores: [:])
+        XCTAssertFalse(confirms(ambiguous, ambiguous, saved: repeated, duration: 6))
+
+        for index in [0, 1, 2, 6] {
+            let weak = reading("However, " + original, scores: [index: 0.89])
+            XCTAssertFalse(confirms(weak, weak, saved: original), "weak field \(index)")
+        }
+        let paused = reading("However, " + original, scores: [:], pauseBefore: 1)
+        XCTAssertFalse(confirms(paused, paused, saved: original, duration: 6))
     }
 
     func testFollowingInsertionDoesNotProjectChangesToProtectedNearbyOrAdditionalFields() {

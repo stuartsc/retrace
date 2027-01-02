@@ -6,6 +6,9 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 2 January 2027
 
+- Keep both full readings and play buttons visible while comparing a new short ending with the previous recording. Show “Checking overlap” on that ending until the audio check finishes. Only verified shared speech is displayed once.
+- Restore a missing opening word only when the later readings also agree on where it and the next two words occurred. Keep the saved wording when those timings disagree.
+
 - Keep two readings of the same short clause together when Live revises the opening as more speech arrives. The earlier draft remains available with its recording. A separate check for repeated speech in a short final recording keeps both readings visible whenever the extra audio contains a nonzero sample.
 
 - Check the phrase as well as individual word times before restoring a missing letter at the end of a sentence. Require both full reviews to agree on every word and on where the repaired ending was spoken. Keep the original recording and its playback link.

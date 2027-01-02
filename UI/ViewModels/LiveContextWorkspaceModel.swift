@@ -250,7 +250,9 @@ final class LiveContextWorkspaceModel: ObservableObject {
     /// Retained history stays mounted while hidden, but is not evidence until
     /// the resumed owner has checked its exact sources again.
     @Published private(set) var presentationReady = false
-    @Published private(set) var followingLive = true
+    @Published private(set) var followingLive = true {
+        didSet { if !followingLive, initialEndingCheck != nil { initialEndingCheck = nil } }
+    }
     @Published private(set) var hasNewerContent = false
     @Published private(set) var latestTranscriptAt: Date?
     @Published private(set) var preparationStatus: AudioPreparationStatus?
@@ -1268,14 +1270,41 @@ final class LiveContextWorkspaceModel: ObservableObject {
         transcriptRevision &+= 1
     }
 
+    // A second ending can arrive before its audio comparison finishes. Only
+    // annotate that arrival. Never merge text, move a playback target or start
+    // a new comparison merely to suppress a duplicate.
+    @Published private var initialEndingCheck: UUID?
+
+    func comparingNewEnding(in rows: ConversationPassages) -> UUID? {
+        guard let id = initialEndingCheck, let check = overlapVerification,
+              id == check.id, !check.task.isCancelled, active, presentationReady, followingLive,
+              !overlapAwaitingHead, rows.count >= 2 else { return nil }
+        let later = rows[0], earlier = rows[1], match = check.candidate
+        guard !later.isLive, !earlier.isLive, later.speaker == nil, earlier.speaker == nil,
+              later.item?.recording?.id == match.laterRowID,
+              earlier.item?.recording?.id == match.earlierRowID,
+              visibleConversationPassages.contains(earlier.id),
+              match.matchesShortReading(later.text, earlier: false),
+              match.matchesShortReading(earlier.text, earlier: true) else { return nil }
+        return id
+    }
+
     private func projectConversation() {
+        let prior = conversationReading
         conversationReading = ConversationReading(feed: transcriptFeed, anchors: conversationAnchors,
-            previous: conversationReading, restoredPassageIDs: restoredPassageIDs,
+            previous: prior, restoredPassageIDs: restoredPassageIDs,
             overlapProofs: overlapResults.compactMap { $0.result.proof },
             preferredPassageID: followingLive ? nil : pinnedReadingID)
         restoredPassageIDs.removeAll(keepingCapacity: true)
         overlapResults.removeAll { !isCurrentOverlap($0.candidate) }
         scheduleOverlapVerification()
+        if followingLive, let check = overlapVerification, !check.task.isCancelled,
+           check.candidate.shortReading != nil, !prior.recordingPassageIDs.isEmpty,
+           prior.recordingPassageIDs[check.candidate.laterRowID] == nil,
+           let earlier = prior.recordingPassageIDs[check.candidate.earlierRowID],
+           visibleConversationPassages.contains(earlier) {
+            initialEndingCheck = check.id
+        }
     }
 
     /// The lazy Conversation rows are the source of demand. The retained
@@ -1293,6 +1322,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     }
 
     private func clearOverlapVerification() {
+        if initialEndingCheck != nil { initialEndingCheck = nil }
         overlapVerification?.task.cancel()
         cancelOverlapRetry()
         visibleConversationPassages.removeAll()
@@ -1322,7 +1352,10 @@ final class LiveContextWorkspaceModel: ObservableObject {
         guard let verifyConversationOverlap else { return }
         let visible = visibleOverlaps()
         if let operation = overlapVerification {
-            if !visible.contains(operation.candidate) { operation.task.cancel() }
+            if !visible.contains(operation.candidate) {
+                operation.task.cancel()
+                if initialEndingCheck == operation.id { initialEndingCheck = nil }
+            }
             return
         }
         let now = ContinuousClock.now
@@ -1388,6 +1421,7 @@ final class LiveContextWorkspaceModel: ObservableObject {
     private func finishOverlapVerification(id: UUID, candidate: ConversationOverlapCandidate, result: OverlapResult) {
         guard overlapVerification?.id == id else { return }
         overlapVerification = nil
+        if initialEndingCheck == id { initialEndingCheck = nil }
         defer { scheduleOverlapVerification() }
         guard !Task.isCancelled, visibleOverlaps().contains(candidate) else { return }
         overlapResults.removeAll { $0.candidate == candidate }
