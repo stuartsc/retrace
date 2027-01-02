@@ -53,6 +53,9 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
     public let requiresExactPreviewRange: Bool
     public let excerptGrant: ConversationExcerptGrant?
     public let excerptLink: ConversationExcerptLink?
+    /// The current lineage authenticated the unchanged final decoder
+    /// fragment against the retained original. Never restored from dates.
+    public let permitsSpellingRevisionEndingLink: Bool
     /// A saved sentence's millisecond bounds, expanded for timestamp rounding.
     /// They can rule out an overlap. They cannot prove identical input, replace
     /// a live draft or anchor an individual word after a restart.
@@ -69,7 +72,8 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
                  requiresExactPreviewRange: Bool = false,
                  excerptGrant: ConversationExcerptGrant? = nil, recognisedUTF8Lengths: [Int] = [],
                  savedSentenceEnvelope: Range<Int64>? = nil, sentencePosition: SentencePosition = .unknown,
-                 excerptLink: ConversationExcerptLink? = nil) {
+                 excerptLink: ConversationExcerptLink? = nil,
+                 permitsSpellingRevisionEndingLink: Bool = false) {
         guard source.isNativeCaptureTrack, identity.isValid, !samples.isEmpty,
               samples.lowerBound >= identity.startSample,
               samples.upperBound <= identity.startSample + identity.sampleCount else { return nil }
@@ -112,7 +116,9 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
         self.recognisedRanges = ranges
         self.requiresExactPreviewRange = requiresExactPreviewRange
         self.excerptGrant = excerptGrant
+        guard !permitsSpellingRevisionEndingLink || (excerptLink != nil && ranges.count > 1) else { return nil }
         self.excerptLink = excerptLink
+        self.permitsSpellingRevisionEndingLink = permitsSpellingRevisionEndingLink
         self.storeID = storeID
         self.source = source
         self.identity = identity

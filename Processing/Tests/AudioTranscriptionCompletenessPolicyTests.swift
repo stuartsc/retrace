@@ -667,6 +667,116 @@ final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
         XCTAssertNil(prompts[0])
     }
 
+    func testExcerptTimingKeepsAnUntimedDecisionAndTheSameSmallReadingSeparately() async throws {
+        let raw = Self.result("The parcel is ready for collection tomorrow.", architecture: .small)
+        let audio = Self.pcmSine(duration: 1, sampleRate: 16_000, amplitude: 0.04)
+        for profile: AudioTranscriptionProfile in [.liveFirstPass, .deferredFirstPassRepair] {
+            let isDeferred = profile == .deferredFirstPassRepair
+            let ordinary = ScriptedTranscriptionService(results: [raw], honorsWordLevel: true)
+            let measured = ScriptedTranscriptionService(results: [raw], honorsWordLevel: true)
+            try await ordinary.initialize()
+            try await measured.initialize()
+            let baseline = try await AudioTranscriptionRetryPipeline.transcribeBest(
+                audioData: audio, sampleRate: 16_000, channels: 1, transcriptionService: ordinary,
+                wordLevel: true, initialPrompt: nil, profile: profile, compareEnhancedSilence: isDeferred)
+            let (decision, reading) = try await AudioTranscriptionRetryPipeline.transcribeBestWithExcerptReading(
+                audioData: audio, sampleRate: 16_000, channels: 1, transcriptionService: measured,
+                wordLevel: true, initialPrompt: nil, profile: profile, compareEnhancedSilence: isDeferred,
+                collectExcerptWordTiming: true)
+
+            XCTAssertEqual(decision.status, .transcribed)
+            XCTAssertEqual(decision.status, baseline.status)
+            XCTAssertEqual(decision.audioVariant, baseline.audioVariant)
+            XCTAssertEqual(decision.languageHint, baseline.languageHint)
+            XCTAssertEqual(decision.qualityFlags, baseline.qualityFlags)
+            XCTAssertEqual(decision.attempts, baseline.attempts)
+            XCTAssertEqual(decision.transcription.text, baseline.transcription.text)
+            XCTAssertEqual(decision.transcription.language, baseline.transcription.language)
+            XCTAssertEqual(decision.transcription.duration, baseline.transcription.duration)
+            XCTAssertEqual(decision.transcription.whisperArchitecture, baseline.transcription.whisperArchitecture)
+            XCTAssertEqual(decision.transcription.wordTimingCoverage, .unavailable)
+            XCTAssertTrue(decision.transcription.words.isEmpty)
+            XCTAssertEqual(reading?.text, raw.text)
+            XCTAssertEqual(reading?.words.map(\.word), raw.words.map(\.word))
+            XCTAssertEqual(reading?.words.map(\.start), raw.words.map(\.start))
+            let ordinaryRequests = await ordinary.wordLevelsSeen()
+            let measuredRequests = await measured.wordLevelsSeen()
+            let hints = await measured.languageHintsSeen()
+            let prompts = await measured.initialPromptsSeen()
+            XCTAssertEqual(ordinaryRequests, [false])
+            XCTAssertEqual(measuredRequests, [true])
+            XCTAssertEqual(hints, ["en"])
+            XCTAssertEqual(prompts, [nil])
+        }
+    }
+
+    func testExcerptTimingIsLimitedToTheRawUnpromptedFirstAttempt() async throws {
+        let raw = Self.result("The parcel is ready for collection tomorrow.", architecture: .small)
+        let audio = Self.pcmSine(duration: 1, sampleRate: 16_000, amplitude: 0.04)
+        let cases: [(AudioTranscriptionProfile, String?, String, String?)] = [
+            (.dashboardFirstPass, nil, "auto", nil),
+            (.exhaustiveRepair, "earlier words", "auto", "earlier words"),
+            (.deferredFirstPassRepair, nil, "en", nil),
+            (.liveFirstPass, "earlier words", "en", nil)
+        ]
+        for (profile, prompt, hint, effectivePrompt) in cases {
+            let service = ScriptedTranscriptionService(results: [raw])
+            try await service.initialize()
+            let (decision, reading) = try await AudioTranscriptionRetryPipeline.transcribeBestWithExcerptReading(
+                audioData: audio, sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: prompt, profile: profile, collectExcerptWordTiming: true)
+            let requests = await service.wordLevelsSeen()
+            let hints = await service.languageHintsSeen()
+            let prompts = await service.initialPromptsSeen()
+            XCTAssertEqual(requests, [false], "\(profile)")
+            XCTAssertEqual(hints, [hint], "\(profile)")
+            XCTAssertEqual(prompts, [effectivePrompt], "\(profile)")
+            XCTAssertEqual(decision.transcription.words.map(\.word), raw.words.map(\.word))
+            XCTAssertNil(reading)
+        }
+    }
+
+    func testExcerptTimingDoesNotSupplyAnEnhancedOrNonSmallReading() async throws {
+        let raw = Self.result("The parcel is ready for collection tomorrow.", architecture: .small)
+        let other = Self.result(raw.text, architecture: .largeV3Turbo)
+        let junk = Self.result("[applause]", architecture: .small)
+        let audio = Self.pcmSine(duration: 1, sampleRate: 16_000, amplitude: 0.04)
+        for results in [[other], [junk, raw]] {
+            let service = ScriptedTranscriptionService(results: results, honorsWordLevel: true)
+            try await service.initialize()
+            let (decision, reading) = try await AudioTranscriptionRetryPipeline.transcribeBestWithExcerptReading(
+                audioData: audio, sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: nil, profile: .deferredFirstPassRepair,
+                compareEnhancedSilence: true, collectExcerptWordTiming: true)
+            let requests = await service.wordLevelsSeen()
+            let hints = await service.languageHintsSeen()
+            XCTAssertEqual(requests, results.count == 1 ? [true] : [true, false])
+            XCTAssertEqual(hints, Array(repeating: "en", count: results.count))
+            XCTAssertEqual(decision.transcription.text, raw.text)
+            XCTAssertEqual(decision.audioVariant, results.count == 1 ? .raw : .normalized)
+            XCTAssertTrue(decision.transcription.words.isEmpty)
+            XCTAssertNil(reading)
+        }
+    }
+
+    func testFailedExcerptTimingDoesNotRetryInference() async throws {
+        let service = ScriptedTranscriptionService(results: [], failure: .transcriptionFailed)
+        try await service.initialize()
+        do {
+            _ = try await AudioTranscriptionRetryPipeline.transcribeBestWithExcerptReading(
+                audioData: Self.pcmSine(duration: 1, sampleRate: 16_000, amplitude: 0.04),
+                sampleRate: 16_000, channels: 1, transcriptionService: service,
+                wordLevel: false, initialPrompt: nil, profile: .liveFirstPass, collectExcerptWordTiming: true)
+            XCTFail("Expected the original decoder failure")
+        } catch TranscriptionError.transcriptionFailed {}
+        let requests = await service.wordLevelsSeen()
+        let hints = await service.languageHintsSeen()
+        let prompts = await service.initialPromptsSeen()
+        XCTAssertEqual(requests, [true])
+        XCTAssertEqual(hints, ["en"])
+        XCTAssertEqual(prompts, [nil])
+    }
+
     func testExhaustiveRepairRetainsExplicitContextPrompt() async throws {
         let service = ScriptedTranscriptionService(
             results: [Self.result("repaired speech uses its explicit neighboring context")]
@@ -792,13 +902,14 @@ final class AudioTranscriptionCompletenessPolicyTests: XCTestCase {
         XCTAssertTrue(explicitGPUService.useGPU)
     }
 
-    private static func result(_ text: String) -> DetailedTranscriptionResult {
+    private static func result(_ text: String, architecture: WhisperModelArchitecture? = nil) -> DetailedTranscriptionResult {
         let parts = text.split(whereSeparator: \.isWhitespace).map(String.init)
         let words = parts.enumerated().map { index, word in
             let start = Double(index) * 0.1
             return TranscriptionWord(word: word, start: start, end: start + 0.08, confidence: 0.85)
         }
-        return DetailedTranscriptionResult(text: text, words: words, language: "en", duration: Double(parts.count) * 0.1)
+        return DetailedTranscriptionResult(text: text, words: words, language: "en",
+            duration: Double(parts.count) * 0.1, whisperArchitecture: architecture)
     }
 
     private static func pcmSine(duration: TimeInterval, sampleRate: Int, amplitude: Double) -> Data {
@@ -821,9 +932,14 @@ private actor ScriptedTranscriptionService: TranscriptionProtocol {
     private var callIndex = 0
     private var languageHints: [String] = []
     private var initialPrompts: [String?] = []
+    private var wordLevels: [Bool] = []
+    private let honorsWordLevel: Bool
+    private let failure: TranscriptionError?
 
-    init(results: [DetailedTranscriptionResult]) {
+    init(results: [DetailedTranscriptionResult], honorsWordLevel: Bool = false, failure: TranscriptionError? = nil) {
         self.results = results
+        self.honorsWordLevel = honorsWordLevel
+        self.failure = failure
     }
 
     func initialize() async throws {
@@ -868,9 +984,13 @@ private actor ScriptedTranscriptionService: TranscriptionProtocol {
         }
         languageHints.append(languageHint ?? "nil")
         initialPrompts.append(initialPrompt)
+        wordLevels.append(wordLevel)
+        if let failure { throw failure }
         let result = results[min(callIndex, results.count - 1)]
         callIndex += 1
-        return result
+        if wordLevel || !honorsWordLevel { return result }
+        return .init(text: result.text, words: [], language: result.language,
+                     duration: result.duration, whisperArchitecture: result.whisperArchitecture)
     }
 
     func languageHintsSeen() -> [String] {
@@ -879,5 +999,9 @@ private actor ScriptedTranscriptionService: TranscriptionProtocol {
 
     func initialPromptsSeen() -> [String?] {
         initialPrompts
+    }
+
+    func wordLevelsSeen() -> [Bool] {
+        wordLevels
     }
 }

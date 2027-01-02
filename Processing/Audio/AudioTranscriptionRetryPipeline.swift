@@ -41,6 +41,31 @@ public enum AudioTranscriptionRetryPipeline {
         retainedFaintBlank: Bool = false,
         compareEnhancedSilence: Bool = false
     ) async throws -> AudioTranscriptionDecision {
+        try await transcribeBestWithExcerptReading(
+            audioData: audioData, sampleRate: sampleRate, channels: channels,
+            transcriptionService: transcriptionService, wordLevel: wordLevel, initialPrompt: initialPrompt,
+            profile: profile, retainedFirstPass: retainedFirstPass,
+            retainedFirstPassRequiresRawInference: retainedFirstPassRequiresRawInference,
+            retainedFaintBlank: retainedFaintBlank, compareEnhancedSilence: compareEnhancedSilence
+        ).decision
+    }
+
+    /// The caller owns the exact excerpt and review admission. Collect timing in
+    /// the same inference, and keep it separate from ordinary first-pass processing.
+    static func transcribeBestWithExcerptReading(
+        audioData: Data,
+        sampleRate: Int,
+        channels: Int,
+        transcriptionService: any TranscriptionProtocol,
+        wordLevel: Bool,
+        initialPrompt: String?,
+        profile: AudioTranscriptionProfile,
+        retainedFirstPass: DetailedTranscriptionResult? = nil,
+        retainedFirstPassRequiresRawInference: Bool = false,
+        retainedFaintBlank: Bool = false,
+        compareEnhancedSilence: Bool = false,
+        collectExcerptWordTiming: Bool = false
+    ) async throws -> (decision: AudioTranscriptionDecision, reading: DetailedTranscriptionResult?) {
         try BackgroundProcessingContext.checkCancellation()
         let activity = AudioSpeechActivityPolicy.evaluate(
             audioData,
@@ -57,6 +82,7 @@ public enum AudioTranscriptionRetryPipeline {
                 audioVariant: .raw, languageHint: .english, qualityFlags: assessment.flags, attempts: 0)
         }
         var attempts = 0
+        var excerptReading: DetailedTranscriptionResult?
         let requiresRawComparison = retained != nil && retainedFirstPassRequiresRawInference && profile == .deferredFirstPassRepair
         // A retained blank carries a dedicated hint. A verified excerpt has
         // its own durable "raw attempted" state and keeps the Live words.
@@ -100,13 +126,23 @@ public enum AudioTranscriptionRetryPipeline {
             for languageHint in hints {
                 try BackgroundProcessingContext.checkCancellation()
                 attempts += 1
-                let transcription = try await transcriptionService.transcribeWithTimestamps(
+                let collectsTiming = collectExcerptWordTiming && retained == nil && attempts == 1 &&
+                    variant == .raw && languageHint == .english && initialPrompt == nil &&
+                    (profile == .liveFirstPass || (profile == .deferredFirstPassRepair && compareEnhancedSilence))
+                let result = try await transcriptionService.transcribeWithTimestamps(
                     candidateAudio,
-                    wordLevel: requestedWordLevel,
+                    wordLevel: requestedWordLevel || collectsTiming,
                     initialPrompt: effectiveInitialPrompt,
                     languageHint: languageHint.rawValue
                 )
                 try BackgroundProcessingContext.checkCancellation()
+                // Native untimed decoding supplies no words. Keep that same
+                // decision shape on this path so timing cannot alter ranking,
+                // sentence splitting, or the durable first-pass payload.
+                let transcription = collectsTiming
+                    ? DetailedTranscriptionResult(text: result.text, words: [], language: result.language,
+                        duration: result.duration, whisperArchitecture: result.whisperArchitecture)
+                    : result
                 var assessment = AudioTranscriptQualityPolicy.assess(
                     text: transcription.text,
                     language: transcription.language,
@@ -139,35 +175,38 @@ public enum AudioTranscriptionRetryPipeline {
 
                 if isBetter(decision, than: bestDecision) {
                     bestDecision = decision
+                    excerptReading = collectsTiming && result.whisperArchitecture == .small &&
+                        result.language == "en" && !result.words.isEmpty && assessment.status == .transcribed &&
+                        assessment.flags.isEmpty ? result : nil
                 }
                 if profile != .exhaustiveRepair, !compareEnhancedSilence,
                    activity.isProbablySilence,
                    assessment.status == .probableSilence,
                    bestDecision?.shouldStoreText != true {
-                    return selected(bestDecision ?? decision, attempts: attempts)
+                    return (selected(bestDecision ?? decision, attempts: attempts), excerptReading)
                 }
                 if profile != .exhaustiveRepair, isAcceptableLiveCandidate(decision) {
-                    return selected(bestDecision ?? decision, attempts: attempts)
+                    return (selected(bestDecision ?? decision, attempts: attempts), excerptReading)
                 }
                 if assessment.status == .transcribed,
                    !shouldContinueForCompleteness(activity: activity, decision: decision, profile: profile) {
-                    return selected(bestDecision ?? decision, attempts: attempts)
+                    return (selected(bestDecision ?? decision, attempts: attempts), excerptReading)
                 }
             }
         }
 
         if let bestDecision {
-            return selected(bestDecision, attempts: attempts)
+            return (selected(bestDecision, attempts: attempts), excerptReading)
         }
 
-        return AudioTranscriptionDecision(
+        return (AudioTranscriptionDecision(
             transcription: DetailedTranscriptionResult(text: "", words: [], language: nil, duration: nil),
             status: activity.isProbablySilence ? .probableSilence : .needsReview,
             audioVariant: .raw,
             languageHint: .auto,
             qualityFlags: activity.isProbablySilence ? ["empty_audio", "low_energy"] : ["empty_audio"],
             attempts: attempts
-        )
+        ), nil)
     }
 
     private struct AttemptPlan {

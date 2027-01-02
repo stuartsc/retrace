@@ -1389,9 +1389,11 @@ public actor AudioTranscriptionQueries {
         package let text: String
         fileprivate let original: Data
         fileprivate let media: UntranscribedBatch.VerifiedMedia
+        fileprivate let internalReplacement: Bool
         fileprivate let isCurrent: @Sendable () -> Bool
         package init(saved: String, corrected: String, media: UntranscribedBatch.VerifiedMedia,
-                     isCurrent: @escaping @Sendable () -> Bool) {
+                     internalReplacement: Bool = false, isCurrent: @escaping @Sendable () -> Bool) {
+            self.internalReplacement = internalReplacement
             self.text = corrected
             self.original = Data(saved.utf8)
             self.media = media
@@ -1423,7 +1425,8 @@ public actor AudioTranscriptionQueries {
                 return try lineage.commitSpellingRevision(proof, id: id, commit: commit)
             }) {
                 guard let rebound = lineage.prepareSpellingRevision(original: original, revised: row.text,
-                          storeID: try RecallSQL.nativeStore(db)), rebound.manifest == manifest else { return [] }
+                          storeID: try RecallSQL.nativeStore(db), internalReplacement: review.internalReplacement),
+                      rebound.manifest == manifest else { return [] }
                 // Copy the integer endpoints. A Date round trip can truncate a
                 // fractional millisecond and detach the replacement from its original.
                 let originalRow = try NativeAudioPrivacyRead.prepare(db, sql:
@@ -1592,6 +1595,7 @@ public actor AudioTranscriptionQueries {
     private static let unconfirmedWordingSQL = """
         instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.localConfirmedWording),') = 0
         AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(olderCaptionPromotionToken)') = 0
+        AND instr(',' || COALESCE(quality_flags, '') || ',', ',\(AudioPreparationMetadata.spellingRevisionToken),') = 0
         """
 
     private static func isLocalWordingText(_ text: String) -> Bool {
@@ -2564,7 +2568,9 @@ public actor AudioTranscriptionQueries {
                   original.transcriptStatus == "needs_review",
                   AudioPreparationMetadata.isReviewedWindowedExcerpt(original.qualityFlags),
                   original.source == row.source, original.startTime == row.startTime, original.endTime == row.endTime,
-                  ConversationAudioLineage.spellingInsertion(in: original.text, revised: row.text) != nil else { return false }
+                  (ConversationAudioLineage.spellingInsertion(in: original.text, revised: row.text) != nil ||
+                   ConversationAudioLineage.spellingReplacementWord(in: original.text, revised: row.text) != nil)
+            else { return false }
             let retained = try NativeAudioPrivacyRead.prepare(db, sql:
                 "SELECT 1 FROM audio_captures AS r WHERE r.id=? AND " + Self.retainedDraftSQL("r"))
             defer { sqlite3_finalize(retained) }

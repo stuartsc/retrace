@@ -60,8 +60,12 @@ enum PublicRecordingReviewRun {
                 return try await WindowedExcerptAudio.readRegistered(batch, storeID: storeID, queries: queries,
                     markers: markers, media: media)
             })
-        await manager.setStandaloneExcerptReviewAvailability { _ in
-            await inference.hasRecentUsableQualityResult() ? .ready : .warming
+        // One standalone authority covers the whole public run, as it does
+        // on the recorder unless ownership switches or review is disabled.
+        let authority = LocalReviewAuthority(.standalone)
+        defer { authority.retire() }
+        await manager.setStandaloneExcerptReviewAccess { _ in
+            (await inference.hasRecentUsableQualityResult() ? .ready : .warming, authority.admission)
         }
 
         let mediaReader = AudioRefinementMediaReader(agreement: output.readingAgreement,
@@ -100,7 +104,7 @@ enum PublicRecordingReviewRun {
             try await observe("processed")
             let review = try await finishReview(governor: governor, scheduler: scheduler, clock: clock, reader: reviewReader,
                 quality: quality, context: context, inference: inference, model: laterPasses,
-                end: end, fixtureLimit: pending.count)
+                authority: authority, end: end, fixtureLimit: pending.count)
             #if DEBUG
             try await laterPasses.validateEncoderParity()
             #endif
@@ -212,12 +216,8 @@ enum PublicRecordingReviewRun {
                                      clock: QuietGrantClock, reader: LiveAudioContextReader,
                                      quality: AudioRefinementManager, context: AudioContextualRefinementManager,
                                      inference: BackgroundTranscriptionService, model: MeasuredWhisper,
-                                     end: Date, fixtureLimit: Int) async throws -> ReviewCompletion {
+                                     authority: LocalReviewAuthority, end: Date, fixtureLimit: Int) async throws -> ReviewCompletion {
         var priority = AudioReviewPriority()
-        // Standalone ownership spans turns, including an independent
-        // confirmation of a proposed correction.
-        let authority = LocalReviewAuthority(.standalone)
-        defer { authority.retire() }
         var previous = await model.counts
         var unchanged = 0
         let deadline = ContinuousClock.now + .seconds(1_200)

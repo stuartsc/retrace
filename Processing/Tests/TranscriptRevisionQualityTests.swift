@@ -3,6 +3,77 @@ import Shared
 @testable import Processing
 
 final class TranscriptRevisionProtectionTests: XCTestCase {
+    func testLocalWordRepairUsesAnUnambiguousTimedInteriorAndPreservesTheActualDraft() throws {
+        let saved = "A late start. We saw the candle by the window. Bring it home."
+        let full = "Earlier words changed. We saw the castle by the window. Another ending."
+        let windows = Array(repeating: Int64(0)..<80_000, count: saved.split(separator: " ").count)
+        func reading(_ text: String, confidence: Double = 0.96, shifted: Bool = false,
+                     untimed: Bool = false, duplicate: Bool = false) -> DetailedTranscriptionResult {
+            var words = text.split(separator: " ").enumerated().map { index, word in
+                let base = Double(index) * 0.3 + (shifted ? 6 : 0)
+                return TranscriptionWord(word: String(word), start: base, end: base + 0.25, confidence: confidence)
+            }
+            if untimed { words.removeAll(where: { $0.word == "castle" }) }
+            if duplicate { words += words }
+            return .init(text: text, words: words, language: "en", duration: 15, whisperArchitecture: .small)
+        }
+        let changed = try XCTUnwrap(TranscriptRevisionQuality.interiorWord(saved: saved, windows: windows,
+                                                                           reading: reading(full)))
+        XCTAssertEqual(changed.corrected, "A late start. We saw the castle by the window. Bring it home.")
+        XCTAssertEqual(changed.index, 6)
+        // Complete agreement is local. An omitted timed tail outside the five anchors is harmless.
+        let missingEnd = DetailedTranscriptionResult(text: full, words: Array(reading(full).words.dropLast()),
+                                                    language: "en", duration: 15, whisperArchitecture: .small)
+        XCTAssertEqual(TranscriptRevisionQuality.interiorWord(saved: saved, windows: windows,
+                                                             reading: missingEnd)?.corrected, changed.corrected)
+        for invalid in [reading(full, confidence: 0.5), reading(full, shifted: true),
+                        reading(full, untimed: true), reading(full, duplicate: true),
+                        reading(full + " We saw the castle by the window."),
+                        reading(full.replacingOccurrences(of: "castle", with: "Castle")),
+                        reading(full.replacingOccurrences(of: "saw", with: "missed")),
+                        reading(full.replacingOccurrences(of: "castle", with: "candle")),
+                        reading(full.replacingOccurrences(of: "the castle", with: "the castle castle"))] {
+            XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: saved, windows: windows, reading: invalid))
+        }
+        // A neighbouring mention with an extra word can defeat the six-token
+        // match. Agreement on that second mention does not correct the first.
+        let two = reading("We saw the candle right by the window. We saw the castle by the window.")
+        XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: saved, windows: windows, reading: two))
+        let repeatedInDraft = saved.replacingOccurrences(of: "start", with: "candle")
+        XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: repeatedInDraft, windows: windows,
+                                                            reading: reading(full)))
+        let ambiguousTimed = DetailedTranscriptionResult(text: full, words: [
+            TranscriptionWord(word: "candle", start: 0, end: 0.05, confidence: 1)
+        ] + reading(full).words, language: "en", duration: 15, whisperArchitecture: .small)
+        XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: saved, windows: windows, reading: ambiguousTimed))
+
+        // An unchanged reference in a *matched flank* belongs to both readings.
+        let contrast = "We found a candle near the candle by the window."
+        let corrected = "We found a candle near the castle by the window."
+        XCTAssertEqual(TranscriptRevisionQuality.interiorWord(saved: contrast,
+            windows: Array(windows.prefix(10)), reading: reading(corrected))?.corrected, corrected)
+        // A different ending *across* a full stop cannot be another
+        // interior candidate. Never import the other sentence as a fix.
+        let trailing = "We saw the candle by the window. Below the far bridge. It was wet."
+        let alternative = "We saw the castle by the window. Below the far hillside. It was wet."
+        let spans = Array(repeating: Int64(0)..<80_000, count: trailing.split(separator: " ").count)
+        XCTAssertEqual(TranscriptRevisionQuality.interiorWord(saved: trailing, windows: spans,
+            reading: reading(alternative))?.corrected,
+            "We saw the castle by the window. Below the far bridge. It was wet.")
+        let twoChanges = "We saw the candle by the window. Behind the big bottle on the bench."
+        let bothCandidates = "We saw the castle by the window. Behind the big boggle on the bench."
+        XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: twoChanges,
+            windows: Array(repeating: Int64(0)..<80_000, count: twoChanges.split(separator: " ").count),
+            reading: reading(bothCandidates)))
+        var split = windows
+        split[5] = 0..<20_000
+        XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: saved, windows: split, reading: reading(full)))
+        let protected = "They will always approve this proposal first."
+        let changedAction = "They will always improve this proposal first."
+        XCTAssertNil(TranscriptRevisionQuality.interiorWord(saved: protected, windows: Array(windows.prefix(7)),
+                                                            reading: reading(changedAction)))
+    }
+
     func testRepeatedLineAtTheOppositeEdgeCannotClaimThisRecording() {
         let saved = "soft rain fell across the garden"
         let edges = NeighbouringSpeech(sampleRate: 16_000, sampleCount: 80_000,

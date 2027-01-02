@@ -181,7 +181,8 @@ enum ConversationRecordingOverlap {
         var result = Growth()
         for shorter in excerpts {
             let last = shorter.anchor.recognisedRanges.count - 1
-            guard last >= 0, !shorter.row.isSpellingRevision else { continue }
+            guard last >= 0,
+                  !shorter.row.isSpellingRevision || shorter.anchor.permitsSpellingRevisionEndingLink else { continue }
             let range = shorter.anchor.recognisedRanges[last]
             guard let matches = starts[Edge(shorter.anchor, at: range.lowerBound)], matches.count == 2,
                   let match = matches.first(where: { $0.samples.upperBound > range.upperBound }) else { continue }
@@ -196,6 +197,13 @@ enum ConversationRecordingOverlap {
                 longer.anchor.excerptLink?.extendsInputID == link.lastInputID &&
                     lastInputs[link.lastInputID]?.count == 1 && extensions[link.lastInputID]?.count == 1
             } == true
+            // A re-bound ending can only be superseded by its actual
+            // longer reading. Similar words or clock positions alone cannot do it.
+            if shorter.row.isSpellingRevision {
+                guard linkedInput, match.index == 0, last > 0,
+                      shorter.anchor.identity.startSample < longer.anchor.identity.startSample,
+                      shorter.anchor.recognisedText(at: last, in: shorter.row.text) != nil else { continue }
+            }
             if longer.row.isSpellingRevision {
                 // The rebind proves only the untouched opening. Use the same
                 // granted input pair and keep the revised ending on its row.

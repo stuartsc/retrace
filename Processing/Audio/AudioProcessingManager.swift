@@ -416,7 +416,12 @@ public actor AudioProcessingManager {
     private let blankStorageEnabledSince: @Sendable () -> Double
     private var audioWriter: AudioSegmentWriter?
     private var windowedQualityReader: WindowedExcerptQualityReader?
-    private var standaloneExcerptReviewAvailable: (@Sendable (AudioMediaManifest) async -> StandaloneExcerptReviewAvailability)?
+    package typealias ExcerptReviewAccess = (state: StandaloneExcerptReviewAvailability, authority: NativeMutationFence?)
+    private var standaloneExcerptReviewAccess: (@Sendable (AudioMediaManifest) async -> ExcerptReviewAccess)?
+    private lazy var standaloneExcerptSmallWordTimingEnabled: Bool = {
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        return defaults.object(forKey: "standaloneExcerptSmallWordTimingEnabled") as? Bool ?? true
+    }()
     private var isProcessing = false
     private let governor: (any BackgroundProcessingProtocol)?
     private var ingestionTask: Task<Void, Never>?
@@ -609,7 +614,13 @@ public actor AudioProcessingManager {
     public func setStandaloneExcerptReviewAvailability(
         _ available: @escaping @Sendable (AudioMediaManifest) async -> StandaloneExcerptReviewAvailability
     ) {
-        standaloneExcerptReviewAvailable = available
+        standaloneExcerptReviewAccess = { manifest in (await available(manifest), nil) }
+    }
+
+    package func setStandaloneExcerptReviewAccess(
+        _ access: @escaping @Sendable (AudioMediaManifest) async -> ExcerptReviewAccess
+    ) {
+        standaloneExcerptReviewAccess = access
     }
 
     @discardableResult
@@ -1853,10 +1864,10 @@ public actor AudioProcessingManager {
     private func resumeExcerptReview(_ batch: PersistedAudioBatch) async throws -> Bool {
         guard let pending = batch.pendingRecord, let excerpt = pending.windowedExcerpt, excerpt.rawAttempted,
               let media = batch.verifiedQualityMedia, let agreement = windowedQualityReader?.agreement,
-              let queries = transcriptionQueries, let standaloneExcerptReviewAvailable,
+              let queries = transcriptionQueries, let standaloneExcerptReviewAccess,
               let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text),
               let id = agreement.waitingID(media: media, start: pending.startTime, saved: excerpt.text, windows: windows),
-              await standaloneExcerptReviewAvailable(media.manifest) == .ready else { return false }
+              await standaloneExcerptReviewAccess(media.manifest).state == .ready else { return false }
         try BackgroundProcessingContext.checkCancellation()
         // The writer can be busy long enough to lose the comparison. Its
         // existing media fence runs inside the transaction and again before
@@ -1878,6 +1889,53 @@ public actor AudioProcessingManager {
         NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
         await noteFreshCommit()
         return true
+    }
+
+    private struct ExcerptTimingAdmission {
+        let agreement: ExcerptReadingAgreement
+        let media: UntranscribedBatch.VerifiedMedia
+        let privacy: NativeMutationFence
+        let authority: NativeMutationFence
+        let saved: String
+        let windows: [Range<Int64>]
+
+        func matches(agreement: ExcerptReadingAgreement, media: UntranscribedBatch.VerifiedMedia,
+                     saved: String, windows: [Range<Int64>], authority: NativeMutationFence?) -> Bool {
+            self.agreement === agreement && self.media.rowID == media.rowID && self.media.manifest == media.manifest &&
+                privacy === media.privacyFence && self.authority === authority && self.saved.utf8.elementsEqual(saved.utf8) &&
+                self.windows == windows
+        }
+    }
+
+    private func excerptTimingAdmission(_ batch: PersistedAudioBatch,
+        profile: AudioTranscriptionProfile, reader: (any PendingAudioQueueReading)?) async -> ExcerptTimingAdmission? {
+        guard !BackgroundProcessingContext.explicitRequest,
+              let permit = BackgroundProcessingContext.permit, activeAutomaticPermit?.id == permit.id,
+              let pending = batch.pendingRecord, pending.source.isNativeCaptureTrack,
+              pending.source == batch.batch.source, !pending.needsFirstPassRepair,
+              let excerpt = pending.windowedExcerpt,
+              profile == .liveFirstPass || (profile == .deferredFirstPassRepair && excerpt.rawAttempted),
+              let words = TranscriptDisplayText.spokenWords(excerpt.text),
+              AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: []),
+              let media = batch.verifiedQualityMedia, media.rowID == pending.id,
+              media.manifest.sampleRate == 16_000, let privacy = media.privacyFence, media.isCurrent(),
+              let agreement = windowedQualityReader?.agreement, let standaloneExcerptReviewAccess,
+              let queries = transcriptionQueries,
+              let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text),
+              (6...256).contains(windows.count),
+              standaloneExcerptSmallWordTimingEnabled,
+              let reader else { return nil }
+        let access = await standaloneExcerptReviewAccess(media.manifest)
+        guard access.state != .unavailable, let authority = access.authority, authority !== privacy,
+              AudioRefinementMediaReader.accessIsCurrent(authority), AudioRefinementMediaReader.accessIsCurrent(privacy),
+              (try? await reader.automaticPendingRawBatchMatches(pending, isRepair: excerpt.rawAttempted)) == true,
+              !BackgroundProcessingContext.isCancelled, activeAutomaticPermit?.id == permit.id,
+              windowedQualityReader?.agreement === agreement, media.isCurrent(),
+              queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text) == windows,
+              AudioRefinementMediaReader.accessIsCurrent(authority), AudioRefinementMediaReader.accessIsCurrent(privacy)
+        else { return nil }
+        return ExcerptTimingAdmission(agreement: agreement, media: media, privacy: privacy, authority: authority,
+                                     saved: excerpt.text, windows: windows)
     }
 
     /// Process a single persisted batch of accumulated audio (~30s)
@@ -1987,7 +2045,9 @@ public actor AudioProcessingManager {
         do {
             // Step 1: Always attempt transcription. Silence/junk detection is metadata,
             // never a pre-transcription gate, because missed speech is worse than junk.
-            let decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
+            let timingAdmission = await excerptTimingAdmission(
+                persistedBatch, profile: profile, reader: preflightReader)
+            let (decision, excerptReading) = try await AudioTranscriptionRetryPipeline.transcribeBestWithExcerptReading(
                 audioData: batch.audioData,
                 sampleRate: batch.sampleRate,
                 channels: batch.channels,
@@ -1998,7 +2058,8 @@ public actor AudioProcessingManager {
                 retainedFirstPass: persistedBatch.pendingRecord?.retainedFirstPass,
                 retainedFirstPassRequiresRawInference: nativeFirstPassNeedsCPU,
                 retainedFaintBlank: retainedFaintBlank,
-                compareEnhancedSilence: persistedBatch.pendingRecord?.windowedExcerpt?.rawAttempted == true
+                compareEnhancedSilence: persistedBatch.pendingRecord?.windowedExcerpt?.rawAttempted == true,
+                collectExcerptWordTiming: timingAdmission != nil
             )
             try BackgroundProcessingContext.checkCancellation()
             // Charge this opportunity only after the model actually answers.
@@ -2065,8 +2126,9 @@ public actor AudioProcessingManager {
                    profile == .liveFirstPass || (profile == .deferredFirstPassRepair && excerpt.rawAttempted),
                    let words = TranscriptDisplayText.spokenWords(excerpt.text),
                    AudioTranscriptQualityPolicy.canReviewRetainedWords(words, flags: []),
-                   let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAvailable {
-                    let state = await standaloneExcerptReviewAvailable(media.manifest)
+                   let media = persistedBatch.verifiedQualityMedia, let standaloneExcerptReviewAccess {
+                    let access = await standaloneExcerptReviewAccess(media.manifest)
+                    let state = access.state
                     // Deferred repair starts with the very same unprompted English
                     // samples and exits on a clean result, before enhancement.
                     // A linked opening, missing words or protected terms need an
@@ -2088,9 +2150,14 @@ public actor AudioProcessingManager {
                     }
                     if state != .unavailable, let agreement = windowedQualityReader?.agreement,
                        let windows = queries.excerptWindows(rowID: pending.id, manifest: media.manifest, saved: excerpt.text) {
+                        let authority = timingAdmission.flatMap { admission in
+                            admission.matches(agreement: agreement, media: media, saved: excerpt.text,
+                                              windows: windows, authority: access.authority) ? admission.authority : nil
+                        }
                         agreement.remember(media: media, start: pending.startTime, saved: excerpt.text,
                                            windows: windows, reading: transcription,
-                                           waiting: !direct && !excerpt.rawAttempted && state == .warming)
+                                           waiting: !direct && !excerpt.rawAttempted && state == .warming,
+                                           interiorReading: excerptReading, reviewAuthority: authority)
                     }
                     if direct {
                         NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)

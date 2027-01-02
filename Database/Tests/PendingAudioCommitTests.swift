@@ -352,6 +352,213 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures WHERE transcription_pass=3"), [0])
     }
 
+    func testInternalSpellingReplacementPreservesOriginalAccessAndAuthenticatedRanges() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true,
+            fragments: ["The café kept its", "speeker wording", "intact until morning."],
+            successorOpening: "Intact until morning, please.")
+        let raw = fixture.original
+        let originalAnchor = try XCTUnwrap(fixture.lineage.anchors(for: [raw], storeID: fixture.store)[raw.id])
+        let corrected = "The café kept its speaker wording intact until morning."
+        let fence = NativeMutationFence()
+        let ordinary = try await queries.saveSpellingReview(fixture.proof(fence, corrected: corrected),
+            expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertTrue(ordinary.isEmpty)
+
+        let inserted = try await queries.saveSpellingReview(
+            fixture.proof(fence, corrected: corrected, internalReplacement: true),
+            expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        let id = try XCTUnwrap(inserted.first)
+        XCTAssertEqual(inserted.count, 1)
+        let row = try await queries.getContextEntry(id: id)
+        let revised = try XCTUnwrap(row)
+        XCTAssertEqual(revised.text, corrected)
+        XCTAssertTrue(revised.isSpellingRevision)
+        XCTAssertEqual(revised.startTime, raw.startTime)
+        XCTAssertEqual(revised.endTime, raw.endTime)
+        XCTAssertEqual(revised.audioPath, raw.audioPath)
+        let retained = try await queries.getRetainedFirstPassEntry(id: raw.id)
+        XCTAssertEqual(retained, raw)
+        let anchor = try XCTUnwrap(fixture.lineage.anchors(for: [revised], storeID: fixture.store)[id])
+        XCTAssertEqual(anchor.identity, originalAnchor.identity)
+        XCTAssertEqual(anchor.samples, originalAnchor.samples)
+        XCTAssertEqual(anchor.recognisedRanges, fixture.windows)
+        XCTAssertEqual(anchor.recognisedUTF8Lengths, originalAnchor.recognisedUTF8Lengths)
+        XCTAssertEqual(anchor.excerptGrant, originalAnchor.excerptGrant)
+        XCTAssertEqual(anchor.excerptLink, originalAnchor.excerptLink)
+        let reboundLink = try XCTUnwrap(anchor.excerptLink)
+        XCTAssertTrue(anchor.permitsSpellingRevisionEndingLink)
+        XCTAssertEqual(anchor.recognisedText(at: 0, in: revised.text), "The café kept its")
+        XCTAssertEqual(anchor.recognisedText(at: 1, in: revised.text), "speaker wording")
+        XCTAssertEqual(anchor.recognisedText(at: 2, in: revised.text), "intact until morning.")
+
+        // The next recording is registered only after the correction commits.
+        let successor = try fixture.registerSuccessor()
+        let anchors = fixture.lineage.anchors(for: [revised, successor], storeID: fixture.store)
+        let successorAnchor = try XCTUnwrap(anchors[successor.id])
+        XCTAssertEqual(successorAnchor.excerptLink?.extendsInputID, reboundLink.lastInputID)
+        XCTAssertEqual(successorAnchor.excerptGrant, anchor.excerptGrant)
+        XCTAssertEqual(successorAnchor.recognisedRanges.first?.lowerBound, anchor.recognisedRanges.last?.lowerBound)
+        XCTAssertGreaterThan(try XCTUnwrap(successorAnchor.recognisedRanges.first?.upperBound),
+            try XCTUnwrap(anchor.recognisedRanges.last?.upperBound))
+        XCTAssertEqual(anchors[id], anchor)
+
+        let reopenedLineage = ConversationAudioLineage()
+        let reopened = AudioTranscriptionQueries(db: connection, conversationLineage: reopenedLineage)
+        let matches = try await reopened.matchesRetainedSpellingRevision(revised)
+        XCTAssertTrue(matches)
+        XCTAssertTrue(reopenedLineage.anchors(for: [revised, successor], storeID: fixture.store).isEmpty)
+        let restored = try XCTUnwrap(reopenedLineage.missingRecordingRequests(for: [revised]).first?
+            .restoredAnchor(storeID: fixture.store, identity: originalAnchor.identity))
+        XCTAssertFalse(restored.requiresExactPreviewRange)
+        XCTAssertTrue(restored.recognisedRanges.isEmpty)
+        XCTAssertNil(restored.excerptGrant)
+        XCTAssertFalse(restored.permitsSpellingRevisionEndingLink)
+
+        try await queries.updateTranscriptionText(id: id, text: "The café kept its spacker wording intact until morning.")
+        let afterTextUpdate = try await queries.getContextEntry(id: id)
+        XCTAssertEqual(afterTextUpdate, revised)
+        try await queries.updateBatchOutcome(id: id, text: "Generic mutation", transcriptStatus: "transcribed",
+            detectedLanguage: "en", audioVariant: "raw", qualityFlags: nil)
+        let afterOutcomeUpdate = try await queries.getContextEntry(id: id)
+        XCTAssertEqual(afterOutcomeUpdate, revised)
+    }
+
+    func testInternalSpellingReplacementRetainsTheOpeningForALatePredecessor() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true, registerPredecessor: false,
+            fragments: ["The café kept its", "speeker wording", "intact until morning."])
+        let originalAnchor = try XCTUnwrap(
+            fixture.lineage.anchors(for: [fixture.original], storeID: fixture.store)[fixture.original.id])
+        let originallyReservedInput = try XCTUnwrap(originalAnchor.excerptLink?.extendsInputID)
+        let fence = NativeMutationFence()
+        let inserted = try await queries.saveSpellingReview(
+            fixture.proof(fence, corrected: "The café kept its speaker wording intact until morning.", internalReplacement: true),
+            expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        let id = try XCTUnwrap(inserted.first)
+        let saved = try await queries.getContextEntry(id: id)
+        let revised = try XCTUnwrap(saved)
+        let beforePredecessor = try XCTUnwrap(fixture.lineage.anchors(for: [revised], storeID: fixture.store)[id])
+        XCTAssertEqual(beforePredecessor.excerptLink?.extendsInputID, originallyReservedInput)
+
+        let predecessor = try fixture.admitPredecessor()
+        let anchors = fixture.lineage.anchors(for: [predecessor, revised], storeID: fixture.store)
+        let preceding = try XCTUnwrap(anchors[predecessor.id])
+        let rebound = try XCTUnwrap(anchors[id])
+        XCTAssertEqual(rebound, beforePredecessor)
+        XCTAssertEqual(preceding.excerptLink?.lastInputID, rebound.excerptLink?.extendsInputID)
+        XCTAssertEqual(preceding.excerptGrant, rebound.excerptGrant)
+        XCTAssertEqual(preceding.identity.continuityID, rebound.identity.continuityID)
+        let shorter = try XCTUnwrap(preceding.recognisedRanges.last)
+        let longer = try XCTUnwrap(rebound.recognisedRanges.first)
+        XCTAssertEqual(shorter.lowerBound, longer.lowerBound)
+        XCTAssertLessThan(shorter.upperBound, longer.upperBound)
+        XCTAssertEqual(rebound.recognisedText(at: 0, in: revised.text), "The café kept its")
+    }
+
+    func testInternalSpellingReplacementRejectsOtherEditsAndStaleLineage() async throws {
+        let fixture = try await makeSpellingRevisionFixture(
+            fragments: ["The café kept its speeker", "speeker wording intact."])
+        let fence = NativeMutationFence()
+        let rejected = [
+            "The café kept its speaker speaker wording intact.", // Two changed words and fragments.
+            "The café kept its speeker spatter wording intact.", // Three adjacent bytes.
+            "The café kept its speeker spaekar wording intact.", // Two non-adjacent bytes.
+            "The café kept its speeker squeker wording intact.", // Changes the first two letters.
+            "The café kept its speeker speekar wording intact.", // Changes the last two letters.
+            "The café kept its speeker speAker wording intact.", // Uppercase.
+            "The café kept its speeker spe4ker wording intact.", // Digit.
+            "The café kept its speeker spe ker wording intact.", // Word boundary.
+            "The café kept its speeker speékér wording intact.", // Non-ASCII.
+            "The café kept its speeker speeaker wording intact.", // An insertion belongs to the old proof.
+            "The café kept its speeker speker wording intact.",  // Deletion.
+            "The café kept its speeker speeker wordeng intact!", // A second change away from the word.
+            fixture.original.text                                // Identical.
+        ]
+        for corrected in rejected {
+            let inserted = try await queries.saveSpellingReview(
+                fixture.proof(fence, corrected: corrected, internalReplacement: true),
+                expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTAssertTrue(inserted.isEmpty, corrected)
+        }
+
+        let corrected = "The café kept its speeker spooker wording intact."
+        let plainReplacement = try await queries.saveSpellingReview(fixture.proof(fence, corrected: corrected),
+            expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertTrue(plainReplacement.isEmpty)
+        var forged = fixture.revised
+        forged.text = corrected
+        let generic = try await queries.replacePass2RecordsForBatch(batchAudioPath: fixture.batch.audioPath, with: [forged],
+            expectedRecording: fixture.recording, expectedContext: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertTrue(generic.isEmpty)
+
+        try await queries.updateTranscriptionText(id: fixture.original.id,
+            text: "The café kept its speeker speeker wording aloud.")
+        let selected = try await queries.recordingForRefinement(batchAudioPath: fixture.batch.audioPath, inputPass: 1)
+        let changed = try XCTUnwrap(selected)
+        let stale = try await queries.saveSpellingReview(fixture.proof(fence, saved: changed.inputText,
+            corrected: "The café kept its speeker spooker wording aloud.", internalReplacement: true),
+            expected: changed, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertTrue(stale.isEmpty)
+        XCTAssertEqual(try PipelineSQL.integers(connection, "SELECT COUNT(*) FROM audio_captures WHERE transcription_pass=3"), [0])
+    }
+
+    func testInternalSpellingReplacementAcceptsTwoAdjacentLetters() async throws {
+        let fixture = try await makeSpellingRevisionFixture(
+            fragments: ["The café kept its", "speeker wording intact."])
+        let fence = NativeMutationFence()
+        let inserted = try await queries.saveSpellingReview(
+            fixture.proof(fence, corrected: "The café kept its spooker wording intact.", internalReplacement: true),
+            expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+        XCTAssertEqual(inserted.count, 1)
+    }
+
+    func testInternalSpellingReplacementCannotChangeAnActiveIncomingLink() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true,
+            fragments: ["The café kept its speeker", "orignal wording intact."])
+        let fence = NativeMutationFence()
+        do {
+            _ = try await queries.saveSpellingReview(fixture.proof(fence,
+                corrected: "The café kept its speaker orignal wording intact.", internalReplacement: true),
+                expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTFail("An equal-length edit cannot supply the original opening")
+        } catch ConversationAudioLineage.SpellingDisposition.linkedOpening {}
+        let retained = try await queries.getContextEntry(id: fixture.original.id)
+        XCTAssertEqual(retained, fixture.original)
+    }
+
+    func testInternalSpellingReplacementCannotChangeAnActiveOutgoingLink() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true, outgoing: .draft,
+            fragments: ["The café kept its", "speeker wording intact."], successorOpening: "Speeker wording intact, please.")
+        let fence = NativeMutationFence()
+        do {
+            _ = try await queries.saveSpellingReview(fixture.proof(fence,
+                corrected: "The café kept its speaker wording intact.", internalReplacement: true),
+                expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTFail("An equal-length edit cannot supply the original ending")
+        } catch ConversationAudioLineage.SpellingDisposition.linkedTail {}
+        let retained = try await queries.getContextEntry(id: fixture.original.id)
+        XCTAssertEqual(retained, fixture.original)
+    }
+
+    func testInternalSpellingReplacementProtectsUnresolvedInputReservations() async throws {
+        let fixture = try await makeSpellingRevisionFixture(linked: true, registerPredecessor: false,
+            fragments: ["The café kept its speeker", "speeker wording intact."])
+        let fence = NativeMutationFence()
+        do {
+            _ = try await queries.saveSpellingReview(fixture.proof(fence,
+                corrected: "The café kept its speaker speeker wording intact.", internalReplacement: true),
+                expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTFail("A missing predecessor cannot unreserve the opening")
+        } catch ConversationAudioLineage.SpellingDisposition.linkedOpening {}
+        do {
+            _ = try await queries.saveSpellingReview(fixture.proof(fence,
+                corrected: "The café kept its speeker speaker wording intact.", internalReplacement: true),
+                expected: fixture.recording, context: fixture.context, privacyFence: fence, mediaIsCurrent: { true })
+            XCTFail("A later recording may still own the extended ending")
+        } catch ConversationAudioLineage.SpellingDisposition.linkedTail {}
+        let retained = try await queries.getContextEntry(id: fixture.original.id)
+        XCTAssertEqual(retained, fixture.original)
+    }
+
     private struct SpellingRevisionFixture {
         let lineage: ConversationAudioLineage
         let store: UUID
@@ -362,18 +569,24 @@ final class PendingAudioCommitTests: XCTestCase {
         let context: String
         let windows: [Range<Int64>]
         let manifest: AudioMediaManifest
+        let admitPredecessor: () throws -> AudioTranscription
+        let registerSuccessor: () throws -> AudioTranscription
 
         func proof(_ fence: NativeMutationFence, saved: String? = nil, corrected: String? = nil,
-                   valid: @escaping @Sendable () -> Bool = { true }) -> AudioTranscriptionQueries.SpellingReview {
+                   internalReplacement: Bool = false, valid: @escaping @Sendable () -> Bool = { true }) -> AudioTranscriptionQueries.SpellingReview {
             .init(saved: saved ?? original.text, corrected: corrected ?? revised.text,
                   media: .init(rowID: original.id, manifest: manifest, privacyFence: fence, isCurrent: { true }),
-                  isCurrent: valid)
+                  internalReplacement: internalReplacement, isCurrent: valid)
         }
     }
 
     private enum LinkedSuccessor: Equatable { case draft, correctedOpening, correctedEnding }
 
-    private func makeSpellingRevisionFixture(linked: Bool = false, outgoing: LinkedSuccessor? = nil) async throws -> SpellingRevisionFixture {
+    private func makeSpellingRevisionFixture(
+        linked: Bool = false, outgoing: LinkedSuccessor? = nil, registerPredecessor: Bool = true,
+        fragments: [String] = ["The café kept its", "orignal wording intact."],
+        successorOpening: String = "Orignal wording intact, please."
+    ) async throws -> SpellingRevisionFixture {
         let lineage = ConversationAudioLineage()
         queries = AudioTranscriptionQueries(db: connection, conversationLineage: lineage)
         let start = Date(timeIntervalSince1970: 1_800_000_000)
@@ -418,41 +631,53 @@ final class PendingAudioCommitTests: XCTestCase {
             lineage.savedExcerpt(excerpt, manifest: peer)
             return excerpt
         }
-        if linked {
-            _ = try linkPeer(id: 8_101, start: 77, fragments: [(180_077..<210_077, "The café kept")], link: previousLink)
+        func peerRow(_ excerpt: WindowedRecordingExcerpt, startTime: Date) -> AudioTranscription {
+            AudioTranscription(id: excerpt.recording.rawBatchID, sessionID: nil, text: excerpt.text,
+                startTime: startTime, endTime: startTime + 15, source: batch.source, confidence: nil, createdAt: startTime,
+                audioPath: excerpt.recording.relativePath, batchAudioPath: nil, transcriptStatus: "needs_review",
+                audioVariant: "raw", qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt, transcriptionPass: 1)
         }
-        let fragments = ["The café kept its", "orignal wording intact."]
-        let windows: [Range<Int64>] = linked ? [180_077..<240_077, 260_077..<280_077] : [4_077..<24_077, 40_077..<60_077]
+        func admitPredecessor() throws -> AudioTranscription {
+            let preceding = try linkPeer(id: 8_101, start: 77,
+                fragments: [(180_077..<210_077, "The café kept")], link: previousLink)
+            return peerRow(preceding, startTime: start - 10)
+        }
+        if linked && registerPredecessor {
+            _ = try admitPredecessor()
+        }
+        var windows: [Range<Int64>] = linked ? [180_077..<240_077, 260_077..<280_077] : [4_077..<24_077, 40_077..<60_077]
+        if fragments.count == 3 {
+            windows.insert(linked ? 244_077..<250_077 : 28_077..<35_077, at: 1)
+        }
         let excerpt = try XCTUnwrap(WindowedRecordingExcerpt(storeID: store, recording: native,
             text: fragments.joined(separator: " "), expiresAt: Date() + 120, lane: lane, output: nil,
             sourceWindows: windows, sourceUTF8Lengths: fragments.map { $0.utf8.count }, excerptLink: linked ? link : nil))
         let published = try await queries.publishWindowedExcerpt(excerpt, for: batch, registeredMedia: manifest,
             mediaIsCurrent: { true })
         XCTAssertTrue(published)
-        if let outgoing {
-            let successorLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: link.lastInputID)
+        let successorLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: link.lastInputID)
+        func registerSuccessor() throws -> AudioTranscription {
             let successor = try linkPeer(id: 8_102, start: 240_077,
-                fragments: [(260_077..<310_077, "Orignal wording intact, please."), (350_077..<380_077, "Keep the orignal note.")],
+                fragments: [(260_077..<310_077, successorOpening), (350_077..<380_077, "Keep the orignal note.")],
                 link: successorLink)
+            return peerRow(successor, startTime: start + 5)
+        }
+        if let outgoing {
+            let old = try registerSuccessor()
             if outgoing != .draft {
                 let fixOpening = outgoing == .correctedOpening
                 let corrected = fixOpening ? "Original wording intact, please. Keep the orignal note."
                     : "Orignal wording intact, please. Keep the original note."
-                func peerRow(_ id: Int64, text: String, revised: Bool) -> AudioTranscription {
-                    .init(id: id, sessionID: nil, text: text, startTime: start + 5, endTime: start + 20,
-                        source: batch.source, confidence: nil, createdAt: start + 5, audioPath: successor.recording.relativePath,
-                        batchAudioPath: revised ? successor.recording.relativePath : nil,
-                        transcriptStatus: "needs_review", audioVariant: "raw",
-                        qualityFlags: revised ? AudioPreparationMetadata.spellingRevision : AudioPreparationMetadata.reviewedWindowedExcerpt,
-                        transcriptionPass: revised ? 3 : 1)
-                }
                 // Stage the already-committed successor in the in-memory cache.
-                let old = peerRow(successor.recording.rawBatchID, text: successor.text, revised: false)
-                let revised = peerRow(8_103, text: corrected, revised: true)
+                let revised = AudioTranscription(id: 8_103, sessionID: nil, text: corrected, startTime: old.startTime,
+                    endTime: old.endTime, source: old.source, confidence: nil, createdAt: old.createdAt,
+                    audioPath: old.audioPath, batchAudioPath: old.audioPath, transcriptStatus: "needs_review",
+                    audioVariant: "raw", qualityFlags: AudioPreparationMetadata.spellingRevision, transcriptionPass: 3)
                 let proof = try XCTUnwrap(lineage.prepareSpellingRevision(original: old, revised: revised.text, storeID: store))
                 XCTAssertTrue(try lineage.commitSpellingRevision(proof, id: revised.id, commit: { true }))
                 let anchor = try XCTUnwrap(lineage.anchors(for: [revised], storeID: store)[revised.id])
                 XCTAssertEqual(anchor.excerptLink, fixOpening ? nil : successorLink)
+                XCTAssertFalse(anchor.permitsSpellingRevisionEndingLink)
             }
         }
         try await queries.updateBatchOutcome(id: batch.id, text: excerpt.text, transcriptStatus: "needs_review",
@@ -469,7 +694,8 @@ final class PendingAudioCommitTests: XCTestCase {
             "The café kept its original wording intact.", raw.startTime, raw.endTime, batch.source, nil, [],
             path, 3, path, "needs_review", nil, "raw", AudioPreparationMetadata.spellingRevision)
         return .init(lineage: lineage, store: store, original: raw, batch: batch, recording: recording,
-                     revised: revision, context: context, windows: windows, manifest: manifest)
+                     revised: revision, context: context, windows: windows, manifest: manifest,
+                     admitPredecessor: admitPredecessor, registerSuccessor: registerSuccessor)
     }
 
     func testLateLiveWordsCanJoinOnlyTheirOwnBlankFaintRepair() async throws {

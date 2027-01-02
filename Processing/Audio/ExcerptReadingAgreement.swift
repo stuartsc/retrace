@@ -12,6 +12,32 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         let draft: HashedAuthenticationCode<SHA256>
     }
 
+    // One in-memory receipt for the exact occurrence. The two raw readings
+    // must independently locate it. A contextual reading alone never suffices.
+    fileprivate struct InteriorPosition: Sendable {
+        let signature: HashedAuthenticationCode<SHA256>
+        let span: Range<Double>
+
+        func agrees(with other: Self) -> Bool {
+            guard signature == other.signature else { return false }
+            let a = span, b = other.span
+            let shared = min(a.upperBound, b.upperBound) - max(a.lowerBound, b.lowerBound)
+            let longest = max(a.upperBound - a.lowerBound, b.upperBound - b.lowerBound)
+            let midpointDelta = abs((a.lowerBound + a.upperBound) - (b.lowerBound + b.upperBound)) / 2
+            return midpointDelta <= 0.18 && shared >= 0.5 * longest
+        }
+    }
+
+    private func position(_ word: TranscriptRevisionQuality.InteriorWord, saved: String) -> InteriorPosition {
+        let identity = "internal-word-v1 " + String(word.index) + " " + word.replacement
+        return InteriorPosition(signature: signature(saved: saved, words: identity), span: word.span)
+    }
+
+    private struct InteriorReceipt {
+        let position: InteriorPosition
+        let reviewAuthority: NativeMutationFence
+    }
+
     private struct Evidence {
         let id = UUID()
         let expires: ContinuousClock.Instant
@@ -21,6 +47,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         let fingerprint: HashedAuthenticationCode<SHA256>?
         let spelling: HashedAuthenticationCode<SHA256>?
         let finalSentence: HashedAuthenticationCode<SHA256>?
+        var interior: InteriorReceipt? = nil
         var waiting: Waiting?
         var timing: PartialTiming?
     }
@@ -35,6 +62,7 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         fileprivate let words: [Range<Double>?]
         fileprivate let scores: [Double?]
         fileprivate let spellingOnly: Bool
+        fileprivate var qualityPosition: InteriorPosition? = nil
         fileprivate var finalSentenceOnly = false
         fileprivate var completeReading: HashedAuthenticationCode<SHA256>? = nil
     }
@@ -80,7 +108,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
 
     /// Only called after committing the exact retained row, before notifying readers.
     func remember(media: UntranscribedBatch.VerifiedMedia, start: Date, saved: String,
-                  windows: [Range<Int64>], reading: DetailedTranscriptionResult, waiting: Bool = false) {
+                  windows: [Range<Int64>], reading: DetailedTranscriptionResult, waiting: Bool = false,
+                  interiorReading: DetailedTranscriptionResult? = nil, reviewAuthority: NativeMutationFence? = nil) {
         let source = media.manifest.source
         guard source.isNativeCaptureTrack, reading.whisperArchitecture == .small, reading.language == "en",
               (6...256).contains(windows.count), media.manifest.sampleRate == 16_000,
@@ -95,23 +124,32 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         // Separate scope. This never authorises a whole-reading revision.
         let finalSentence = TranscriptRevisionQuality.finalSentence(saved: saved, windows: windows, full: reading.text)
             .map { signature(saved: saved, words: $0.agreement.joined(separator: " ")) }
-        guard ordinary != nil || (!waiting && (spelling != nil || finalSentence != nil)) else { return }
         let handoff = waiting ? Waiting(draft: HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)) : nil
         let time = now()
-        try? fence.withAdmission {
-            lock.withLock {
-                recent = recent.filter { $0.value.expires > time }
-                // Keep row identity unique across tracks while budgeting each native track independently.
-                recent[media.rowID] = nil
-                let track = recent.lazy.filter { $0.value.media.manifest.source == source }
-                if track.count >= 128, let oldest = track.min(by: { $0.value.expires < $1.value.expires }) {
-                    recent[oldest.key] = nil
+        func publish(_ interior: InteriorReceipt?) throws {
+            guard ordinary != nil || (!waiting && (spelling != nil || finalSentence != nil || interior != nil)) else { return }
+            try fence.withAdmission {
+                lock.withLock {
+                    recent = recent.filter { $0.value.expires > time }
+                    // Keep row identity unique while budgeting each track independently.
+                    recent[media.rowID] = nil
+                    let track = recent.lazy.filter { $0.value.media.manifest.source == source }
+                    if track.count >= 128, let oldest = track.min(by: { $0.value.expires < $1.value.expires }) {
+                        recent[oldest.key] = nil
+                    }
+                    recent[media.rowID] = Evidence(expires: time.advanced(by: .seconds(900)), start: start,
+                        media: media, windows: windows, fingerprint: ordinary, spelling: spelling,
+                        finalSentence: finalSentence, interior: interior, waiting: handoff)
                 }
-                recent[media.rowID] = Evidence(expires: time.advanced(by: .seconds(900)), start: start,
-                                              media: media, windows: windows, fingerprint: ordinary,
-                                              spelling: spelling, finalSentence: finalSentence, waiting: handoff)
             }
         }
+        if let reviewAuthority, reviewAuthority !== fence, let interiorReading,
+           interiorReading.whisperArchitecture == .small, interiorReading.text.utf8.elementsEqual(reading.text.utf8),
+           let first = TranscriptRevisionQuality.interiorWord(saved: saved, windows: windows, reading: interiorReading) {
+            let receipt = InteriorReceipt(position: position(first, saved: saved), reviewAuthority: reviewAuthority)
+            if (try? reviewAuthority.withJoinedAdmission { try publish(receipt) }) != nil { return }
+        }
+        try? publish(nil)
     }
 
     /// When the independent reader was warming, only skip a redundant raw
@@ -146,8 +184,17 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
               !BackgroundProcessingContext.isCancelled,
               let prior = lock.withLock({ recent[rowID] }), prior.waiting == nil,
               prior.expires > now(), prior.start == start, prior.media.privacyFence === privacyFence,
-              prior.media.manifest == manifest, prior.media.isCurrent() else { return nil }
+              prior.media.manifest == manifest, prior.media.isCurrent(),
+              AudioRefinementMediaReader.accessIsCurrent(privacyFence) else { return nil }
         return prior
+    }
+
+    private func interiorReviewAuthority(_ prior: Evidence) -> NativeMutationFence? {
+        guard let authority = prior.interior?.reviewAuthority,
+              AudioTranscriptionQueries.automaticReviewAdmission === authority,
+              !AudioTranscriptionQueries.automaticRecoveryOnly, !BackgroundProcessingContext.explicitRequest,
+              AudioRefinementMediaReader.accessIsCurrent(authority) else { return nil }
+        return authority
     }
 
     private func sameReading(rowID: Int64, start: Date, saved: String, manifest: AudioMediaManifest,
@@ -373,6 +420,14 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
         guard let prior = currentEvidence(rowID: rowID, start: start, manifest: manifest,
                                           privacyFence: privacyFence, reading: reading),
               windows == prior.windows else { return nil }
+        if prior.timing == nil, let first = prior.interior?.position, interiorReviewAuthority(prior) != nil,
+           let edit = TranscriptRevisionQuality.interiorWord(saved: saved, windows: prior.windows, reading: reading) {
+            let quality = position(edit, saved: saved)
+            if first.agrees(with: quality) {
+                return PartialTiming(evidenceID: prior.id, rowID: rowID, words: [], scores: [],
+                                     spellingOnly: true, qualityPosition: quality)
+            }
+        }
         if let expected = prior.spelling, expected == fingerprint(saved: saved, full: reading.text, spelling: true),
            let timing = spellingPositions(reading, prior: prior, rowID: rowID) { return timing }
         guard prior.timing == nil, let sentence = matchedSentence(saved: saved, reading: reading, prior: prior) else { return nil }
@@ -388,6 +443,18 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
               let prior = currentEvidence(rowID: rowID, start: start, manifest: manifest,
                                           privacyFence: privacyFence, reading: reading),
               let timing = prior.timing, timing.spellingOnly else { return nil }
+        if let quality = timing.qualityPosition {
+            guard let first = prior.interior?.position, interiorReviewAuthority(prior) != nil,
+                  let edit = TranscriptRevisionQuality.interiorWord(saved: saved, windows: prior.windows, reading: reading),
+                  !prompt.lowercased().split(whereSeparator: { !$0.isLetter }).contains(where: { $0 == edit.replacement })
+            else { return nil }
+            let last = position(edit, saved: saved)
+            guard first.agrees(with: last), quality.agrees(with: last) else { return nil }
+            let current = revalidation(prior, timing, saved, queries)
+            guard current() else { return nil }
+            return Spelling(saved: saved, corrected: edit.corrected, media: prior.media,
+                            internalReplacement: true, isCurrent: current)
+        }
         let next: PartialTiming
         let change: (index: Int, corrected: String)
         let replacement: String
@@ -430,21 +497,27 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
     func didRetain(_ timing: PartialTiming) {
         guard !BackgroundProcessingContext.isCancelled else { return }
         let time = now()
-        lock.withLock {
-            guard let prior = recent[timing.rowID], prior.id == timing.evidenceID,
-                  prior.waiting == nil, prior.expires > time else { return }
-            if timing.finalSentenceOnly {
-                // A committed, independently timed comparison starts one bounded
-                // context check. Retire both whole-reading keys and the original
-                // ID. Neither a retry nor stale work can renew this proof again.
-                guard prior.timing == nil, let sentence = prior.finalSentence else { return }
-                recent[timing.rowID] = Evidence(expires: time.advanced(by: .seconds(900)), start: prior.start,
-                    media: prior.media, windows: prior.windows, fingerprint: nil, spelling: nil,
-                    finalSentence: sentence, timing: timing)
-            } else {
-                recent[timing.rowID]?.timing = timing
+        func publish() {
+            lock.withLock {
+                guard let prior = recent[timing.rowID], prior.id == timing.evidenceID,
+                      prior.waiting == nil, prior.expires > time else { return }
+                if timing.finalSentenceOnly {
+                    // A committed, independently timed comparison starts one bounded
+                    // context check. Neither a retry nor stale work can renew it.
+                    guard prior.timing == nil, let sentence = prior.finalSentence else { return }
+                    recent[timing.rowID] = Evidence(expires: time.advanced(by: .seconds(900)), start: prior.start,
+                        media: prior.media, windows: prior.windows, fingerprint: nil, spelling: nil,
+                        finalSentence: sentence, timing: timing)
+                } else {
+                    recent[timing.rowID]?.timing = timing
+                }
             }
         }
+        guard timing.qualityPosition != nil else { publish(); return }
+        guard let prior = lock.withLock({ recent[timing.rowID] }), prior.id == timing.evidenceID,
+              let privacy = prior.media.privacyFence, let authority = interiorReviewAuthority(prior),
+              prior.media.isCurrent() else { return }
+        try? authority.withJoinedAdmission { try privacy.withAdmission { publish() } }
     }
 
     /// Return a commit-time check, not permission to copy any words out of
@@ -502,6 +575,8 @@ public final class ExcerptReadingAgreement: @unchecked Sendable {
                               _ queries: AudioTranscriptionQueries) -> @Sendable () -> Bool {
         { [self] in
             guard !BackgroundProcessingContext.isCancelled, prior.expires > now(), prior.media.isCurrent(),
+                  AudioRefinementMediaReader.accessIsCurrent(prior.media.privacyFence),
+                  timing.qualityPosition == nil || interiorReviewAuthority(prior) != nil,
                   prior.windows == queries.excerptWindows(rowID: timing.rowID, manifest: prior.media.manifest, saved: saved)
             else { return false }
             return lock.withLock { recent[timing.rowID]?.timing?.id == timing.id }

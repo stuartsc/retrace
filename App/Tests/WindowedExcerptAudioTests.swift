@@ -490,11 +490,12 @@ final class WindowedExcerptAudioTests: XCTestCase {
         let pcm = try ExactAudioDecoder.decodeRecording(bytes, expectedFrames: later.frameCount)
         let response: QualityFixtureModel.Response = timing == nil ? .untimed : .timed
         let model = QualityFixtureModel(text: candidate, response: response, architecture: .small, timing: timing,
-                                        expectedWordLevel: route == .manual) {}
+                                        expectedWordLevel: true) {}
         let backfill: AudioBackfillManager?
         switch route {
         case .automatic:
-            await runFirstPass(in: store, model: model, availability: reading == .untimedSuffix ? .unavailable : .ready)
+            await runFirstPass(in: store, model: model, availability: reading == .untimedSuffix ? .unavailable : .ready,
+                               authority: LocalReviewAuthority(.standalone).admission)
             backfill = nil
         case .manual:
             let owner = AudioBackfillManager(transcriptionService: model, transcriptionQueries: store.queries,
@@ -1063,6 +1064,192 @@ final class WindowedExcerptAudioTests: XCTestCase {
         for availability in [StandaloneExcerptReviewAvailability.warming, .unavailable] {
             try await rejectedFirstPass(text: text, availability: availability, expectedStatus: "needs_review",
                                         architecture: .small)
+        }
+    }
+
+    func testInteriorRepairRequiresThreeIndependentTimedReadingsOfTheSameCurrentFragment() async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = try await Store(root)
+        addTeardownBlock { try await store.close() }
+        let original = "A late start. We saw the candle by the window. Bring it home."
+        let fragments: [(Range<Int64>, String)] = [
+            (0..<12_800, "A late start."),
+            (12_800..<57_600, "We saw the candle by the window."),
+            (57_600..<76_800, "Bring it home.")
+        ]
+        let item = try await store.write(source: .microphone, draft: original, liveFragments: fragments, frameCount: 80_000)
+        let path = item.receipt.relativePath, id = item.receipt.rawBatchID
+        let registered = try await store.markers.audioManifest(relativePath: path)
+        let manifest = try XCTUnwrap(registered)
+        let windows = try XCTUnwrap(store.queries.excerptWindows(rowID: id, manifest: manifest, saved: original))
+        let privacy = NativeMutationFence()
+        let media = UntranscribedBatch.VerifiedMedia(rowID: id, manifest: manifest, privacyFence: privacy, isCurrent: { true })
+        let gate = CompanionAdmissionGate()
+        try gate.establishLocalReview(.standalone, reservation: gate.replace(allowed: false))
+        let firstAuthority = try XCTUnwrap(gate.reviewAuthority).admission
+        let start = item.receipt.startTimestamp
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let cache = ExcerptReadingAgreement(now: { clock.withLock { $0 } })
+        func read(_ architecture: WhisperModelArchitecture, startDelta: Double = 0,
+                  word: String = "castle", timed: Bool = true, confidence: Double = 0.98) -> DetailedTranscriptionResult {
+            let full = "Earlier words changed. We saw the \(word) by the window. Another ending."
+            let positions = full.split(separator: " ").enumerated().map { offset, token in
+                let a = Double(offset) * 0.3 + startDelta
+                return TranscriptionWord(word: String(token), start: a, end: a + 0.26, confidence: confidence)
+            }
+            return .init(text: full, words: timed ? positions : [], language: "en", duration: 5,
+                         whisperArchitecture: architecture)
+        }
+        func remember(_ result: DetailedTranscriptionResult, grant: NativeMutationFence? = nil) {
+            cache.clear()
+            cache.remember(media: media, start: start, saved: original, windows: windows, reading: result,
+                           interiorReading: result, reviewAuthority: grant ?? firstAuthority)
+        }
+        func second(_ result: DetailedTranscriptionResult, grant: NativeMutationFence? = nil)
+            -> ExcerptReadingAgreement.PartialTiming? {
+            AudioTranscriptionQueries.$automaticReviewAdmission.withValue(grant ?? firstAuthority) {
+                cache.spellingTiming(rowID: id, start: start, saved: original, manifest: manifest,
+                    privacyFence: privacy, reading: result, windows: windows)
+            }
+        }
+        func retain(_ receipt: ExcerptReadingAgreement.PartialTiming, grant: NativeMutationFence? = nil) {
+            AudioTranscriptionQueries.$automaticReviewAdmission.withValue(grant ?? firstAuthority) {
+                cache.didRetain(receipt)
+            }
+        }
+        func final(_ result: DetailedTranscriptionResult, prompt: String = "Earlier notes",
+                   grant: NativeMutationFence? = nil) -> String? {
+            AudioTranscriptionQueries.$automaticReviewAdmission.withValue(grant ?? firstAuthority) {
+                cache.spelling(rowID: id, start: start, saved: original, manifest: manifest,
+                    privacyFence: privacy, reading: result, prompt: prompt, queries: store.queries)?.text
+            }
+        }
+        let first = read(.small), quality = read(.largeV3Turbo)
+        for invalid in [quality, read(.small, timed: false), read(.small, startDelta: 0.22),
+                        read(.small, word: "candle"), read(.small, confidence: 0.4)] {
+            remember(invalid)
+            XCTAssertNil(second(quality))
+        }
+        remember(first)
+        XCTAssertNil(second(first))
+        XCTAssertNil(second(read(.largeV3Turbo, startDelta: 0.22)))
+        let proof = try XCTUnwrap(second(quality))
+        XCTAssertNil(final(quality))
+        retain(proof, grant: NativeMutationFence())
+        XCTAssertNil(final(quality))
+        retain(proof)
+        XCTAssertNil(final(first))
+        XCTAssertNil(final(quality, prompt: "Castle"))
+        XCTAssertNil(final(read(.largeV3Turbo, confidence: 0.4)))
+        XCTAssertNil(final(read(.largeV3Turbo, startDelta: 0.22)))
+        XCTAssertNil(final(read(.largeV3Turbo, word: "candle")))
+        let expected = original.replacingOccurrences(of: "candle", with: "castle")
+        XCTAssertEqual(final(read(.largeV3Turbo, startDelta: 0.025)), expected)
+        clock.withLock { $0 = $0.advanced(by: .seconds(901)) }
+        XCTAssertNil(final(quality))
+        remember(first)
+        retain(proof)
+        XCTAssertNil(final(quality))
+        retain(try XCTUnwrap(second(quality)))
+        XCTAssertEqual(final(quality), expected)
+
+        try gate.establishLocalReview(.recoveryOnly, reservation: gate.replace(allowed: true))
+        let pairedAuthority = try XCTUnwrap(gate.reviewAuthority).admission
+        try privacy.withAdmission {}
+        XCTAssertTrue(media.isCurrent())
+        XCTAssertNil(final(quality, grant: pairedAuthority))
+        XCTAssertNil(final(quality))
+
+        try gate.establishLocalReview(.standalone, reservation: gate.replace(allowed: false))
+        let nextAuthority = try XCTUnwrap(gate.reviewAuthority).admission
+        try privacy.withAdmission {}
+        XCTAssertNil(final(quality, grant: nextAuthority))
+        remember(first)
+        XCTAssertNil(second(quality, grant: nextAuthority))
+        XCTAssertNil(second(quality))
+        remember(first, grant: nextAuthority)
+        retain(try XCTUnwrap(second(quality, grant: nextAuthority)), grant: nextAuthority)
+        XCTAssertEqual(final(quality, grant: nextAuthority), expected)
+        privacy.invalidate()
+        XCTAssertTrue(media.isCurrent())
+        XCTAssertNil(final(quality, grant: nextAuthority))
+        remember(first, grant: nextAuthority)
+        XCTAssertNil(second(quality, grant: nextAuthority))
+    }
+
+    func testFirstPassTimingCannotTransferToAReplacementStandaloneGrant() async throws {
+        for replacesGrant in [false, true] {
+            let root = try temporaryRoot()
+            addTeardownBlock { try FileManager.default.removeItem(at: root) }
+            let store = try await Store(root)
+            addTeardownBlock { try await store.close() }
+            let draft = "A late start. We saw the candle by the window. Bring it home."
+            let full = "Earlier words changed. We saw the castle by the window. Another ending."
+            let receipt = try await store.write(source: .microphone, draft: draft, liveFragments: [
+                (0..<12_800, "A late start."), (12_800..<57_600, "We saw the candle by the window."),
+                (57_600..<76_800, "Bring it home.")
+            ], frameCount: 80_000).receipt
+            let gate = CompanionAdmissionGate()
+            try gate.establishLocalReview(.standalone, reservation: gate.replace(allowed: false))
+            let initial = try XCTUnwrap(gate.reviewAuthority).admission
+            let privacy = AudioPrivacyOutput()
+            let privacyFence = try privacy.permit()
+            let ranges = full.split(separator: " ").indices.map { index in
+                let start = Double(index) * 0.30
+                return start..<(start + 0.26)
+            }
+            let model = QualityFixtureModel(text: full, response: .timed, architecture: .small, timing: ranges) {
+                guard replacesGrant else { return }
+                do {
+                    try gate.establishLocalReview(.recoveryOnly, reservation: gate.replace(allowed: true))
+                    try gate.establishLocalReview(.standalone, reservation: gate.replace(allowed: false))
+                } catch {
+                    XCTFail("The standalone grant could not be replaced during the first reading")
+                }
+            }
+            let completed = expectation(description: "The original audio was read once")
+            let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
+                audioWriter: AudioSegmentWriter(storageRoot: root), governor: LimitedQualityPermits(released: completed))
+            await manager.setWindowedQualityReader(.init(agreement: privacy.readingAgreement,
+                privacyPermit: { try privacy.permit() }) { batch in
+                try await WindowedExcerptAudio.readRegistered(batch, storeID: store.storeID, queries: store.queries,
+                    markers: store.markers, media: store.media)
+            })
+            await manager.setStandaloneExcerptReviewAccess { _ in
+                guard let owner = gate.reviewAuthority, owner.route == .standalone else { return (.unavailable, nil) }
+                return (.ready, owner.admission)
+            }
+            let input = AsyncStream<CapturedAudio>.makeStream()
+            let worker = Task { await manager.startProcessing(audioStream: input.stream) }
+            await fulfillment(of: [completed], timeout: 5)
+            input.continuation.finish()
+            await worker.value
+            let calls = await model.inputs
+            XCTAssertEqual(calls.count, 1)
+            let retained = try await store.queries.getContextEntry(id: receipt.rawBatchID)
+            XCTAssertEqual(retained?.text, draft)
+            XCTAssertEqual(retained?.transcriptStatus, "needs_review")
+            let registered = try await store.markers.audioManifest(relativePath: receipt.relativePath)
+            let manifest = try XCTUnwrap(registered)
+            let windows = try XCTUnwrap(store.queries.excerptWindows(rowID: receipt.rawBatchID, manifest: manifest, saved: draft))
+            let current = try XCTUnwrap(gate.reviewAuthority).admission
+            XCTAssertEqual(initial === current, !replacesGrant)
+            XCTAssertTrue(try privacy.permit() === privacyFence)
+            let words = zip(full.split(separator: " "), ranges).map { token, range in
+                TranscriptionWord(word: String(token), start: range.lowerBound, end: range.upperBound, confidence: 0.98)
+            }
+            let quality = DetailedTranscriptionResult(text: full, words: words, language: "en", duration: 5,
+                                                      whisperArchitecture: .largeV3Turbo)
+            // Review reopens the persisted row. Its start is in whole
+            // milliseconds, while the capture receipt can be submillisecond.
+            let savedStart = try XCTUnwrap(retained).startTime
+            XCTAssertEqual(savedStart.timeIntervalSince(receipt.startTimestamp), 0, accuracy: 0.001)
+            let timing = AudioTranscriptionQueries.$automaticReviewAdmission.withValue(current) {
+                privacy.readingAgreement.spellingTiming(rowID: receipt.rawBatchID, start: savedStart,
+                    saved: draft, manifest: manifest, privacyFence: privacyFence, reading: quality, windows: windows)
+            }
+            XCTAssertEqual(timing != nil, !replacesGrant)
         }
     }
 
@@ -2813,13 +3000,14 @@ final class WindowedExcerptAudioTests: XCTestCase {
     }
 
     private func runFirstPass(in store: Store, model: QualityFixtureModel,
-                              availability: StandaloneExcerptReviewAvailability) async {
+                              availability: StandaloneExcerptReviewAvailability,
+                              authority: NativeMutationFence? = nil) async {
         let completed = expectation(description: "The first-pass permit was released")
         let governor = LimitedQualityPermits(released: completed)
         let manager = AudioProcessingManager(transcriptionService: model, transcriptionQueries: store.queries,
             audioWriter: AudioSegmentWriter(storageRoot: store.root), governor: governor)
         await manager.setWindowedQualityReader(store.registeredQualityReader())
-        await manager.setStandaloneExcerptReviewAvailability { _ in availability }
+        await manager.setStandaloneExcerptReviewAccess { _ in (availability, authority) }
         let input = AsyncStream<CapturedAudio>.makeStream()
         let worker = Task { await manager.startProcessing(audioStream: input.stream) }
         await fulfillment(of: [completed], timeout: 5)

@@ -414,11 +414,102 @@ public struct TranscriptRevisionQuality: Sendable {
         spellingFields(text)?.map { spellingAgreementWord($0, in: text) }
     }
 
-    private static func spellingFields(_ text: String) -> [Substring]? {
+    struct InteriorWord {
+        let index: Int
+        let replacement: String
+        let corrected: String
+        let span: Range<Double>
+    }
+
+    /// A saved excerpt may have a different opening and ending from the
+    /// full recording. Only the word bounded by the same five unchanged
+    /// neighbours in the draft, the reading and its actual timed tokens is
+    /// a candidate. Partial word timing outside this phrase is immaterial.
+    static func interiorWord(saved: String, windows: [Range<Int64>],
+                             reading: DetailedTranscriptionResult) -> InteriorWord? {
+        guard reading.language == "en", let architecture = reading.whisperArchitecture,
+              reading.wordTimingCoverage != .unavailable,
+              let duration = reading.duration, duration.isFinite, duration > 0, duration <= 30,
+              let old = spellingFields(saved, maximum: 64), windows.count == old.count,
+              let full = spellingFields(reading.text, maximum: 64),
+              (6...64).contains(reading.words.count),
+              reading.words.allSatisfy({ $0.word.utf8.count <= 34 && !$0.word.contains(where: \.isWhitespace) })
+        else { return nil }
+        let timedText = reading.words.map(\.word).joined(separator: " ")
+        guard let timed = spellingFields(timedText, maximum: 64), timed.count == reading.words.count else { return nil }
+        let before = old.map { $0.lowercased() }
+        let after = full.map { $0.lowercased() }
+        guard !hasPromptLanguage(before), !hasPromptLanguage(after) else { return nil }
+        let positioned = timed.map { $0.lowercased() }
+        func centres(_ words: [String], near i: Int) -> [Int] {
+            (3..<(words.count - 2)).filter { j in
+                before[(i - 3)..<i].elementsEqual(words[(j - 3)..<j]) &&
+                    before[(i + 1)...(i + 2)].elementsEqual(words[(j + 1)...(j + 2)])
+            }
+        }
+        var pair: (Int, Int)?
+        for i in 3..<(old.count - 2) where (6...24).contains(old[i].utf8.count) {
+            let candidates = centres(after, near: i)
+            // A difference across two sentences cannot supply a word
+            // location. Discard it before deciding whether this location
+            // is unique. Two plausible interior changes still fail closed.
+            guard candidates.count == 1, let j = candidates.first, before[i] != after[j],
+                  !saved[old[i - 3].endIndex..<old[i + 2].startIndex].contains("."),
+                  !reading.text[full[j - 3].endIndex..<full[j + 2].startIndex].contains(".")
+            else { continue }
+            guard pair == nil else { return nil }
+            pair = (i, j)
+        }
+        guard let (i, j) = pair, centres(before, near: i) == [i],
+              !spellingProtected(old[i]), !spellingProtected(full[j]),
+              before[i].utf8.count == after[j].utf8.count,
+              !before.contains(after[j]), after.filter({ $0 == after[j] }).count == 1 else { return nil }
+        // A second mention can satisfy five neighbours even when the original
+        // occurrence has an intervening word. Account for every occurrence of
+        // the old word. Only matching flank positions (e.g. a contrast that
+        // repeats a noun) can unambiguously describe a different mention.
+        func unmatchedOriginal(_ words: [String], centre: Int) -> Bool {
+            words.indices.contains { position in
+                words[position] == before[i] && !((centre - 3)...(centre + 2)).contains(position)
+            }
+        }
+        guard !unmatchedOriginal(before, centre: i), !unmatchedOriginal(after, centre: j) else { return nil }
+        let original = Array(before[i].utf8), replacement = Array(after[j].utf8)
+        let differences = original.indices.filter { original[$0] != replacement[$0] }
+        guard let first = differences.first, let last = differences.last, first >= 2,
+              last < before[i].utf8.count - 2, last - first < 2,
+              !repetitions(tokens(saved)).contains(where: { $0.contains(i) }),
+              !repetitions(tokens(reading.text)).contains(where: { $0.contains(j) })
+        else { return nil }
+        let matches = centres(positioned, near: i)
+        guard matches.count == 1, let index = matches.first, timed[index] == full[j],
+              !unmatchedOriginal(positioned, centre: index),
+              positioned.filter({ $0 == after[j] }).count == 1 else { return nil }
+        let window = windows[i]
+        guard windows[(i - 3)...(i + 2)].allSatisfy({ $0 == window }) else { return nil }
+        let begin = Double(window.lowerBound) / 16_000
+        let end = min(duration, Double(window.upperBound) / 16_000)
+        var previous = begin
+        for word in reading.words[(index - 3)...(index + 2)] {
+            guard word.start >= previous, word.end > word.start, word.end <= end,
+                  let score = word.confidence, (0...1).contains(score) else { return nil }
+            previous = word.end
+        }
+        let target = reading.words[index]
+        guard let score = target.confidence, score >= (architecture == .small ? 0.8 : 0.9),
+              (0.12...1.5).contains(target.end - target.start),
+              isContentWord(old[i], in: saved), isContentWord(full[j], in: reading.text)
+        else { return nil }
+        return InteriorWord(index: i, replacement: after[j],
+            corrected: saved.replacingCharacters(in: old[i].startIndex..<old[i].endIndex, with: after[j]),
+            span: target.start..<target.end)
+    }
+
+    private static func spellingFields(_ text: String, maximum: Int = 32) -> [Substring]? {
         guard text.utf8.prefix(1_025).count <= 1_024,
               text.utf8.allSatisfy({ (32...126).contains($0) || [9, 10, 13].contains($0) }) else { return nil }
         let fields = text.split(whereSeparator: \.isWhitespace)
-        guard (6...32).contains(fields.count) else { return nil }
+        guard (6...maximum).contains(fields.count) else { return nil }
         var quote: Character?
         var words: [Substring] = []
         for field in fields {
