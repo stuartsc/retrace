@@ -4,6 +4,13 @@ For transcription, read the [29 December handoff](docs/transcription-handoff-202
 
 The [public AAC comparison](scripts/product_quality/PUBLIC_WINDOWS.md) uses `scripts/product_quality/public_aac.py`, `word_placement.py`, `word_join.py` and their `test_*.py` checks for headless measurement only. Keep these out of the shipping audio worker and personal recording paths.
 
+`App/Tests/ContinuousPreviewLoadTests.swift` is an opt-in headless comparison of
+the two local preview tracks. Use the pinned authored WAVs, the bundled Tiny
+model and `RETRACE_PREVIEW_LOAD_CYCLES` set to 1–240. Set `RETRACE_PREVIEW_LOAD_SWEEP=1`
+for twelve different offsets after a pause. Log aggregate observations only. A complete input window does not prove its last word was heard. Compare
+the final controller text and the starting phrase separately. Process CPU and
+main-actor scheduling are separate from installed energy and on-screen latency.
+
 ## Codex model choices
 
 Use GPT-6.2 Astra for diagnosis, design decisions, orchestration and release judgement. Prefer GPT-6.2 Sol for implementation, test writing and routine programming. Apply the effort levels below to both models and reuse worker findings to conserve Stuart’s weekly credit.
