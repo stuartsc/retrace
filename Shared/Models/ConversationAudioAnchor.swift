@@ -139,3 +139,20 @@ public struct ConversationAudioAnchor: Equatable, Sendable {
         return selected.flatMap { String(bytes: bytes[$0], encoding: .utf8) }
     }
 }
+
+/// Input windows already used by neighbouring saved text, clipped to the
+/// selected recording. These bounds can veto an addition. They are not
+/// word times, permission to read another recording, or a reason to trim it.
+package struct NeighbouringSpeech: Equatable, Sendable {
+    package let sampleRate: Int
+    package let sampleCount: Int64
+    package let opening: [Range<Int64>]
+    package let ending: [Range<Int64>]
+
+    package init(sampleRate: Int, sampleCount: Int64, opening: [Range<Int64>], ending: [Range<Int64>]) {
+        self.sampleRate = sampleRate
+        self.sampleCount = sampleCount
+        self.opening = opening
+        self.ending = ending
+    }
+}

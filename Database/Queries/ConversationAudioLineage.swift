@@ -63,6 +63,28 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         let signature: HashedAuthenticationCode<SHA256>
         let grant: ConversationExcerptGrant
         let link: ConversationExcerptLink?
+        let opening: HashedAuthenticationCode<SHA256>?
+        let ending: HashedAuthenticationCode<SHA256>?
+
+        init(windows: [Range<Int64>], utf8Lengths: [Int], text: String, key: SymmetricKey,
+             grant: ConversationExcerptGrant, link: ConversationExcerptLink?) {
+            self.windows = windows
+            self.utf8Lengths = utf8Lengths
+            self.grant = grant
+            self.link = link
+            let bytes = Data(text.utf8)
+            signature = HMAC<SHA256>.authenticationCode(for: bytes, using: key)
+            // Two process-local comparisons. Never keep the original words here.
+            guard windows.count == utf8Lengths.count,
+                  let first = utf8Lengths.first, let last = utf8Lengths.last,
+                  first > 0, last > 0, first <= bytes.count, last <= bytes.count else {
+                opening = nil
+                ending = nil
+                return
+            }
+            opening = HMAC<SHA256>.authenticationCode(for: bytes.prefix(first), using: key)
+            ending = HMAC<SHA256>.authenticationCode(for: bytes.suffix(last), using: key)
+        }
     }
 
     struct SpellingRevision {
@@ -388,13 +410,12 @@ public final class ConversationAudioLineage: @unchecked Sendable {
     }
 
     func savedExcerpt(_ excerpt: WindowedRecordingExcerpt, manifest: AudioMediaManifest) {
-        let signature = HMAC<SHA256>.authenticationCode(for: Data(excerpt.text.utf8), using: key)
+        let replacement = Excerpt(windows: excerpt.sourceWindows, utf8Lengths: excerpt.sourceUTF8Lengths,
+            text: excerpt.text, key: key, grant: excerpt.conversationGrant, link: excerpt.excerptLink)
         lock.withLock {
             let path = manifest.relativePath
             guard let existing = byPath[path], existing.manifest == manifest, !existing.conflicted,
                   existing.rawID == excerpt.recording.rawBatchID, existing.sentencePass == 0 else { return }
-            let replacement = Excerpt(windows: excerpt.sourceWindows, utf8Lengths: excerpt.sourceUTF8Lengths,
-                                      signature: signature, grant: excerpt.conversationGrant, link: excerpt.excerptLink)
             if existing.excerpt != replacement { byPath[path]?.checked = nil }
             byPath[path]?.excerpt = replacement
         }
@@ -430,6 +451,63 @@ public final class ConversationAudioLineage: @unchecked Sendable {
             offset = end
         }
         return offset == bytes.count ? ranges : nil
+    }
+
+    /// The file can start mid-way through the preceding utterance even
+    /// when the two excerpts share no decoder input ID. Find the actual
+    /// samples on either side of the saved words, not a fixed five seconds.
+    func neighbouringSpeech(id: Int64?, path: String, source: AudioSource, saved: String,
+                            ids: [Int64] = [], pass: Int = 0, confirmedEnding: Bool = false) -> NeighbouringSpeech? {
+        guard !saved.isEmpty, saved.utf8.count <= 4096 else { return nil }
+        let signature = HMAC<SHA256>.authenticationCode(for: Data(saved.utf8), using: key)
+        return lock.withLock {
+            guard let item = byPath[path], !item.conflicted,
+                  item.manifest.source == source, item.manifest.relativePath.utf8.elementsEqual(path.utf8),
+                  let excerpt = item.excerpt, let first = excerpt.windows.first,
+                  let last = excerpt.windows.last, let paths = pathsByTrack[source] else { return nil }
+            if let id {
+                guard item.rawID == id, item.sentencePass == 0, excerpt.signature == signature else { return nil }
+            } else {
+                // The old preview no longer owns these rows. Require the exact
+                // transaction that replaced it before reusing its sample bounds.
+                guard pass > 0, pass == item.sentencePass, !ids.isEmpty,
+                      let reading = item.reading, reading.ids == ids, reading.signature == signature else { return nil }
+            }
+            let clock = SampleClock(item)
+            let start = item.identity.startSample
+            let end = start + item.identity.sampleCount
+            guard start <= first.lowerBound, last.upperBound <= end else { return nil }
+            let before = start..<first.lowerBound
+            let after = last.upperBound..<end
+            var opening = [Range<Int64>]()
+            var ending = [Range<Int64>]()
+            for otherPath in paths where otherPath != path {
+                guard let other = byPath[otherPath], other.rawID != item.rawID, !other.conflicted,
+                      SampleClock(other) == clock, let neighbour = other.excerpt,
+                      neighbour.grant == excerpt.grant else { continue }
+                let earlier = other.identity.startSample < start
+                guard earlier || other.identity.startSample > start else { continue }
+                // Only use fragments for which this grant published text.
+                // A finished neighbour can still own the same audio.
+                let side = earlier ? before : after
+                guard !side.isEmpty else { continue }
+                for (index, window) in neighbour.windows.enumerated() where window.overlaps(side) {
+                    // A following preview may re-read the very same last
+                    // phrase with more trailing audio. That is not evidence
+                    // for *additional* words. Only a timed ending independently
+                    // heard without the following prompt can use this exception.
+                    if confirmedEnding, !earlier, index == 0, item.sentencePass == 0,
+                       other.sentencePass == 0, window.lowerBound == last.lowerBound,
+                       let ending = excerpt.ending, neighbour.opening == ending { continue }
+                    let slice = window.clamped(to: side)
+                    let local = (slice.lowerBound - start)..<(slice.upperBound - start)
+                    if earlier { opening.append(local) } else { ending.append(local) }
+                }
+            }
+            guard !opening.isEmpty || !ending.isEmpty else { return nil }
+            return NeighbouringSpeech(sampleRate: clock.rate, sampleCount: item.identity.sampleCount,
+                                     opening: opening, ending: ending)
+        }
     }
 
     /// A continuation starts with the exact decoder input of a previous
@@ -701,7 +779,7 @@ public final class ConversationAudioLineage: @unchecked Sendable {
         }
         guard changed, position == before.count else { return nil }
         let rebound = Excerpt(windows: excerpt.windows, utf8Lengths: lengths,
-            signature: HMAC<SHA256>.authenticationCode(for: Data(revised.utf8), using: key), grant: excerpt.grant, link: nil)
+            text: revised, key: key, grant: excerpt.grant, link: nil)
         return SpellingRevision(manifest: recording.manifest, originalID: original.id, original: excerpt,
             corrected: rebound, startTime: original.startTime, endTime: original.endTime)
     }

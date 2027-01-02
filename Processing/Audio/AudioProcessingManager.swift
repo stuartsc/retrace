@@ -153,10 +153,33 @@ public struct WindowedExcerptQualityReader: Sendable {
     }
 }
 
+/// The review and the SQLite commit must agree about which adjacent
+/// recordings have already published words. A change is a stale selection,
+/// never a decoder failure or a reason to mark good media unreadable.
+struct FirstPassOverlap: Equatable, Sendable {
+    let linked: Bool
+    let shared: NeighbouringSpeech?
+
+    init(_ batch: UntranscribedBatch, queries: AudioTranscriptionQueries) {
+        linked = queries.hasLinkedOpening(batch)
+        shared = queries.neighbouringSpeech(for: batch)
+    }
+
+    func rechecking(_ media: UntranscribedBatch.VerifiedMedia?, for batch: UntranscribedBatch,
+                    queries: AudioTranscriptionQueries) -> UntranscribedBatch.VerifiedMedia? {
+        guard let media, batch.windowedExcerpt != nil else { return media }
+        return .init(rowID: media.rowID, manifest: media.manifest, privacyFence: media.privacyFence,
+                     selectedRecording: media.selectedRecording) {
+            media.isCurrent() && self == FirstPassOverlap(batch, queries: queries)
+        }
+    }
+}
+
 extension AudioTranscriptionDecision {
     func rejectedFirstPassRevision(of batch: UntranscribedBatch, candidate: String,
                                    confidence: Double?, hasSavedTiming: Bool,
-                                   queries: AudioTranscriptionQueries) -> TranscriptRevisionQuality? {
+                                   queries: AudioTranscriptionQueries,
+                                   overlap: FirstPassOverlap? = nil) -> TranscriptRevisionQuality? {
         let earlier = batch.windowedExcerpt?.text ?? batch.retainedFirstPass?.text ?? ""
         let saved = earlier.trimmingCharacters(in: .whitespacesAndNewlines)
         // First observations have no reference. Record the model signal, never
@@ -188,13 +211,16 @@ extension AudioTranscriptionDecision {
         }
         // Judge the sentences we would actually publish. Segmentation can
         // retain a trimmed timed reading or discard unusable intervals.
-        if review.accept, !hasSavedTiming, batch.windowedExcerpt != nil, queries.hasLinkedOpening(batch),
+        let published = overlap ?? FirstPassOverlap(batch, queries: queries)
+        if review.accept, !hasSavedTiming, batch.windowedExcerpt != nil, published.linked,
            let hold = TranscriptRevisionQuality.holdLinkedOpening(saved: saved, candidate: candidate, confidence: confidence) {
             Log.info("[AudioRevision] \(hold.diagnostic)", category: .processing)
             return hold
         }
-        Log.info("[AudioRevision] \(review.diagnostic)", category: .processing)
-        return review.accept ? nil : review
+        let checked = review.checkingSharedAudio(published.shared,
+            stage: .firstPass, saved: saved, candidate: candidate, reading: transcription, timed: hasCompleteTiming)
+        Log.info("[AudioRevision] " + checked.diagnostic, category: .processing)
+        return checked.accept ? nil : checked
     }
 
     private static func isStandaloneNonSpeechCue(_ text: String) -> Bool {
@@ -1962,11 +1988,14 @@ public actor AudioProcessingManager {
                 }
             }
 
+            let overlap = persistedBatch.pendingRecord.flatMap { pending in
+                transcriptionQueries.map { FirstPassOverlap(pending, queries: $0) }
+            }
             func preserveDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
                                        hasSavedTiming: Bool = false, allowDirectReview: Bool = false) async throws -> Bool {
                 guard let pending = persistedBatch.pendingRecord, let queries = transcriptionQueries,
                       let rejection = decision.rejectedFirstPassRevision(of: pending, candidate: candidate,
-                         confidence: confidence, hasSavedTiming: hasSavedTiming, queries: queries) else {
+                         confidence: confidence, hasSavedTiming: hasSavedTiming, queries: queries, overlap: overlap) else {
                     return false
                 }
                 if allowDirectReview, governor != nil, decision.attempts == 1,
@@ -2169,7 +2198,8 @@ public actor AudioProcessingManager {
             if let pending = persistedBatch.pendingRecord {
                 guard try await queries.completePendingRawBatch(pending, with: transcriptionsBatch,
                     cancellation: BackgroundProcessingContext.permit?.cancellation,
-                    verifiedExcerptMedia: persistedBatch.verifiedQualityMedia) else {
+                    verifiedExcerptMedia: overlap?.rechecking(persistedBatch.verifiedQualityMedia, for: pending,
+                                                               queries: queries) ?? persistedBatch.verifiedQualityMedia) else {
                     throw PendingAudioCompletionError.staleRow
                 }
             } else {

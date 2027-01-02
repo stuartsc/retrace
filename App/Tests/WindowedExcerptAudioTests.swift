@@ -215,6 +215,223 @@ final class WindowedExcerptAudioTests: XCTestCase {
         }
     }
 
+    func testAutomaticFirstPassHoldsAnUntimedPrefixAtTheUnlinkedPreviewBoundary() async throws {
+        try await verifyUntimedOverlap(route: .automatic, edge: .opening)
+    }
+
+    func testManualFirstPassAndRawRetryHoldAnUntimedPrefixAtTheUnlinkedPreviewBoundary() async throws {
+        try await verifyUntimedOverlap(route: .manual, edge: .opening)
+    }
+
+    func testFirstPassHoldsUntimedWordsFromTheLinkedSuccessor() async throws {
+        for route in Route.allCases {
+            try await verifyUntimedOverlap(route: route, edge: .ending)
+        }
+    }
+
+    func testSavedSentencesKeepTheNeighbouringSpeechGuardForQualityReview() async throws {
+        for overlapsNeighbour in [true, false] {
+            let root = try temporaryRoot()
+            addTeardownBlock { try FileManager.default.removeItem(at: root) }
+            let store = try await Store(root, origin: Date().addingTimeInterval(-40))
+            addTeardownBlock { try await store.close() }
+            let preview = WindowedRecordingExcerpts(storeID: store.storeID)
+            let lane = NativeMutationFence()
+            let earlierText = "The only people left were Annie and I."
+            let earlier = try await store.write(source: .microphone, draft: earlierText,
+                liveFragments: [(164_000..<180_000, earlierText)], frameCount: 240_000,
+                preview: preview, lane: lane).receipt
+            try await store.queries.updateBatchOutcome(id: earlier.rawBatchID, text: earlierText,
+                transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+                qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let saved = "Packed the green jackets near the stairs."
+            let target = try await store.write(source: .microphone, draft: saved,
+                liveFragments: [(32_000..<68_000, saved)], frameCount: 240_000,
+                startSample: 160_000, preview: preview, lane: lane).receipt
+            let pending = try await store.queries.getOldestUntranscribedBatch()
+            let batch = try XCTUnwrap(pending)
+            XCTAssertEqual(batch.id, target.rawBatchID)
+            let expectedEdge = NeighbouringSpeech(sampleRate: 16_000, sampleCount: 240_000,
+                opening: [4_000..<20_000], ending: [])
+            XCTAssertEqual(store.queries.neighbouringSpeech(for: batch), expectedEdge)
+
+            _ = await runFirstPass(in: store, text: saved, architecture: .small, availability: .ready)
+            let raw = try await store.queries.getContextEntry(id: target.rawBatchID)
+            XCTAssertNil(raw)
+            let first = try await store.queries.recordingForRefinement(batchAudioPath: target.relativePath, inputPass: 1)
+            let firstReading = try XCTUnwrap(first)
+            XCTAssertNil(firstReading.retainedWindowedExcerptID)
+            XCTAssertEqual(firstReading.inputText, saved)
+            XCTAssertEqual(store.queries.neighbouringSpeech(for: firstReading), expectedEdge)
+
+            // The same added word is supportable after the earlier recording's
+            // speech. The reading inside its window must keep the saved words.
+            let candidate = "I packed the green jackets near the stairs."
+            let added = overlapsNeighbour ? 0.5..<0.6875 : 1.5..<1.6875
+            let retainedTiming = (0..<7).map { index in
+                let start = 2.125 + Double(index) * 0.25
+                return start..<(start + 0.1875)
+            }
+            let model = QualityFixtureModel(text: candidate, response: .timed, architecture: .largeV3Turbo,
+                timing: [added] + retainedTiming) {}
+            let liveReader = LiveAudioContextReader(database: store.database)
+            addTeardownBlock { await liveReader.close() }
+            let quality = AudioRefinementManager(transcriptionService: model, transcriptionQueries: store.queries,
+                audioWriter: AudioSegmentWriter(storageRoot: root), storageRoot: root,
+                mediaReader: store.registeredReviewReader(), automaticReader: { liveReader })
+            let stats = await quality.processAllPendingRefinements(maxBatches: 1,
+                recentSince: target.startTimestamp.addingTimeInterval(-1))
+            XCTAssertEqual(stats.attemptedCount, 1)
+            XCTAssertEqual(stats.failedCount, 0)
+            XCTAssertEqual(stats.keptCount, overlapsNeighbour ? 1 : 0)
+            XCTAssertEqual(stats.refinedCount, overlapsNeighbour ? 0 : 1)
+            let hits = try await store.queries.searchTranscriptions(query: "jackets")
+            XCTAssertEqual(hits.map(\.text), [overlapsNeighbour ? saved : candidate])
+            XCTAssertEqual(hits.map(\.transcriptionPass), [overlapsNeighbour ? 1 : 2])
+            XCTAssertEqual(hits.map(\.audioPath), [target.relativePath])
+            if !overlapsNeighbour {
+                let second = try await store.queries.recordingForRefinement(batchAudioPath: target.relativePath, inputPass: 2)
+                let secondReading = try XCTUnwrap(second)
+                XCTAssertEqual(secondReading.inputText, candidate)
+                XCTAssertEqual(store.queries.neighbouringSpeech(for: secondReading), expectedEdge)
+            }
+        }
+    }
+
+    private enum OverlapEdge { case opening, ending }
+
+    private func verifyUntimedOverlap(route: Route, edge: OverlapEdge) async throws {
+        let root = try temporaryRoot()
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = try await Store(root, origin: Date().addingTimeInterval(-40))
+        addTeardownBlock { try await store.close() }
+        let preview = WindowedRecordingExcerpts(storeID: store.storeID)
+        let lane = NativeMutationFence()
+
+        func markReviewed(_ recording: PersistedAudioBatchReceipt, text: String) async throws -> AudioTranscription {
+            try await store.queries.updateBatchOutcome(id: recording.rawBatchID, text: text,
+                transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+                qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+            let row = try await store.queries.getContextEntry(id: recording.rawBatchID)
+            return try XCTUnwrap(row)
+        }
+
+        let earlierText = "We walked past the flowering jacarnda."
+        let earlier = try await store.write(source: .microphone, draft: earlierText,
+            liveFragments: [(150_000..<215_000, earlierText)], frameCount: 240_000,
+            preview: preview, lane: lane).receipt
+        var neighbours = [try await markReviewed(earlier, text: earlierText)]
+
+        let opening = "Robins landed softly beside tall grasses."
+        let ending = "Cool winds moved gently across open fields."
+        let draft = "\(opening) \(ending)"
+        let target = try await store.write(source: .microphone, draft: draft,
+            liveFragments: [(55_000..<132_000, opening), (192_000..<219_000, ending)],
+            frameCount: 240_000, startSample: 160_000, preview: preview, lane: lane).receipt
+
+        let candidate: String
+        if edge == .opening {
+            candidate = "Flowering jacaranda. \(draft)"
+        } else {
+            let pending = try await store.queries.getOldestUntranscribedBatch()
+            let batch = try XCTUnwrap(pending)
+            XCTAssertEqual(batch.id, target.rawBatchID)
+            let verified = try await store.registeredQualityReader().decode(batch, at: target.fileURL)
+            let edges = FirstPassOverlap(batch, queries: store.queries)
+            let before = try XCTUnwrap(edges.rechecking(verified.media, for: batch, queries: store.queries))
+            XCTAssertTrue(before.isCurrent())
+            let expandedEnding = "Cool winds moved gently across open fields beneath violet clouds"
+            let successorText = "\(expandedEnding) as dusk fell."
+            let successor = try await store.write(source: .microphone, draft: successorText,
+                liveFragments: [(32_000..<104_000, successorText)], frameCount: 240_000,
+                startSample: 320_000, preview: preview, lane: lane).receipt
+            neighbours.append(try await markReviewed(successor, text: successorText))
+            candidate = "\(opening) \(expandedEnding)."
+            // Another excerpt arrived between assessment and the write. The
+            // media itself is still sound. The earlier approval is stale.
+            XCTAssertTrue(verified.media.isCurrent())
+            XCTAssertFalse(before.isCurrent())
+            let stale = try await store.queries.completePendingRawBatch(batch, with: [(
+                nil, candidate, batch.startTime, batch.endTime, batch.source, nil, [],
+                batch.audioPath, 1, batch.audioPath, "transcribed", "en", "raw", nil
+            )], verifiedExcerptMedia: before)
+            XCTAssertFalse(stale)
+        }
+
+        let pendingTarget = try await store.queries.getContextEntry(id: target.rawBatchID)
+        let original = try XCTUnwrap(pendingTarget)
+        XCTAssertEqual(original.transcriptStatus, "pending")
+        let anchors = store.lineage.anchors(for: neighbours + [original], storeID: store.storeID)
+        let targetAnchor = try XCTUnwrap(anchors[target.rawBatchID])
+        let targetLink = try XCTUnwrap(targetAnchor.excerptLink)
+        XCTAssertEqual(anchors[earlier.rawBatchID]?.recognisedRanges, [150_000..<215_000])
+        XCTAssertEqual(targetAnchor.identity.startSample, 160_000)
+        XCTAssertEqual(targetAnchor.recognisedRanges, [215_000..<292_000, 352_000..<379_000])
+        XCTAssertNil(targetLink.extendsInputID)
+        if edge == .ending {
+            let successor = try XCTUnwrap(neighbours.last)
+            let successorAnchor = try XCTUnwrap(anchors[successor.id])
+            XCTAssertEqual(successorAnchor.recognisedRanges, [352_000..<424_000])
+            XCTAssertEqual(successorAnchor.excerptLink?.extendsInputID, targetLink.lastInputID)
+        }
+
+        let bytes = try Data(contentsOf: target.fileURL)
+        let pcm = try ExactAudioDecoder.decodeRecording(bytes, expectedFrames: target.frameCount)
+        let model = QualityFixtureModel(text: candidate, architecture: .small,
+            expectedWordLevel: route == .manual) {}
+
+        func assertDraft(status: String, flags: String) async throws {
+            let retained = try await store.queries.getContextEntry(id: target.rawBatchID)
+            XCTAssertEqual(retained?.text, draft, "\(route), \(edge)")
+            XCTAssertEqual(retained?.transcriptStatus, status, "\(route), \(edge)")
+            XCTAssertEqual(retained?.qualityFlags, flags, "\(route), \(edge)")
+            XCTAssertEqual(retained?.audioPath, original.audioPath)
+            XCTAssertEqual(retained?.startTime, original.startTime)
+            XCTAssertEqual(retained?.endTime, original.endTime)
+            let replacements = try await store.queries.getContextBatchEntries(batchAudioPath: target.relativePath)
+            XCTAssertTrue(replacements.isEmpty, "\(route), \(edge)")
+            if let retained {
+                XCTAssertEqual(store.lineage.anchors(for: [retained], storeID: store.storeID)[retained.id], targetAnchor)
+            }
+            for neighbour in neighbours {
+                let after = try await store.queries.getContextEntry(id: neighbour.id)
+                XCTAssertEqual(after, neighbour)
+            }
+        }
+
+        switch route {
+        case .automatic:
+            await runFirstPass(in: store, model: model, availability: .ready)
+        case .manual:
+            let backfill = store.manualReader(model)
+            let firstPass = await backfill.processAllPendingBatches(maxBatches: 1)
+            XCTAssertEqual(firstPass.keptCount, 1, "\(edge)")
+            XCTAssertEqual(firstPass.processedCount, 0, "\(edge)")
+            XCTAssertEqual(firstPass.failedCount, 0, "\(edge)")
+            try await assertDraft(status: "needs_repair", flags: AudioPreparationMetadata.windowedExcerpt)
+            let pending = try await store.queries.getUntranscribedBatches()
+            XCTAssertEqual(pending.map(\.id), [target.rawBatchID])
+            XCTAssertEqual(pending.first?.windowedExcerpt?.rawAttempted, true)
+            let retry = await backfill.processAllPendingBatches(maxBatches: 1)
+            XCTAssertEqual(retry.keptCount, 1, "\(edge)")
+            XCTAssertEqual(retry.processedCount, 0, "\(edge)")
+            XCTAssertEqual(retry.failedCount, 0, "\(edge)")
+        }
+        let inputs = await model.inputs
+        XCTAssertEqual(inputs, route == .automatic ? [pcm] : [pcm, pcm], "\(edge)")
+        try await assertDraft(status: "needs_review", flags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+
+        let reader = LiveAudioContextReader(database: store.database)
+        addTeardownBlock { await reader.close() }
+        let selection = try await reader.selectAutomaticRefinement(inputPass: 1,
+            scope: .newestSince(target.startTimestamp.addingTimeInterval(-1)), cursor: nil,
+            excluding: neighbours.compactMap(\.audioPath), requireNearbyContext: false)
+        guard case .candidate(let independent) = selection else {
+            return XCTFail("The original never became eligible for independent review: \(route), \(edge)")
+        }
+        XCTAssertEqual(independent.path, target.relativePath)
+    }
+
     private enum LinkedReading { case untimedPrefix, overlappingPrefixTiming, outOfBoundsPrefixTiming, untimedSuffix }
 
     private func verifyLinkedLiveOpening(route: Route, reading: LinkedReading) async throws {
@@ -3327,7 +3544,7 @@ final class WindowedExcerptAudioTests: XCTestCase {
             if let liveFragments {
                 let manifest = try await media.registerAuthoredBatch(receipt)
                 lineage.register(manifest, rawID: id)
-                let pending = try await queries.getOldestUntranscribedBatch()
+                let pending = try await queries.selectPendingAudio(.reservedFirstPass(id: id, excluding: []))
                 let row = try XCTUnwrap(pending)
                 let proof = try XCTUnwrap(NativeFirstPassBatch(rawBatchID: id, relativePath: encoded.filePath,
                     encodedSHA256: manifest.sha256, frameCount: frameCount, source: source, sampleRate: 16_000,

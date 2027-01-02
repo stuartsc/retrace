@@ -8,12 +8,15 @@ public struct TranscriptRevisionQuality: Sendable {
     public enum Stage: String, Sendable { case preview, firstPass, quality, context }
     private enum Reason: String, Sendable {
         case initial, equivalent, extensionAccepted, correction, corroboratedCorrection, corroboratedExtension, corroboratedTiming
-        case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking, localSpelling, linkedOpening
+        case bounds, empty, flagged, confidence, repetition, protectedTerm, loss, unsupported, masking, localSpelling, linkedOpening, sharedAudio
     }
     public let accept: Bool
     /// A clean full read can still drop speech or change a protected word.
     /// Keep this decision typed and separate from the diagnostic string.
     let requiresIndependentReading: Bool
+    // Keep the chosen token positions. A second greedy alignment could
+    // match a repeated opening word in a neighbour instead of this excerpt.
+    private let retainedSpan: Range<Int>?
     public let measurement: String
     public var diagnostic: String { "\(measurement) gate=\(accept ? "eligible" : "keep")" }
 
@@ -274,6 +277,49 @@ public struct TranscriptRevisionQuality: Sendable {
                                 wordEvidence: [(String, Double?)] = []) -> Self {
         evaluate(stage: stage, saved: saved, candidate: candidate, confidence: confidence,
                  candidateIsClean: candidateIsClean, wordEvidence: wordEvidence, timing: .ordinary)
+    }
+
+    /// A recognised addition belongs to this excerpt only if it does not
+    /// reuse a neighbour's speech. The two unshared ends are independent.
+    /// Never cut a string on approximate wording or infer a word position
+    /// from the enclosing decoder window.
+    func checkingSharedAudio(_ edges: @autoclosure () -> NeighbouringSpeech?,
+                             stage: Stage, saved: String, candidate: String,
+                             reading: DetailedTranscriptionResult, timed: Bool) -> Self {
+        guard accept, let span = retainedSpan, let edges = edges() else { return self }
+        let new = Self.tokens(candidate)
+        let leading = span.lowerBound > 0 && !edges.opening.isEmpty
+        let trailing = span.upperBound < new.count && !edges.ending.isEmpty
+        func hold() -> Self {
+            Self.measured(false, .sharedAudio, stage: stage, confidence: nil,
+                          oldCount: Self.tokens(saved).count, newCount: new.count, matched: span.count)
+        }
+        guard leading || trailing else { return self }
+        guard timed, edges.sampleRate > 0, reading.wordTimingCoverage == .complete,
+              TranscriptionWordTimingCoverage.comparing(candidate, with: reading.words) == .complete else {
+            return hold()
+        }
+        let rate = Double(edges.sampleRate)
+        var index = 0
+        var end = 0.0
+        for word in reading.words {
+            guard end <= word.start, word.start < word.end, word.end <= Double(edges.sampleCount) / rate,
+                  let lower = Int64(exactly: floor(word.start * rate)),
+                  let upper = Int64(exactly: ceil(word.end * rate)), lower < upper else { return hold() }
+            end = word.end
+            let range = lower..<upper
+            for token in Self.tokens(word.word) {
+                guard index < new.count, new[index].value == token.value else { return hold() }
+                if leading && index < span.lowerBound && edges.opening.contains(where: { $0.overlaps(range) }) {
+                    return hold()
+                }
+                if trailing && index >= span.upperBound && edges.ending.contains(where: { $0.overlaps(range) }) {
+                    return hold()
+                }
+                index += 1
+            }
+        }
+        return index == new.count ? self : hold()
     }
 
     /// The full recording starts before this continuation. Publishing an
@@ -919,7 +965,8 @@ public struct TranscriptRevisionQuality: Sendable {
                                 candidateIsClean: true, wordEvidence: evidence, timing: timing, position: position)
         guard expanded.accept else { return standard }
         return measured(true, .corroboratedExtension, stage: stage, confidence: confidence,
-                        oldCount: span.count, newCount: result.words.count, matched: span.count - 1)
+                        oldCount: span.count, newCount: result.words.count, matched: span.count - 1,
+                        retainedSpan: expanded.retainedSpan)
     }
 
     static func spellingMeasurement(_ repair: ExcerptReadingAgreement.Spelling) -> Self {
@@ -929,14 +976,14 @@ public struct TranscriptRevisionQuality: Sendable {
     }
 
     private static func measured(_ accept: Bool, _ reason: Reason, stage: Stage, confidence: Double?,
-                                 oldCount: Int, newCount: Int, matched: Int) -> Self {
+                                 oldCount: Int, newCount: Int, matched: Int, retainedSpan: Range<Int>? = nil) -> Self {
         let score = confidence.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
         let coverage = oldCount == 0 ? "na" : String(matched * 100 / oldCount)
         let event = "stage=\(stage.rawValue) reason=\(reason.rawValue)" +
             " before=\(oldCount) after=\(newCount) matched=\(matched) coveragePct=\(coverage)" +
             " modelConfidencePct=\(score.map(String.init) ?? "na")"
-        return Self(accept: accept, requiresIndependentReading: !accept && [.loss, .protectedTerm, .linkedOpening].contains(reason),
-                    measurement: event)
+        return Self(accept: accept, requiresIndependentReading: !accept && [.loss, .protectedTerm, .linkedOpening, .sharedAudio].contains(reason),
+                    retainedSpan: retainedSpan, measurement: event)
     }
 
     private static func evaluate(stage: Stage, saved: String, candidate: String, confidence: Double?,
@@ -944,9 +991,11 @@ public struct TranscriptRevisionQuality: Sendable {
                                  timing: Timing, agreement: Agreement = .none,
                                  position: ExcerptPosition? = nil) -> Self {
         var oldCount = 0, newCount = 0, matched = 0
+        var savedSpan: Range<Int>?
         func verdict(_ accept: Bool, _ reason: Reason) -> Self {
             measured(accept, reason, stage: stage, confidence: confidence,
-                     oldCount: oldCount, newCount: newCount, matched: matched)
+                     oldCount: oldCount, newCount: newCount, matched: matched,
+                     retainedSpan: accept ? savedSpan : nil)
         }
         guard saved.utf8.count <= 4096, candidate.utf8.count <= 4096 else { return verdict(false, .bounds) }
         let old = tokens(saved), new = tokens(candidate)
@@ -967,6 +1016,11 @@ public struct TranscriptRevisionQuality: Sendable {
         }
         let pairs = excerptStart.map { start in old.indices.map { ($0, start + $0) } } ?? alignment(old, new)
         matched = pairs.count
+        if newCount > oldCount, let first = pairs.first, let last = pairs.last {
+            let lower = max(0, first.1 - first.0)
+            let upper = min(newCount, last.1 + oldCount - last.0)
+            savedSpan = lower..<upper
+        }
         guard newCount > 0 else { return verdict(false, .empty) }
         guard candidateIsClean else { return verdict(false, .flagged) }
         // An untimed match, even verbatim, cannot establish that a short

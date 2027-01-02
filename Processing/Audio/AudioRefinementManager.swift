@@ -1360,12 +1360,15 @@ public actor AudioRefinementManager {
 
         let saved = recording.inputText
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
+        let neighbours = transcriptionQueries.neighbouringSpeech(for: recording)
         func assessQuality(corroborated: Bool = false) -> TranscriptRevisionQuality {
             TranscriptRevisionQuality.evaluateRecording(stage: .quality, saved: saved, candidate: candidate,
                 result: transcription, candidateIsClean: decision.status == .transcribed,
                 verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
                 corroboratedFullReading: corroborated, excerptWindows: windows,
                 liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+                .checkingSharedAudio(neighbours,
+                    stage: .quality, saved: saved, candidate: candidate, reading: transcription, timed: true)
         }
         // A legacy caption is not a trusted draft. The sole permissible
         // change is an exact independent timed reading of the spoken words.
@@ -1512,9 +1515,10 @@ public actor AudioRefinementManager {
             let inserted = try await transcriptionQueries.replacePass1RecordsForBatch(
                 batchAudioPath: batchPath,
                 with: transcriptionsBatch, expectedRecording: recording, olderCaption: caption,
-                privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
+                privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: { [transcriptionQueries] in
                     admitted() && SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                         && agreementIsCurrent?() != false
+                        && transcriptionQueries.neighbouringSpeech(for: recording) == neighbours
                 }
             )
             guard !inserted.isEmpty else {

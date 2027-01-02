@@ -269,10 +269,11 @@ public actor AudioBackfillManager {
         }
         let transcription = decision.transcription
 
+        let overlap = FirstPassOverlap(batch, queries: transcriptionQueries)
         func retainDraftIfNeeded(_ candidate: String, confidence: Double? = nil,
                                  hasSavedTiming: Bool = false) async -> BatchResult? {
             guard decision.rejectedFirstPassRevision(of: batch, candidate: candidate, confidence: confidence,
-                hasSavedTiming: hasSavedTiming, queries: transcriptionQueries) != nil else { return nil }
+                hasSavedTiming: hasSavedTiming, queries: transcriptionQueries, overlap: overlap) != nil else { return nil }
             do {
                 guard try await preserveFirstPassDraft(batch, queries: transcriptionQueries, media: verifiedMedia) else {
                     return lostSelection()
@@ -405,7 +406,9 @@ public actor AudioBackfillManager {
         do {
             try BackgroundProcessingContext.checkCancellation()
             guard try await transcriptionQueries.completePendingRawBatch(batch, with: transcriptionsBatch,
-                cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: verifiedMedia) else { return lostSelection() }
+                cancellation: BackgroundProcessingContext.permit?.cancellation,
+                verifiedExcerptMedia: overlap.rechecking(verifiedMedia, for: batch, queries: transcriptionQueries)
+            ) else { return lostSelection() }
         } catch is CancellationError {
             return .deferred
         } catch {
