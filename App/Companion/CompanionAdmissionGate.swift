@@ -1,4 +1,5 @@
 import Foundation
+import Processing
 import Shared
 
 /// A route is established by the durable enrolment transition, never inferred
@@ -21,6 +22,42 @@ final class LocalReviewAuthority: @unchecked Sendable {
     private var active: BackgroundProcessingPermit?
     private var retired = false
 
+    // Two lane names at most. No recording, path, media or stale cursor
+    // survives a completed permit or crosses a change in ownership.
+    private var missedChecks: [(lane: AudioReviewPriority.Lane, expires: ContinuousClock.Instant)] = []
+
+    func missedRetry(for permit: BackgroundProcessingPermit, now: ContinuousClock.Instant = .now)
+        -> AudioReviewPriority.Lane? {
+        lock.withLock {
+            guard route == .standalone, !retired, active?.id == permit.id,
+                  active?.cancellation === permit.cancellation, !permit.cancellation.isCancelled else { return nil }
+            missedChecks.removeAll { $0.expires <= now }
+            return missedChecks.first?.lane
+        }
+    }
+
+    func recordMissedCheck(_ lane: AudioReviewPriority.Lane, permit: BackgroundProcessingPermit,
+                           committed: Bool, shortDeadline: Bool, retrySubmitted: Bool = false,
+                           now: ContinuousClock.Instant = .now) {
+        guard lane == .missedQuality || lane == .missedContext else { return }
+        lock.withLock {
+            guard route == .standalone, !retired, active?.id == permit.id,
+                  active?.cancellation === permit.cancellation else { return }
+            missedChecks.removeAll { $0.expires <= now }
+            let previous = missedChecks.first { $0.lane == lane }
+            missedChecks.removeAll { $0.lane == lane }
+            // Even an interrupted retry has used the one extra opportunity.
+            // Leave actual recording completion to the durable review state.
+            guard !committed, !retrySubmitted else { return }
+            if shortDeadline {
+                missedChecks.append((lane, now.advanced(by: .seconds(1_800))))
+            } else if let previous {
+                // A cooling file or empty selection must not block the other pass.
+                missedChecks.append(previous)
+            }
+        }
+    }
+
     let earlier: EarlierRecordingReview?
 
     init(_ route: LocalReviewRoute, earlier: EarlierRecordingReview? = nil) {
@@ -34,7 +71,8 @@ final class LocalReviewAuthority: @unchecked Sendable {
         try Task.checkCancellation()
         let request = try lock.withLock {
             guard !retired, waiting == nil, active == nil else { throw CancellationError() }
-            let request = Task { try await governor.acquire(.localAudioRefinement) }
+            let standalone = route == .standalone ? admission : nil
+            let request = Task { try await governor.acquire(.localAudioRefinement, standalone: standalone) }
             waiting = request
             return request
         }
@@ -61,6 +99,7 @@ final class LocalReviewAuthority: @unchecked Sendable {
     func retire() {
         lock.withLock {
             retired = true
+            missedChecks.removeAll()
             admission.closeAdmission()
             waiting?.cancel()
             active?.cancellation.cancel()

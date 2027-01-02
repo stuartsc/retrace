@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import Processing
 import Shared
 @testable import App
 
@@ -856,6 +857,499 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
             await governor.release(try XCTUnwrap(admitted, "\(outcome) must leave short pauses available"))
             await governor.close()
         }
+    }
+
+    func testMissedRetryTracksOnlyTwoPassesForOneStandaloneOwner() {
+        let origin = ContinuousClock.now
+        let owner = LocalReviewAuthority(.standalone)
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        let different = BackgroundProcessingPermit(id: permit.id, threadCount: 1)
+        XCTAssertTrue(owner.begin(permit))
+        func remember(_ lane: AudioReviewPriority.Lane) {
+            owner.recordMissedCheck(lane, permit: permit, committed: false, shortDeadline: true, now: origin)
+        }
+        remember(.recentContext)
+        owner.recordMissedCheck(.missedQuality, permit: different, committed: false, shortDeadline: true)
+        XCTAssertNil(owner.missedRetry(for: permit, now: origin))
+        remember(.missedQuality)
+        remember(.missedContext)
+        remember(.missedContext)
+        XCTAssertEqual(owner.missedRetry(for: permit, now: origin), .missedQuality)
+        XCTAssertNil(owner.missedRetry(for: different, now: origin))
+        owner.recordMissedCheck(.missedQuality, permit: permit, committed: false, shortDeadline: false, now: origin)
+        XCTAssertEqual(owner.missedRetry(for: permit, now: origin), .missedContext)
+        owner.recordMissedCheck(.missedContext, permit: permit, committed: true, shortDeadline: false, now: origin)
+        XCTAssertEqual(owner.missedRetry(for: permit, now: origin), .missedQuality)
+        owner.finish(permit)
+        XCTAssertNil(owner.missedRetry(for: permit, now: origin))
+        let next = BackgroundProcessingPermit(threadCount: 1)
+        XCTAssertTrue(owner.begin(next))
+        XCTAssertEqual(owner.missedRetry(for: next, now: origin.advanced(by: .seconds(1799))), .missedQuality)
+        XCTAssertNil(owner.missedRetry(for: next, now: origin.advanced(by: .seconds(1800))))
+        owner.recordMissedCheck(.missedQuality, permit: next, committed: false, shortDeadline: true)
+        owner.recordMissedCheck(.missedQuality, permit: next, committed: false, shortDeadline: false, retrySubmitted: true)
+        XCTAssertNil(owner.missedRetry(for: next), "A failed but submitted retry must not monopolise future grants")
+        owner.recordMissedCheck(.missedQuality, permit: next, committed: false, shortDeadline: true)
+        owner.retire()
+        XCTAssertNil(owner.missedRetry(for: next))
+
+        let paired = LocalReviewAuthority(.recoveryOnly)
+        let other = BackgroundProcessingPermit(threadCount: 1)
+        XCTAssertTrue(paired.begin(other))
+        paired.recordMissedCheck(.missedQuality, permit: other, committed: false, shortDeadline: true)
+        XCTAssertNil(paired.missedRetry(for: other))
+        paired.retire()
+    }
+
+    func testShortReviewRecoveryWaitsForRestAndIdleThenLetsFiftySecondReviewFinish() async throws {
+        let clock = QuietGrantClock()
+        let grant = ConsumableBackgroundGrant()
+        let governor = BackgroundProcessingGovernor(scheduler: grant, monotonicNow: { clock.now })
+        try await deferSubmittedShortReviews(governor, clock: clock)
+        grant.finish(deferred: true)
+
+        clock.advance(14)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+        let resting = try await governor.tryAcquire(.localAudioRefinement)
+        XCTAssertNil(resting, "Recovery keeps the ordinary rest")
+        clock.advance(1)
+        for idle in [10.0, 59.0] {
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: idle))
+            let tooSoon = try await governor.tryAcquire(.localAudioRefinement)
+            XCTAssertNil(tooSoon, "Recovery waits for sixty seconds of input idle")
+        }
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+        let admission = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(admission, "Healthy idle can admit recovery without a macOS grant")
+        XCTAssertEqual(permit.threadCount, 1)
+        await governor.noteAutomaticReviewSubmitted(permit)
+
+        clock.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75))
+        XCTAssertFalse(permit.cancellation.isCancelled)
+        clock.advance(35)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 110))
+        XCTAssertFalse(permit.cancellation.isCancelled)
+        let timely = await governor.canVouchForShortReview(permit)
+        XCTAssertFalse(timely, "A long result cannot prove the short-turn speed")
+        await governor.noteRecentReviewCommitted(permit)
+        let rest = await governor.finishAutomaticReview(permit)
+        XCTAssertEqual(rest, .seconds(15))
+        clock.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 125))
+        let consumed = try await governor.tryAcquire(.localAudioRefinement)
+        XCTAssertNil(consumed, "The long success uses the one recovery")
+        await governor.close()
+    }
+
+    func testShortReviewRecoveryRequiresCurrentHeadroomMainsAndNoPressure() async throws {
+        enum Block: CaseIterable {
+            case battery, lowPower, heat, hardPressure, spool, appLoad, hostLoad, stale, missing
+        }
+        for block in Block.allCases {
+            let clock = QuietGrantClock()
+            let unplugged = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                         monotonicNow: { clock.now },
+                                                         reviewOnMains: { unplugged.now == 0 })
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            if block == .battery { unplugged.advance(1) }
+            if block == .spool { await governor.setOriginalSpoolPressure(true) }
+            let sample = block == .missing ? ResourceUsageSnapshot.unavailable :
+                cpuSample(cpu: block == .appLoad ? 20 : 12, system: block == .hostLoad ? 50 : 25,
+                          uptime: clock.now - (block == .stale ? 4 : 0))
+            await governor.updateEnvironment(.init(idleSeconds: 60, lowPowerMode: block == .lowPower,
+                                                   pressureAllowsProcessing: block != .hardPressure,
+                                                   resourceUsage: sample, heldBackByHeat: block == .heat))
+            let blocked = try await governor.tryAcquire(.localAudioRefinement)
+            XCTAssertNil(blocked, "\(block) must block recovery")
+            if block == .battery { unplugged.advance(-1) }
+            if block == .spool { await governor.setOriginalSpoolPressure(false) }
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let ready = try await governor.tryAcquire(.localAudioRefinement)
+            await governor.release(try XCTUnwrap(ready, "Denied probes cannot consume recovery"))
+            await governor.close()
+        }
+    }
+
+    func testShortReviewRecoveryOnlyStartsWithTheFullMinuteLeftInTheDeferral() async throws {
+        for elapsed in [240.0, 241.0] {
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                         monotonicNow: { clock.now })
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(elapsed)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let admission = try await governor.tryAcquire(.localAudioRefinement)
+            if elapsed == 240 {
+                let permit = try XCTUnwrap(admission)
+                clock.advance(60)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 120))
+                XCTAssertTrue(permit.cancellation.isCancelled)
+                await governor.release(permit)
+            } else {
+                XCTAssertNil(admission)
+                clock.advance(300 - elapsed)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 119))
+                let probe = try await governor.tryAcquire(.localAudioRefinement)
+                let ordinary = try XCTUnwrap(probe, "The ordinary short turn returns when deferral ends")
+                clock.advance(15)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 134))
+                XCTAssertTrue(ordinary.cancellation.isCancelled)
+                await governor.release(ordinary)
+            }
+            await governor.close()
+        }
+    }
+
+    func testShortReviewRecoveryFinishesWithOverdueBacklogButReleasesToIt() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                    monotonicNow: { clock.now })
+        try await deferSubmittedShortReviews(governor, clock: clock)
+        // The first-pass worker queues the next saved batch even during its 30 s rest.
+        let first = try await governor.acquire(.overdueTranscription)
+        await governor.release(first)
+        let backlog = Task { try await governor.acquire(.overdueTranscription) }
+        defer { backlog.cancel() }
+        try await waitForQueue(governor, count: 1)
+        clock.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 65))
+        let offer = try await governor.tryAcquire(.localAudioRefinement)
+        let recovery = try XCTUnwrap(offer, "An old batch in its pacing rest cannot monopolise the queue")
+        await governor.noteAutomaticReviewSubmitted(recovery)
+        clock.advance(50)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 115))
+        XCTAssertFalse(recovery.cancellation.isCancelled)
+        let rest = await governor.finishAutomaticReview(recovery)
+        XCTAssertEqual(rest, .seconds(15))
+        let next = await governor.snapshot()
+        XCTAssertEqual(next.activeKind, .overdueTranscription)
+        XCTAssertEqual(next.waitingCount, 0)
+        if next.activeKind == .overdueTranscription {
+            let permit = try await backlog.value
+            await governor.release(permit)
+        }
+        await governor.close()
+    }
+
+    func testShortReviewRecoveryWaitsBehindQueuedFirstPassEvenDuringItsPacingRest() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                     monotonicNow: { clock.now })
+        try await deferSubmittedShortReviews(governor, clock: clock)
+        let first = try await governor.acquire(.recentTranscription)
+        await governor.release(first)
+        let waiting = Task { try await governor.acquire(.recentTranscription) }
+        try await waitForQueue(governor, count: 1)
+        clock.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+        let blocked = try await governor.tryAcquire(.localAudioRefinement)
+        XCTAssertNil(blocked)
+        waiting.cancel()
+        do { _ = try await waiting.value; XCTFail("The first pass is still resting") } catch is CancellationError {}
+        let recovery = try await governor.tryAcquire(.localAudioRefinement)
+        await governor.release(try XCTUnwrap(recovery, "Pending priority work did not consume the recovery"))
+        await governor.close()
+    }
+
+    func testShortReviewRecoveryFencesNativeAndSQLiteChecksAcrossSleepWithoutASamplerTick() async throws {
+        let awake = QuietGrantClock(), asleep = QuietGrantClock()
+        let events = AutomaticReviewEvents()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+            monotonicNow: { awake.now }, reviewSampleTime: { awake.now + asleep.now },
+            reviewLog: { events.append($0) })
+        try await deferSubmittedShortReviews(governor, clock: awake)
+        awake.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(awake.now, idle: 60))
+        let offer = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(offer)
+        await governor.noteAutomaticReviewSubmitted(permit)
+        awake.advance(4)
+        XCTAssertFalse(permit.cancellation.isCancelled)
+        asleep.advance(57)
+        // Neither a resumed task nor a resumed SQLite writer can assume the sampler ran first.
+        XCTAssertTrue(permit.cancellation.isCancelled)
+        await governor.release(permit)
+        XCTAssertTrue(events.values.contains(.revoked(reason: .timeout, elapsedMs: 4_000)))
+        await governor.close()
+    }
+
+    func testShortReviewRecoverySurvivesItsOwnAppCPUThenExpiresAtSixtySeconds() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                     monotonicNow: { clock.now })
+        try await deferSubmittedShortReviews(governor, clock: clock)
+        clock.advance(15)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+        let admission = try await governor.tryAcquire(.localAudioRefinement)
+        let permit = try XCTUnwrap(admission)
+        await governor.noteAutomaticReviewSubmitted(permit)
+        clock.advance(59)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 119, app: 70, host: 55))
+        XCTAssertFalse(permit.cancellation.isCancelled, "App CPU alone does not revoke its bounded turn")
+        clock.advance(1)
+        await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 120, app: 70))
+        XCTAssertTrue(permit.cancellation.isCancelled, "The deadline applies without a waiting first pass")
+        _ = await governor.finishAutomaticReview(permit)
+        for elapsed in 1...60 {
+            clock.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 120 + Double(elapsed)))
+        }
+        let retry = try await governor.tryAcquire(.localAudioRefinement)
+        XCTAssertNil(retry, "A timeout cannot rearm recovery")
+        await governor.close()
+    }
+
+    func testShortReviewRecoveryImmediatelyYieldsToNewWorkAndUnsafeConditions() async throws {
+        enum Interruption: CaseIterable {
+            case quietPreview, live, fresh, freshOCR, recent, urgent, manual, input, heat, battery
+            case lowPower, hardPressure, spool, hostPressure, stale, missing
+        }
+        for interruption in Interruption.allCases {
+            let clock = QuietGrantClock()
+            let unplugged = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                                                         monotonicNow: { clock.now },
+                                                         reviewOnMains: { unplugged.now == 0 })
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let admission = try await governor.tryAcquire(.localAudioRefinement)
+            let permit = try XCTUnwrap(admission)
+            let queued: Task<BackgroundProcessingPermit, Error>?
+            clock.advance(1)
+            switch interruption {
+            case .fresh: queued = Task { try await governor.acquire(.freshTranscription) }
+            case .freshOCR: queued = Task { try await governor.acquire(.freshOCR) }
+            case .recent: queued = Task { try await governor.acquire(.recentTranscription) }
+            case .urgent: queued = Task { try await governor.acquire(.conversationOverlap) }
+            case .manual: queued = Task {
+                try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+                    try await governor.acquire(.refinement)
+                }
+            }
+            default: queued = nil
+            }
+            if let queued {
+                try await waitForQueue(governor, count: 1)
+                queued.cancel()
+                do { _ = try await queued.value; XCTFail("Recovery still owns the slot") } catch is CancellationError {}
+            } else {
+                if interruption == .battery { unplugged.advance(1) }
+                if interruption == .quietPreview {
+                    let quiet = try await governor.tryAcquireQuietPreview()
+                    XCTAssertNil(quiet)
+                    XCTAssertFalse(permit.cancellation.isCancelled, "Unconfirmed speech cannot revoke recovery")
+                    await governor.livePreviewSpeechWindowArrived()
+                }
+                if interruption == .live { await governor.livePreviewSpeechWindowArrived() }
+                if interruption == .spool { await governor.setOriginalSpoolPressure(true) }
+                let sample = interruption == .missing ? nil :
+                    cpuSample(cpu: 12, system: interruption == .hostPressure ? 90 : 25,
+                              uptime: clock.now - (interruption == .stale ? 4 : 0))
+                await governor.updateEnvironment(.init(idleSeconds: interruption == .input ? 0 : 61,
+                                                       lowPowerMode: interruption == .lowPower,
+                                                       pressureAllowsProcessing: interruption != .hardPressure,
+                                                       resourceUsage: sample, heldBackByHeat: interruption == .heat))
+            }
+            XCTAssertTrue(permit.cancellation.isCancelled, "\(interruption) must revoke recovery immediately")
+            await governor.release(permit)
+            if interruption == .battery { unplugged.advance(-1) }
+            if interruption == .spool { await governor.setOriginalSpoolPressure(false) }
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 76))
+            let retry = try await governor.tryAcquire(.localAudioRefinement)
+            XCTAssertNil(retry, "Cancellation must not rearm recovery")
+            await governor.close()
+        }
+    }
+
+    func testCommittedRecoveryCanEarnOneBoundedFollowUpAtEitherDurationBoundary() async throws {
+        enum FollowUpEnd: CaseIterable { case deadline, committed, quickRecent, firstPass }
+        for end in FollowUpEnd.allCases {
+            let duration = end == .deadline ? 15.0 : 30.0
+            let clock = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                monotonicNow: { clock.now }, reviewSampleTime: { clock.now }, reviewOnMains: { true })
+            let owner = LocalReviewAuthority(.standalone)
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let first = try await beginOwnedReview(owner, governor: governor)
+            await governor.noteAutomaticReviewSubmitted(first)
+            clock.advance(duration)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60 + duration))
+            await governor.noteDurableReviewCommitted(first)
+            owner.finish(first)
+            let rest = await governor.finishAutomaticReview(first)
+            XCTAssertEqual(rest, .seconds(15))
+
+            clock.advance(14)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 74 + duration))
+            try await assertOwnedReviewBlocked(owner, governor: governor, "Follow-up must wait for the full rest")
+            clock.advance(1)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75 + duration))
+            let followUp = try await beginOwnedReview(owner, governor: governor)
+            XCTAssertEqual(followUp.threadCount, 1)
+            await governor.noteAutomaticReviewSubmitted(followUp)
+            var firstPass: Task<BackgroundProcessingPermit, Error>?
+            switch end {
+            case .deadline:
+                clock.advance(29)
+                XCTAssertFalse(followUp.cancellation.isCancelled)
+                clock.advance(1)
+                XCTAssertTrue(followUp.cancellation.isCancelled, "The follow-up expires without another sampler tick")
+            case .committed, .quickRecent:
+                let secondDuration = end == .quickRecent ? 4.0 : 20.0
+                clock.advance(secondDuration)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 105 + secondDuration))
+                await governor.noteDurableReviewCommitted(followUp)
+                if end == .quickRecent { await governor.noteRecentReviewCommitted(followUp) }
+                XCTAssertFalse(followUp.cancellation.isCancelled)
+            case .firstPass:
+                firstPass = Task { try await governor.acquire(.recentTranscription) }
+                try await waitForQueue(governor, count: 1)
+                XCTAssertTrue(followUp.cancellation.isCancelled, "Recent speech must interrupt the follow-up")
+            }
+            owner.finish(followUp)
+            _ = await governor.finishAutomaticReview(followUp)
+            if let firstPass { await governor.release(try await firstPass.value) }
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 155))
+            try await assertOwnedReviewBlocked(owner, governor: governor, "A follow-up cannot earn another turn")
+            await governor.close()
+        }
+    }
+
+    func testRecoveryFollowUpRequiresThirtySecondsInTheOriginalWindowAndTheSameOwner() async throws {
+        for delay in [15.0, 16.0] {
+            let clock = QuietGrantClock(), unplugged = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                monotonicNow: { clock.now }, reviewSampleTime: { clock.now }, reviewOnMains: { unplugged.now == 0 })
+            let owner = LocalReviewAuthority(.standalone)
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(240)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let first = try await beginOwnedReview(owner, governor: governor)
+            await governor.noteAutomaticReviewSubmitted(first)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75))
+            await governor.noteDurableReviewCommitted(first)
+            owner.finish(first)
+            _ = await governor.finishAutomaticReview(first)
+
+            clock.advance(delay)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 75 + delay))
+            if delay == 15 {
+                try await assertOwnedReviewBlocked(LocalReviewAuthority(.standalone), governor: governor,
+                                                   "A replacement owner cannot use the follow-up")
+                try await assertOwnedReviewBlocked(LocalReviewAuthority(.recoveryOnly), governor: governor,
+                                                   "A paired review cannot use the follow-up")
+                unplugged.advance(1)
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The follow-up requires mains power")
+                unplugged.advance(-1)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 59))
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The follow-up requires sixty seconds idle")
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 90, app: 20))
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The follow-up requires available CPU headroom")
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 90))
+                let followUp = try await beginOwnedReview(owner, governor: governor)
+                clock.advance(29)
+                XCTAssertFalse(followUp.cancellation.isCancelled)
+                clock.advance(1)
+                XCTAssertTrue(followUp.cancellation.isCancelled, "The original window ends at exactly 300 seconds")
+                owner.finish(followUp)
+                _ = await governor.finishAutomaticReview(followUp)
+            } else {
+                try await assertOwnedReviewBlocked(owner, governor: governor, "The original window has only 29 seconds left")
+                clock.advance(29)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 120))
+                let ordinary = try await beginOwnedReview(owner, governor: governor)
+                clock.advance(15)
+                await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 135))
+                XCTAssertTrue(ordinary.cancellation.isCancelled, "Ordinary short turns return after the window")
+                owner.finish(ordinary)
+                _ = await governor.finishAutomaticReview(ordinary)
+            }
+            await governor.close()
+        }
+    }
+
+    func testUnqualifiedRecoveryCannotEarnAFollowUp() async throws {
+        enum Outcome: CaseIterable { case tooShort, tooLong, notSubmitted, notCommitted, sleep, firstPass }
+        for outcome in Outcome.allCases {
+            let clock = QuietGrantClock(), sleep = QuietGrantClock()
+            let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(),
+                monotonicNow: { clock.now }, reviewSampleTime: { clock.now + sleep.now }, reviewOnMains: { true })
+            let owner = LocalReviewAuthority(.standalone)
+            try await deferSubmittedShortReviews(governor, clock: clock)
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now, idle: 60))
+            let first = try await beginOwnedReview(owner, governor: governor)
+            if outcome != .notSubmitted { await governor.noteAutomaticReviewSubmitted(first) }
+
+            let duration = outcome == .tooShort ? 14.0 : outcome == .tooLong ? 31.0 : 20.0
+            clock.advance(duration)
+            if outcome == .sleep { sleep.advance(1) }
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now + sleep.now, idle: 60 + duration))
+            var firstPass: Task<BackgroundProcessingPermit, Error>?
+            if outcome == .firstPass {
+                firstPass = Task { try await governor.acquire(.recentTranscription) }
+                try await waitForQueue(governor, count: 1)
+                XCTAssertTrue(first.cancellation.isCancelled)
+            }
+            if outcome != .notCommitted { await governor.noteDurableReviewCommitted(first) }
+            owner.finish(first)
+            _ = await governor.finishAutomaticReview(first)
+            if let firstPass { await governor.release(try await firstPass.value) }
+
+            clock.advance(15)
+            await governor.updateEnvironment(quietReviewEnvironment(clock.now + sleep.now, idle: 100))
+            try await assertOwnedReviewBlocked(owner, governor: governor, "\(outcome) must not earn a follow-up")
+            await governor.close()
+        }
+    }
+
+    private func beginOwnedReview(_ owner: LocalReviewAuthority, governor: BackgroundProcessingGovernor) async throws
+        -> BackgroundProcessingPermit {
+        let permit = try await sampleOwnedReviewAdmission(owner, governor: governor)
+        let admitted = try XCTUnwrap(permit)
+        XCTAssertTrue(owner.begin(admitted))
+        return admitted
+    }
+
+    private func assertOwnedReviewBlocked(_ owner: LocalReviewAuthority, governor: BackgroundProcessingGovernor,
+                                          _ message: String) async throws {
+        if let admitted = try await sampleOwnedReviewAdmission(owner, governor: governor) {
+            await governor.release(admitted)
+            XCTFail(message)
+        }
+    }
+
+    private func sampleOwnedReviewAdmission(_ owner: LocalReviewAuthority, governor: BackgroundProcessingGovernor) async throws
+        -> BackgroundProcessingPermit? {
+        let request = Task { try await owner.acquire(from: governor) }
+        for _ in 0..<100 {
+            let state = await governor.snapshot()
+            if state.activeKind == .localAudioRefinement { return try await request.value }
+            if state.waitingCount == 1 {
+                request.cancel()
+                do { return try await request.value } catch is CancellationError { return nil }
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        request.cancel()
+        XCTFail("Owned review was neither admitted nor queued")
+        do { return try await request.value } catch is CancellationError { return nil }
+    }
+
+    private func deferSubmittedShortReviews(_ governor: BackgroundProcessingGovernor,
+                                            clock: QuietGrantClock) async throws {
+        _ = try await timeOutSubmittedShortReview(governor, clock: clock)
+        clock.advance(15)
+        _ = try await timeOutSubmittedShortReview(governor, clock: clock)
     }
 
     private func timeOutSubmittedShortReview(_ governor: BackgroundProcessingGovernor,
@@ -1912,6 +2406,105 @@ final class BackgroundProcessingGovernorTests: XCTestCase {
         .init(observedAt: Date(), sampleUptime: uptime, cpuPercent: cpu,
               systemCPUPercent: system, systemFiveSecondCPUPercent: system, logicalCoreCount: 10,
               oneMinute: .init(cpuPercent: cpu, sampledSeconds: 60, elapsedSeconds: 60), isCurrent: true)
+    }
+
+    private func dashboardTurn(_ governor: BackgroundProcessingGovernor) async throws -> BackgroundProcessingPermit {
+        try await BackgroundProcessingContext.$explicitRequest.withValue(true) {
+            try await governor.acquire(.dashboardRefresh)
+        }
+    }
+
+    private func expectDashboardDeferral(_ governor: BackgroundProcessingGovernor) async throws {
+        do {
+            let turn = try await dashboardTurn(governor)
+            await governor.release(turn)
+            XCTFail("A manual refresh must leave capacity for speech and respect pressure")
+        } catch ManualAudioWorkError.busy {}
+    }
+
+    func testDashboardYieldsToActualSpeechButNotAQuietProbeAndJoinsBeforeReuse() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+        let refresh = try await dashboardTurn(governor)
+        let probe = try await governor.tryAcquireQuietPreview()
+        XCTAssertNil(probe)
+        XCTAssertFalse(refresh.cancellation.isCancelled)
+        let next = Task { try await governor.acquire(.livePreview) }
+        try await waitForQueue(governor, count: 1)
+        XCTAssertTrue(refresh.cancellation.isCancelled)
+        let blocked = await governor.snapshot()
+        XCTAssertEqual(blocked.activeKind, .dashboardRefresh)
+        await governor.release(refresh)
+        let speech = try await next.value
+        try await expectDashboardDeferral(governor)
+        XCTAssertFalse(speech.cancellation.isCancelled)
+        await governor.release(speech)
+        try await expectDashboardDeferral(governor)
+        clock.advance(3)
+        let second = try await dashboardTurn(governor)
+        await governor.yieldToDictation()
+        XCTAssertTrue(second.cancellation.isCancelled)
+        await governor.release(second)
+        try await expectDashboardDeferral(governor)
+        await governor.close()
+    }
+
+    func testDashboardCannotDisplaceLiveEvenWithProcessNowOrSpendPastOneMinute() async throws {
+        let clock = QuietGrantClock()
+        let governor = BackgroundProcessingGovernor(scheduler: ConsumableBackgroundGrant(), monotonicNow: { clock.now })
+        await governor.updateEnvironment(.init(idleSeconds: 0))
+        await governor.setProcessNow(true)
+        let speech = try await governor.acquire(.livePreview)
+        try await expectDashboardDeferral(governor)
+        XCTAssertFalse(speech.cancellation.isCancelled)
+        await governor.release(speech)
+        let refresh = try await dashboardTurn(governor)
+        clock.advance(59)
+        XCTAssertFalse(refresh.cancellation.isCancelled)
+        clock.advance(1)
+        XCTAssertTrue(refresh.cancellation.isCancelled)
+        await governor.release(refresh)
+        let again = try await dashboardTurn(governor)
+        await governor.livePreviewSpeechWindowArrived()
+        XCTAssertTrue(again.cancellation.isCancelled)
+        await governor.release(again)
+        clock.advance(3)
+        await governor.livePreviewSpeechWindowArrived()
+        // Voice detection precedes the first eligible packet even with Process now.
+        try await expectDashboardDeferral(governor)
+        clock.advance(3)
+        let afterPause = try await dashboardTurn(governor)
+        await governor.release(afterPause)
+        await governor.close()
+    }
+
+    func testDashboardDefersDuringThermalOrHostPressureAndWithdrawsWaitingRequest() async throws {
+        let governor = BackgroundProcessingGovernor(observeSystem: false)
+        await governor.updateEnvironment(.init(idleSeconds: 0, heldBackByHeat: true))
+        try await expectDashboardDeferral(governor)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40)))
+        let refresh = try await dashboardTurn(governor)
+        await governor.updateEnvironment(.init(idleSeconds: 0, resourceUsage: cpuSample(cpu: 40, system: 90, uptime: 2)))
+        XCTAssertTrue(refresh.cancellation.isCancelled)
+        await governor.release(refresh)
+        try await expectDashboardDeferral(governor)
+        await governor.close()
+
+        let other = BackgroundProcessingGovernor(observeSystem: false)
+        let held = try await other.acquire(.freshOCR)
+        let queued = Task { try await self.dashboardTurn(other) }
+        try await waitForQueue(other, count: 1)
+        await other.livePreviewSpeechWindowArrived()
+        do {
+            _ = try await queued.value
+            XCTFail("A queued refresh cannot interrupt speech")
+        } catch ManualAudioWorkError.busy {}
+        let state = await other.snapshot()
+        XCTAssertEqual(state.waitingCount, 0)
+        XCTAssertEqual(state.activeKind, .freshOCR)
+        await other.release(held)
+        await other.close()
     }
 
     func testExplicitRequestRunsDuringInteractionAndCancellationReleasesSharedSlot() async throws {

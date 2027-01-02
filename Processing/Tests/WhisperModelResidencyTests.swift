@@ -138,7 +138,7 @@ final class WhisperModelResidencyTests: XCTestCase {
         let path = try Self.requiredEnvironment("RETRACE_WHISPER_WORD_TEST_MODEL_PATH")
         let audio = try Self.authoredReviewAudio()
         for trial in [false, true] {
-            let service = WhisperCppTranscriptionService(modelPath: path, useGPU: false, reviewEncoderReuseTrial: trial)
+            let service = WhisperCppTranscriptionService(modelPath: path, useGPU: false, reviewEncoder: trial ? .trial : .stock)
             try await service.initialize()
             for closeScheduler in [true, false] {
                 let grant = NativeMutationFence()
@@ -176,7 +176,7 @@ final class WhisperModelResidencyTests: XCTestCase {
         // Even the shipped decoder can change scores between calls 1 and 2.
         func sequence(trial: Bool) async throws -> [DetailedTranscriptionResult] {
             let service = WhisperCppTranscriptionService(modelPath: modelPath, samplingStrategy: .beamSearch(beamSize: 5),
-                useGPU: false, reviewEncoderReuseTrial: trial)
+                useGPU: false, reviewEncoder: trial ? .trial : .stock)
             try await service.initialize()
             addTeardownBlock { await service.cleanup() }
             let automaticSubmission = await observeReviewEncoderSubmission(service,
@@ -233,7 +233,7 @@ final class WhisperModelResidencyTests: XCTestCase {
         let warm = try await runAuthoredReview(audio, service: stock, prompt: nil)
         await stock.cleanup()
 
-        let trial = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false, reviewEncoderReuseTrial: true)
+        let trial = WhisperCppTranscriptionService(modelPath: modelPath, useGPU: false, reviewEncoder: .trial)
         try await trial.initialize()
         addTeardownBlock { await trial.cleanup() }
 

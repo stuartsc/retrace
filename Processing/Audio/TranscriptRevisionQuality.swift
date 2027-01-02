@@ -603,6 +603,33 @@ public struct TranscriptRevisionQuality: Sendable {
             && !modalVerbs.contains(value) && !corroborationProtectedWords.contains(value)
     }
 
+    /// Never add a name, a compound or a sentence break on weaker support.
+    static func admitsPlainInsertion(_ field: Substring) -> Bool {
+        field.allSatisfy(\.isLowercase) && eligibleChoice(field)
+    }
+
+    /// An exact, double-read following insertion must be prose rather than a
+    /// lowercased name or words that could carry prompt instructions.
+    static func admitsCorroboratedFollowingInsertion(_ field: Substring, in text: String) -> Bool {
+        isContentWord(field, in: text) && !hasPromptLanguage(tokens(text).map(\.value))
+    }
+
+    /// A word already present in both saved and reread text can be weak
+    /// support only if it does not carry a name, quantity or commitment.
+    static func admitsWeakFollowingSupport(_ field: Substring, in text: String) -> Bool {
+        let parsed = tokens(String(field))
+        let spelling = field.trimmingCharacters(in: .punctuationCharacters)
+        guard parsed.count == 1, let word = parsed.first, !word.protected,
+              eligibleChoice(spelling[...]), !hasPromptLanguage(tokens(text).map(\.value)) else { return false }
+        guard spelling.first?.isUppercase == true else { return true }
+        guard let start = field.firstIndex(where: \.isLetter) else { return false }
+        let tagger = NLTagger(tagSchemes: [.nameTypeOrLexicalClass])
+        tagger.string = text
+        let tag = tagger.tag(at: start, unit: .word, scheme: .nameTypeOrLexicalClass).0
+        return tag == .verb || tag == .adjective || tag == .adverb || tag == .pronoun || tag == .determiner ||
+            tag == .preposition || tag == .conjunction || tag == .interjection
+    }
+
     /// A listener can compare a single local disagreement even if the beginning of the
     /// recording was re-segmented. Only the independently corroborated word is offered.
     /// No permission to publish text or infer a missing timestamp is returned here.

@@ -7,7 +7,7 @@ import Storage
 public struct AudioRefinementMediaReader: Sendable {
     let agreement: ExcerptReadingAgreement?
     let privacyPermit: @Sendable () throws -> NativeMutationFence?
-    private let read: @Sendable (String, AudioSource) async throws -> (AudioMediaManifest, Data)
+    fileprivate let read: @Sendable (String, AudioSource) async throws -> (AudioMediaManifest, Data)
     private let authorizeLegacy: @Sendable (DateInterval) async throws -> Void
 
     public init(agreement: ExcerptReadingAgreement? = nil,
@@ -50,6 +50,71 @@ public struct AudioRefinementMediaReader: Sendable {
         }
         try BackgroundProcessingContext.checkCancellation()
         return (audio, nil, manifest)
+    }
+
+    struct FollowingFiles: Sendable {
+        let target: AudioMediaManifest
+        let neighbour: AudioMediaManifest
+        let targetVersion: SavedAACVersion
+        let neighbourVersion: SavedAACVersion
+        let current: @Sendable () -> Bool
+    }
+
+    /// This is a second proof, never a second input to recognition. Reopen
+    /// both registrations after inference. File versions and the privacy
+    /// epoch remain testable synchronously through native submit and COMMIT.
+    func followingFiles(for cue: AudioTranscriptionQueries.SavedFollowing,
+                        recording: AudioTranscriptionQueries.RefinementRecording,
+                        original: AudioMediaManifest, root: URL, version: SavedAACVersion,
+                        privacy: NativeMutationFence) async throws -> FollowingFiles? {
+        func clock(_ manifest: AudioMediaManifest) -> LiveAudioSampleIdentity? {
+            guard manifest.source == recording.source, manifest.nativeStoreID == cue.store,
+                  manifest.sourceRanges.count == 1, let slice = manifest.sourceRanges.first,
+                  slice.batchStartSample == 0, slice.source.isValid,
+                  slice.source.sampleRate == manifest.sampleRate, slice.source.sampleCount == manifest.frameCount,
+                  manifest.privacySampleMap?.boot == original.privacySampleMap?.boot else { return nil }
+            if let map = manifest.privacySampleMap {
+                guard map.frames(in: 0..<UInt64.max, boot: map.boot, frameCount: manifest.frameCount) == 0..<manifest.frameCount
+                else { return nil }
+            }
+            return slice.source
+        }
+        guard !AudioTranscriptionQueries.automaticRecoveryOnly, AudioTranscriptionQueries.earlierReview == nil,
+              let a = clock(original), cue.path != original.relativePath, cue.path.hasPrefix("audio/"),
+              !cue.path.split(separator: "/", omittingEmptySubsequences: false).contains(where: {
+                  $0.isEmpty || $0 == "." || $0 == ".."
+              }) else { return nil }
+        try BackgroundProcessingContext.checkCancellation()
+        try privacy.withAdmission {}
+        let laterURL = root.appendingPathComponent(cue.path)
+        let firstURL = root.appendingPathComponent(original.relativePath)
+        guard let laterVersion = SavedAACVersion(laterURL),
+              version.device != laterVersion.device || version.inode != laterVersion.inode else { return nil }
+        let later = try await read(cue.path, recording.source).0
+        guard let b = clock(later), later.relativePath.utf8.elementsEqual(cue.path.utf8),
+              original.id != later.id, a.continuityID == b.continuityID,
+              a.recordingGeneration == b.recordingGeneration, a.approximateOrigin == b.approximateOrigin,
+              a.startSample + a.sampleCount <= b.startSample, b.startSample - a.startSample <= 30 * 16_000,
+              abs(cue.start.timeIntervalSince(recording.startTime) -
+                  Double(b.startSample - a.startSample) / 16_000) <= 0.002,
+              cue.row.startTime >= cue.start, cue.row.endTime > cue.row.startTime,
+              cue.row.endTime.timeIntervalSince(cue.start) <= Double(b.sampleCount) / 16_000 + 0.001 else { return nil }
+        let current: @Sendable () -> Bool = {
+            AudioRefinementMediaReader.accessIsCurrent(privacy) &&
+                SavedAACVersion(firstURL) == version && SavedAACVersion(laterURL) == laterVersion
+        }
+        guard current() else { return nil }
+        return .init(target: original, neighbour: later, targetVersion: version,
+                     neighbourVersion: laterVersion, current: current)
+    }
+
+    func confirmFollowingFiles(_ files: FollowingFiles) async throws -> Bool {
+        guard files.current() else { return false }
+        for manifest in [files.target, files.neighbour] {
+            try BackgroundProcessingContext.checkCancellation()
+            guard try await read(manifest.relativePath, manifest.source).0 == manifest else { return false }
+        }
+        return files.current()
     }
 
     static func accessIsCurrent(_ fence: NativeMutationFence?) -> Bool {
@@ -179,7 +244,13 @@ enum LocalAudioRefinementDecode {
     static func willSubmitNativeReview() throws -> Bool {
         guard let submission else { return false }
         try submission.submit()
-        return submission.automaticAdmission != nil && BackgroundProcessingContext.permit != nil &&
+        return scheduledReviewOwnsPermit
+    }
+
+    /// Only a scheduling hint for loading. The submission check above must
+    /// still validate and spend the grant immediately before native decoding.
+    static var scheduledReviewOwnsPermit: Bool {
+        submission?.automaticAdmission != nil && BackgroundProcessingContext.permit != nil &&
             !BackgroundProcessingContext.explicitRequest
     }
 
@@ -763,11 +834,11 @@ public struct AudioReviewPriority: Sendable {
     /// A failed model load cannot be repaired by immediately running the
     /// same worker for the five other queues. End this permit without
     /// consuming its place. An ineligible context still yields to quality.
-    public mutating func runAutomaticTurn(recentOnly: Bool = false,
+    public mutating func runAutomaticTurn(recentOnly: Bool = false, recoveringMissed: Lane? = nil,
         attempt: @Sendable (Lane) async -> AutomaticReviewDispatch) async {
         struct Unavailable: Error {}
         do {
-            try await runTurn(recentOnly: recentOnly) { lane in
+            try await runTurn(recentOnly: recentOnly, recoveringMissed: recoveringMissed) { lane in
                 let outcome = await attempt(lane)
                 if outcome == .unavailable { throw Unavailable() }
                 return outcome == .submitted
@@ -777,19 +848,21 @@ public struct AudioReviewPriority: Sendable {
         }
     }
 
-    public mutating func runTurn(recentOnly: Bool = false, attempt: @Sendable (Lane) async throws -> Bool) async rethrows {
+    public mutating func runTurn(recentOnly: Bool = false, recoveringMissed: Lane? = nil,
+                                 attempt: @Sendable (Lane) async throws -> Bool) async rethrows {
         // Looking for work can be interrupted at any await. Keep the
         // reservation until a worker actually starts, even if the grant
         // is revoked during the search. A started attempt counts once.
         var next = self
-        if try await next.serveTurn(recentOnly: recentOnly, attempt: attempt) {
+        if try await next.serveTurn(recentOnly: recentOnly, recoveringMissed: recoveringMissed, attempt: attempt) {
             self = next
         }
     }
 
-    private mutating func serveTurn(recentOnly: Bool, attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
+    private mutating func serveTurn(recentOnly: Bool, recoveringMissed: Lane?,
+                                    attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
         let historyDue = owesHistoricalTurn
-        if !historyDue, try await tryRecent(attempt) {
+        if !historyDue, try await tryRecent(attempt, recoveringMissed: recentOnly ? nil : recoveringMissed) {
             recentAttempts += 1
             return true
         }
@@ -812,12 +885,28 @@ public struct AudioReviewPriority: Sendable {
         return true
     }
 
-    private mutating func tryRecent(_ attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
+    private mutating func tryRecent(_ attempt: @Sendable (Lane) async throws -> Bool,
+                                    recoveringMissed: Lane? = nil) async rethrows -> Bool {
         // While all six queues stay busy, reserve the second slot of every
         // third group for missed reviews. The first and third remain fresh,
         // and the oldest work still has the fourth. An empty scan costs no turn.
         let missedDue = recentAttempts == 1 && freshSinceMissedCheck >= 7
-        if missedDue, try await tryMissed(attempt) { return true }
+        // A slow decoder can hit the same short deadline on every missed
+        // turn. Use the second slot of an existing longer grant to revisit
+        // the lane once. Its first submission has already paid for its place
+        // in the quality/context rotation. No row or earlier permit is reused.
+        var offered: Lane?
+        // A normal missed turn, especially a due context read, comes first.
+        if !missedDue, recentAttempts == 1, freshSinceMissedCheck >= 3, let retry = recoveringMissed,
+           retry == .missedQuality || retry == .missedContext {
+            guard !BackgroundProcessingContext.isCancelled else { return false }
+            if try await attempt(retry) {
+                freshSinceMissedCheck = 0
+                return true
+            }
+            offered = retry
+        }
+        if missedDue, try await tryMissed(attempt, excluding: offered) { return true }
         let contextDue = recentAttempts == 2 && !offeredRecentContext
         let recent: [Lane] = contextDue ? [.recentContext, .recentQuality] : [.recentQuality, .recentContext]
         for lane in recent {
@@ -829,16 +918,17 @@ public struct AudioReviewPriority: Sendable {
             }
         }
         guard !missedDue else { return false }
-        return try await tryMissed(attempt)
+        return try await tryMissed(attempt, excluding: offered)
     }
 
-    private mutating func tryMissed(_ attempt: @Sendable (Lane) async throws -> Bool) async rethrows -> Bool {
+    private mutating func tryMissed(_ attempt: @Sendable (Lane) async throws -> Bool,
+                                    excluding: Lane?) async rethrows -> Bool {
         freshSinceMissedCheck = 0
         // While missed second readings are plentiful, reserve every third
         // attempt here for contextual review of those recordings.
         let missed: [Lane] = missedQualityAttempts >= 2
             ? [.missedContext, .missedQuality] : [.missedQuality, .missedContext]
-        for lane in missed {
+        for lane in missed where lane != excluding {
             guard !BackgroundProcessingContext.isCancelled else { return false }
             if try await attempt(lane) {
                 missedQualityAttempts = lane == .missedQuality ? min(2, missedQualityAttempts + 1) : 0
@@ -938,7 +1028,8 @@ public actor AudioRefinementManager {
 
     /// Process all pass-1 transcriptions that can be refined
     public func processAllPendingRefinements(maxBatches: Int? = nil, recentSince: Date? = nil,
-                                              freshOnly: Bool = false, historicalBefore: Date? = nil) async -> RefinementResult {
+                                              freshOnly: Bool = false, historicalBefore: Date? = nil,
+                                              olderCaptionPower: (@Sendable () -> Bool)? = nil) async -> RefinementResult {
         guard !isRunning else {
             Log.warning("[AudioRefinement] Already running, skipping", category: .processing)
             return RefinementResult(attemptedCount: 0, refinedCount: 0,
@@ -1065,7 +1156,7 @@ public actor AudioRefinementManager {
                     } else {
                         original = try await transcriptionQueries.recordingForRefinement(batchAudioPath: batchPath, inputPass: 1)
                     }
-                    guard let original else {
+                    guard let original, automaticCandidate?.matchesOlderCaptionSelection(original) != false else {
                         if BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                         else { totalFailed += 1 }
                         Log.info("[AudioRefinement] phase=recording reason=recording_unavailable", category: .processing)
@@ -1088,9 +1179,12 @@ public actor AudioRefinementManager {
                 }
                 let fileURL = storageRoot.appendingPathComponent(batchPath)
                 let version = SavedAACVersion(fileURL)
-                let mediaIsCurrent: @Sendable () -> Bool = { SavedAACVersion(fileURL) == version }
+                let admitted: @Sendable () -> Bool = { [older = recording.isOlderMixedCaption] in
+                    !older || olderCaptionPower?() == true
+                }
+                let mediaIsCurrent: @Sendable () -> Bool = { admitted() && SavedAACVersion(fileURL) == version }
                 let result = await processSingleBatch(batchPath, recording: recording, dispatch: &dispatch, fileURL: fileURL,
-                    fileVersion: version, privacyFence: privacyFence, scoped: scope != nil)
+                    fileVersion: version, privacyFence: privacyFence, scoped: scope != nil, admitted: admitted)
                 if case .failed = result {
                     Log.error("[AudioRefinement] \(result.diagnostic)", category: .processing)
                 } else {
@@ -1115,7 +1209,7 @@ public actor AudioRefinementManager {
                     do {
                         try BackgroundProcessingContext.checkCancellation()
                         committed = try await transcriptionQueries.markWordingReviewed(batchAudioPath: batchPath,
-                            expected: recording, needsContext: reason != "no_local_improvement",
+                            expected: recording, needsContext: !recording.isOlderMixedCaption && reason != "no_local_improvement",
                             checkedHint: checkedHint,
                             privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
                                 mediaIsCurrent() && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
@@ -1182,7 +1276,8 @@ public actor AudioRefinementManager {
 
     private func processSingleBatch(_ batchPath: String, recording: AudioTranscriptionQueries.RefinementRecording,
                                     dispatch: inout AutomaticReviewDispatch, fileURL: URL, fileVersion: SavedAACVersion?,
-                                    privacyFence: NativeMutationFence?, scoped: Bool) async -> AudioRefinementBatchResult {
+                                    privacyFence: NativeMutationFence?, scoped: Bool,
+                                    admitted: @escaping @Sendable () -> Bool) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Resolve batch audio path
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -1213,11 +1308,21 @@ public actor AudioRefinementManager {
             return .mediaFailure(error, automatic: scoped, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
+        if recording.isOlderMixedCaption {
+            guard scoped, !manual, privacyFence != nil, let manifest = originalManifest,
+                  recording.matchesOlderCaptionMedia(manifest, fileSize: fileVersion.size) else {
+                return .unavailableSource(phase: .media)
+            }
+        }
         let sampleWindows = originalManifest.flatMap {
             transcriptionQueries.liveReadingWindows(for: recording, manifest: $0)
         }
         let windows = originalManifest.flatMap { manifest in
             sampleWindows.map { LocalAudioRefinementDecode.windowTimes($0, sampleRate: manifest.sampleRate) }
+        }
+        guard admitted() else {
+            dispatch = .interrupted
+            return .deferred(phase: .inference, reason: "power_changed")
         }
         // This is the independent reading of the target audio. Neighbour
         // prompts belong to pass three, which verifies them again at commit.
@@ -1227,7 +1332,7 @@ public actor AudioRefinementManager {
             try legacyFence?.withAdmission {}
             if scoped {
                 decision = try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                    prompt: nil, dispatch: &dispatch, automatic: !manual && mediaReader != nil)
+                    prompt: nil, dispatch: &dispatch, automatic: !manual && mediaReader != nil, admitted: admitted)
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
                     audioData: decoded.data, sampleRate: decoded.sampleRate, channels: 1,
@@ -1240,6 +1345,7 @@ public actor AudioRefinementManager {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
             return .failed(phase: .inference, reason: "transcription_failed")
         }
+        guard admitted() else { return .deferred(phase: .inference, reason: "power_changed") }
         let transcription = decision.transcription
 
 
@@ -1260,6 +1366,33 @@ public actor AudioRefinementManager {
                 verifiedExcerptDuration: recording.isRetainedWindowedExcerpt ? decoded.duration : nil,
                 corroboratedFullReading: corroborated, excerptWindows: windows,
                 liveReadingDuration: recording.hasLiveWordOrigin && !recording.isRetainedWindowedExcerpt ? decoded.duration : nil)
+        }
+        // A legacy caption is not a trusted draft. The sole permissible
+        // change is an exact independent timed reading of the spoken words.
+        // A failed match ends this check without feeding any later prompt.
+        let caption: AudioTranscriptionQueries.OlderCaptionEvidence?
+        if recording.isOlderMixedCaption {
+            // The registered original may have been replaced or withdrawn
+            // during inference. Check it for both promotion and a kept receipt.
+            do {
+                guard let mediaReader, let originalManifest,
+                      try await mediaReader.read(batchPath, recording.source).0 == originalManifest,
+                      SavedAACVersion(fileURL) == fileVersion, admitted() else {
+                    return .deferred(phase: .commit, reason: "older_caption_source_changed")
+                }
+                try privacyFence?.withAdmission {}
+            } catch { return .deferred(phase: .commit, reason: "older_caption_source_changed") }
+            let matched = OlderCaptionReview.accepts(saved: saved, candidate: candidate,
+                decision: decision, duration: decoded.duration)
+            Log.info("[AudioRevision] stage=quality older_caption_match=\(matched)", category: .processing)
+            guard matched else { return .keptExisting(reason: "older_caption_unconfirmed", legacyFence: legacyFence) }
+            guard let originalManifest, let proof = AudioTranscriptionQueries.OlderCaptionEvidence(recording: recording,
+                    manifest: originalManifest, fileSize: fileVersion.size, reading: transcription) else {
+                return .deferred(phase: .commit, reason: "older_caption_source_changed")
+            }
+            caption = proof
+        } else {
+            caption = nil
         }
         let ordinaryQuality = assessQuality()
         let agreementIsCurrent: (@Sendable () -> Bool)?
@@ -1287,7 +1420,9 @@ public actor AudioRefinementManager {
             agreementIsCurrent = nil
         }
         let quality = agreementIsCurrent == nil ? ordinaryQuality : assessQuality(corroborated: true)
-        Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
+        if !recording.isOlderMixedCaption {
+            Log.info("[AudioRevision] " + quality.diagnostic, category: .processing)
+        }
         if scoped, recording.hasLiveWordOrigin, !recording.isRetainedWindowedExcerpt,
            decision.status == .transcribed, decision.qualityFlags.isEmpty, !saved.isEmpty, saved == candidate {
             // Agreement needs no new timestamp. Keep the current link and
@@ -1300,7 +1435,7 @@ public actor AudioRefinementManager {
                 LocalAudioRefinementDecode.agreesWithShortReply(saved, result: transcription, duration: decoded.duration)
             return .keptExisting(reason: agreed ? "no_local_improvement" : "revision_quality", legacyFence: legacyFence)
         }
-        guard quality.accept else {
+        guard quality.accept || caption != nil else {
             var hint: AudioTranscriptionQueries.CheckedHint?
             var proposal: LocalWordingProposals.Offer?
             if scoped, !manual, decision.status == .transcribed, decision.qualityFlags.isEmpty,
@@ -1319,7 +1454,8 @@ public actor AudioRefinementManager {
             return .keptExisting(reason: "revision_quality", legacyFence: legacyFence, timing: partialTiming,
                                  checkedHint: hint, proposal: proposal)
         }
-        if scoped, LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
+        if scoped, !recording.isOlderMixedCaption,
+           LocalAudioRefinementDecode.comparableText(candidate) == LocalAudioRefinementDecode.comparableText(saved) {
             return .keptExisting(reason: "no_local_improvement", legacyFence: legacyFence)
         }
 
@@ -1375,9 +1511,9 @@ public actor AudioRefinementManager {
             try BackgroundProcessingContext.checkCancellation()
             let inserted = try await transcriptionQueries.replacePass1RecordsForBatch(
                 batchAudioPath: batchPath,
-                with: transcriptionsBatch, expectedRecording: recording,
+                with: transcriptionsBatch, expectedRecording: recording, olderCaption: caption,
                 privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: {
-                    SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
+                    admitted() && SavedAACVersion(fileURL) == fileVersion && AudioRefinementMediaReader.accessIsCurrent(legacyFence)
                         && agreementIsCurrent?() != false
                 }
             )

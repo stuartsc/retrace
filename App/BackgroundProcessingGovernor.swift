@@ -59,6 +59,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         let id: UUID
         let kind: BackgroundProcessingKind
         let explicitRequest: Bool
+        let standalone: NativeMutationFence?
         let continuation: CheckedContinuation<BackgroundProcessingPermit, Error>
         let cancellation: BackgroundProcessingCancellation
     }
@@ -83,11 +84,15 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     }
 
     private struct AutomaticReviewTurn {
-        enum Admission { case shortPause, quietWindow, processNow }
+        enum Admission { case shortPause, shortPauseRecovery, quietWindow, processNow }
         let startedAt: TimeInterval
         let admission: Admission
         let usedShortRest: Bool
         let recoveringQuietTurn: Bool
+        let shortPauseRecoveryDeadline: TimeInterval?
+        let recoveryStartedAt: TimeInterval?
+        let standalone: NativeMutationFence?
+        var committed = false
         var needsMainsForContext = false
         var checkedRecentRecording = false
         var submitted = false
@@ -125,6 +130,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     // saved work after a pause, including when the audio source has stopped sending packets.
     static let liveSpeechQuietSeconds: TimeInterval = 2.4
     private var savedAudioMayResumeAt: TimeInterval = 0
+    // Keep the short gap between voice detection and preview admission clear
+    // even if Process now allows other saved work during that interval.
+    private var dashboardMayResumeAt: TimeInterval = 0
     private var nextConversationOverlapAdmission: TimeInterval = 0
     private var nextLocalRefinementAdmission: TimeInterval = 0
     // New saved speech normally gets the model back within 15 s. When that
@@ -142,8 +150,17 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     // Only confirmed native timeouts constrain short pauses. No row,
     // source or transcript is retained by this machine-wide cost signal.
     private static let shortReviewRetryInterval: TimeInterval = 300
+    private static let shortReviewRecoveryIdle: TimeInterval = 60
+    private static let shortReviewRecoveryBudget: TimeInterval = 60
+    private struct ShortReviewDeferral {
+        let startedAt: TimeInterval
+        var usedRecovery = false
+        // One completed read may leave half the original minute available.
+        // This identity cannot keep a retired recording route alive.
+        weak var remainderOwner: NativeMutationFence?
+    }
     private var lastShortTimeout: TimeInterval?
-    private var shortReviewDeferredAt: TimeInterval?
+    private var shortReviewDeferral: ShortReviewDeferral?
     /// Whisper's helper threads ignore the caller's utility priority and run level with the
     /// apps in front, spinning while they wait. One thread is the caller's own, so it has none.
     private static let nativeThreads = 1
@@ -253,11 +270,12 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         guard !closed else { throw CancellationError() }
         let explicitRequest = BackgroundProcessingContext.explicitRequest
         finishExpiredScheduledWindowIfIdle()
-        if interruptReview, kind == .livePreview, activeKind == .conversationOverlap || activeKind == .localAudioRefinement,
+        if interruptReview, kind == .livePreview,
+           activeKind == .conversationOverlap || activeKind == .localAudioRefinement || hasDashboardCheck,
            mayProcess(kind: kind, explicitRequest: explicitRequest) {
             livePreviewSpeechWindowArrived()
         }
-        guard active == nil, !waiters.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }),
+        guard active == nil, !waiters.contains(where: { mayProcess($0) }),
               mayProcess(kind: kind, explicitRequest: explicitRequest) else { return nil }
         let permit = BackgroundProcessingPermit(threadCount: Self.nativeThreads)
         activate(permit, kind: kind, explicitRequest: explicitRequest)
@@ -268,7 +286,32 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         return permit
     }
 
+    // A dashboard check may bypass the idle timer. It must never displace
+    // a live utterance or wait behind an unsafe host and start much later.
+    private var hasDashboardCheck: Bool {
+        activeKind == .dashboardRefresh || waiters.contains(where: { $0.kind == .dashboardRefresh })
+    }
+
+    private var canRefreshDashboard: Bool {
+        guard environment.pressureAllowsProcessing, !environment.heldBackByHeat,
+              resourcePolicy.reason == nil || resourcePolicy.reason == .cpuBudget,
+              activeKind != .livePreview, !waiters.contains(where: { $0.kind == .livePreview && !$0.cancellation.isCancelled })
+        else { return false }
+        return monotonicNow() >= max(dashboardMayResumeAt, dictationYieldUntil)
+    }
+
+    private func deferDashboardRefresh() {
+        if activeKind == .dashboardRefresh { active?.cancellation.cancel() }
+        for index in waiters.indices.reversed() where waiters[index].kind == .dashboardRefresh {
+            let pending = waiters.remove(at: index)
+            pending.cancellation.cancel()
+            pending.continuation.resume(throwing: ManualAudioWorkError.busy)
+        }
+    }
+
     public func livePreviewSpeechWindowArrived() {
+        dashboardMayResumeAt = monotonicNow() + Self.liveSpeechQuietSeconds
+        deferDashboardRefresh()
         followUp = nil
         interruptedReview = nil
         guard !processNow, mayProcess(kind: .livePreview, explicitRequest: false) else { return }
@@ -281,6 +324,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     /// Dictation shares the first-pass model and somebody is waiting for its words.
     /// Stop saved-audio inference now and keep it off the model until dictation has reached it.
     public func yieldToDictation() {
+        deferDashboardRefresh()
         followUp = nil
         interruptedReview = nil
         dictationYieldUntil = monotonicNow() + Self.liveSpeechQuietSeconds
@@ -295,6 +339,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     }
 
     public func acquire(_ kind: BackgroundProcessingKind) async throws -> BackgroundProcessingPermit {
+        try await acquire(kind, standalone: nil)
+    }
+
+    func acquire(_ kind: BackgroundProcessingKind, standalone: NativeMutationFence?) async throws -> BackgroundProcessingPermit {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         guard waiters.count < 64 else { throw BackgroundProcessingAdmissionError.queueFull }
@@ -304,15 +352,26 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         let id = UUID()
         let cancellation = BackgroundProcessingCancellation()
         let explicitRequest = BackgroundProcessingContext.explicitRequest
+        if kind == .dashboardRefresh {
+            guard explicitRequest, canRefreshDashboard else { throw ManualAudioWorkError.busy }
+        } else if kind == .livePreview, hasDashboardCheck {
+            livePreviewSpeechWindowArrived()
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard !cancellation.isCancelled else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                waiters.append(Waiter(id: id, kind: kind, explicitRequest: explicitRequest,
-                                      continuation: continuation, cancellation: cancellation))
-                if explicitRequest && !activeExplicitRequest { revokeActive(reason: .explicit) }
+                let waiter = Waiter(id: id, kind: kind, explicitRequest: explicitRequest, standalone: standalone,
+                                    continuation: continuation, cancellation: cancellation)
+                waiters.append(waiter)
+                if explicitRequest && !activeExplicitRequest {
+                    revokeActive(reason: .explicit)
+                } else if automaticReview?.admission == .shortPauseRecovery,
+                          kind != .livePreview, takesPriorityOverShortReviewRecovery(waiter) {
+                    revokeActive(reason: .deferral)
+                }
                 if kind.isFirstPass && automaticReview?.usedShortRest == true {
                     revokeActive(reason: .liveSpeech)
                 } else if kind == .freshTranscription && reviewDeadlineReached {
@@ -339,11 +398,36 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
     }
 
+    enum ShortReviewOpportunity { case ordinary, timedOut, recovery }
+
+    /// A cancellation after submission is not necessarily a short deadline.
+    /// Input, privacy, battery and pressure cancellations cannot earn a retry.
+    func shortReviewOpportunity(_ permit: BackgroundProcessingPermit) -> ShortReviewOpportunity {
+        guard !closed, !processNow, !activeExplicitRequest,
+              active?.id == permit.id, active?.cancellation === permit.cancellation,
+              let review = automaticReview else { return .ordinary }
+        if review.admission == .shortPause, review.submitted, review.timedOutAt != nil {
+            return .timedOut
+        }
+        if review.admission == .shortPauseRecovery, !review.revoked, !permit.cancellation.isCancelled {
+            return .recovery
+        }
+        return .ordinary
+    }
+
     /// Report after joining the native call, even if this exact permit
     /// was revoked mid-read. A model load or an empty scan does not count.
     func noteAutomaticReviewSubmitted(_ permit: BackgroundProcessingPermit) {
         guard active?.id == permit.id, active?.cancellation === permit.cancellation else { return }
         automaticReview?.submitted = true
+    }
+
+    /// Includes a durable decision to retain the original wording. A native
+    /// answer by itself says nothing about the current media or its commit.
+    func noteDurableReviewCommitted(_ permit: BackgroundProcessingPermit) {
+        guard active?.id == permit.id, active?.cancellation === permit.cancellation,
+              automaticReview?.submitted == true else { return }
+        automaticReview?.committed = true
     }
 
     func noteAutomaticReviewLookup(_ permit: BackgroundProcessingPermit, empty: Bool) {
@@ -370,6 +454,21 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
               let review = automaticReview, !review.revoked, review.admission != .processNow else { return false }
         let elapsed = monotonicNow() - review.startedAt
         return elapsed >= 0 && elapsed < Self.reviewTurnBudget
+    }
+
+    /// Revisit a previously rejected reading only in a scheduled quiet window.
+    /// A short pause or a request to process now does not widen the queue.
+    func olderCaptionPowerCheck(_ permit: BackgroundProcessingPermit) -> (@Sendable () -> Bool)? {
+        guard active?.id == permit.id, active?.cancellation === permit.cancellation,
+              activeKind == .localAudioRefinement, !activeExplicitRequest, activeUsesScheduledWindow,
+              let review = automaticReview, review.admission == .quietWindow, !review.usedShortRest, !review.revoked,
+              !processNow, !environment.lowPowerMode, reviewOnMains(),
+              automaticReviewRevocationReason == nil else { return nil }
+        // Only an actual caption check has the additional power restriction.
+        // Ordinary quality work on this same permit retains its own policy.
+        return { [reviewOnMains, observeSystem] in
+            reviewOnMains() && (!observeSystem || !ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
     }
 
     /// A normal review can start during a short pause. In Low Power Mode
@@ -409,12 +508,27 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
 
         guard turn.submitted, turn.admission != .processNow else { return }
+        // Only the original long turn has a recovery start. A quick result
+        // from its remainder must not reset the window or admit a third read.
+        if turn.admission == .shortPauseRecovery, turn.recoveryStartedAt == nil { return }
         if !cancelled, !turn.revoked, turn.checkedRecentRecording, (0..<Self.reviewTurnBudget).contains(elapsed) {
             lastShortTimeout = nil
-            shortReviewDeferredAt = nil
+            shortReviewDeferral = nil
+        } else if let start = turn.recoveryStartedAt, let owner = turn.standalone,
+                  turn.committed, !turn.revoked, !cancelled, !closed, !processNow,
+                  !environment.lowPowerMode, reviewOnMains(), automaticReviewRevocationReason == nil {
+            let continuous = reviewSampleTime() - start
+            let half = Self.shortReviewRecoveryBudget / 2
+            // Charge the entire turn through the joined release. Neither
+            // clock may show a sleep, a backwards jump, or excess work.
+            if (Self.reviewTurnBudget...half).contains(elapsed),
+               (Self.reviewTurnBudget...half).contains(continuous),
+               abs(continuous - elapsed) < 0.25, (try? owner.withAdmission { true }) == true {
+                shortReviewDeferral?.remainderOwner = owner
+            }
         } else if turn.admission == .shortPause, let now = turn.timedOutAt {
             if let last = lastShortTimeout, (0..<Self.shortReviewRetryInterval).contains(now - last) {
-                shortReviewDeferredAt = now
+                shortReviewDeferral = .init(startedAt: now)
                 lastShortTimeout = nil
             } else {
                 lastShortTimeout = now
@@ -424,6 +538,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
 
     public func release(_ permit: BackgroundProcessingPermit) async {
         guard active?.id == permit.id else { return }
+        if automaticReview?.admission == .shortPauseRecovery && reviewDeadlineReached {
+            revokeActive(reason: .timeout)
+        }
         // Explicit/manual probes and fresh OCR never consume the native quiet-
         // time grant. Otherwise an empty manual lane could end every scheduler
         // window before the historical lane gets a chance to claim its work.
@@ -493,7 +610,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         return active?.id == permit.id && !permit.cancellation.isCancelled
             && activeKind == .historicalOCR && activeUsesScheduledWindow && quietWindowAvailable
             && now - activeSince < Self.oldScreenTextTurn && now >= savedAudioMayResumeAt
-            && !waiters.contains { ($0.explicitRequest || $0.kind.isFresh) && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }
+            && !waiters.contains { ($0.explicitRequest || $0.kind.isFresh) && mayProcess($0) }
     }
 
     public func updateEnvironment(_ value: BackgroundProcessingEnvironment) {
@@ -506,6 +623,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
             resourcePolicy.update(sample, idleSeconds: value.idleSeconds)
             latestAppCPUIsHigh = (sample.oneMinute.cpuPercent ?? 0) >= 50
         }
+        if hasDashboardCheck && !canRefreshDashboard { deferDashboardRefresh() }
         // An admitted, bounded fresh utterance may finish its own CPU burst. Killing
         // it for raising the app average would repeatedly redo the same audio.
         let finishingFreshBurst = activeKind?.isFresh == true && value.pressureAllowsProcessing &&
@@ -515,7 +633,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
              !value.systemAllowsProcessing || !(scheduler?.allowsProcessing ?? true))
         // A rest can become relevant again as the CPU budget changes. It only gates new turns.
         if automaticReview != nil {
-            if let reason = automaticReviewRevocationReason { revokeActive(reason: reason) }
+            if let reason = automaticReviewRevocationReason {
+                if reason == .liveSpeech { livePreviewSpeechWindowArrived() }
+                else { revokeActive(reason: reason) }
+            }
         } else if lostScheduledGrant || (!finishingFreshBurst && !mayProcess(kind: activeKind,
                    explicitRequest: activeExplicitRequest, enforceTranscriptionRest: false)) {
             active?.cancellation.cancel()
@@ -532,7 +653,9 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         processNow = enabled
         if enabled {
             activeMeasuresFreshTranscriptionCost = false
-            if automaticReview?.recoveringQuietTurn == true { revokeActive(reason: .explicit) }
+            if automaticReview?.recoveringQuietTurn == true || automaticReview?.admission == .shortPauseRecovery {
+                revokeActive(reason: .explicit)
+            }
             if activeKind == .conversationOverlap { active?.cancellation.cancel() }
         }
         if !enabled && !activeExplicitRequest && activeKind?.isFresh != true && activeKind != .conversationOverlap {
@@ -550,7 +673,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
     public func snapshot() -> BackgroundProcessingSnapshot {
         .init(waitingCount: waiters.count, isRunning: active != nil, processNow: processNow,
               isWaitingForQuietMoment: !closed && !waiters.isEmpty &&
-                !waiters.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }), isClosed: closed,
+                !waiters.contains(where: { mayProcess($0) }), isClosed: closed,
               originalSpoolUnderPressure: originalSpoolUnderPressure, activeKind: activeKind,
               waitReason: waitReason, resourceUsage: environment.resourceUsage ?? .unavailable)
     }
@@ -559,10 +682,10 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         guard !closed else { return .idle }
         if automaticReview != nil, active?.cancellation.isCancelled == false { return .admitted }
         // A request waits for a turn before the caller looks for eligible recordings.
-        guard waiters.contains(where: {
+        guard let waiter = waiters.first(where: {
             $0.kind == .localAudioRefinement && !$0.explicitRequest && !$0.cancellation.isCancelled
         }) else { return .idle }
-        return .waiting(automaticReviewWaitReason ?? .admission)
+        return .waiting(automaticReviewWaitReason(standalone: waiter.standalone) ?? .admission)
     }
 
     public func setOriginalSpoolPressure(_ underPressure: Bool) {
@@ -610,10 +733,11 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         dictationYieldUntil = 0
         nextFreshOCRAdmission = 0
         savedAudioMayResumeAt = 0
+        dashboardMayResumeAt = 0
         nextConversationOverlapAdmission = 0
         nextLocalRefinementAdmission = 0
         lastShortTimeout = nil
-        shortReviewDeferredAt = nil
+        shortReviewDeferral = nil
         automaticReview = nil
         lastDenialLog = nil
         lastDenialReason = nil
@@ -648,10 +772,17 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         mayProcess(kind: nil, explicitRequest: false)
     }
 
+    private func mayProcess(_ waiter: Waiter) -> Bool {
+        mayProcess(kind: waiter.kind, explicitRequest: waiter.explicitRequest, standalone: waiter.standalone)
+    }
+
     private func mayProcess(kind: BackgroundProcessingKind?, explicitRequest: Bool,
-                            enforceTranscriptionRest: Bool = true) -> Bool {
+                            enforceTranscriptionRest: Bool = true, standalone: NativeMutationFence? = nil) -> Bool {
         guard !closed else { return false }
-        if kind == .localAudioRefinement && !explicitRequest { return automaticReviewWaitReason == nil }
+        if kind == .dashboardRefresh { return explicitRequest && canRefreshDashboard }
+        if kind == .localAudioRefinement && !explicitRequest {
+            return automaticReviewWaitReason(standalone: standalone) == nil
+        }
         guard environment.pressureAllowsProcessing else { return false }
         if !explicitRequest, let kind, Self.sharesDictationModel(kind), monotonicNow() < dictationYieldUntil { return false }
         if environment.heldBackByHeat && !processNow && !explicitRequest && mustWaitForCooling(kind) { return false }
@@ -725,19 +856,58 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         nextOverdueAdmissionUnderLoad = max(nextOverdueAdmissionUnderLoad, now + rest)
     }
 
+    private var currentReviewResourceSample: ResourceUsageSnapshot? {
+        guard let sample = environment.resourceUsage, sample.isCurrent,
+              let stamp = sample.sampleUptime, stamp.isFinite,
+              (0...ResourceProcessingPolicy.maximumSampleGap).contains(reviewSampleTime() - stamp) else { return nil }
+        return sample
+    }
+
+    private var reviewHeadroomSample: TimeInterval? {
+        guard resourcePolicy.reason == nil, let sample = currentReviewResourceSample,
+              sample.oneMinute.sampledSeconds >= 45, sample.oneMinute.coverage >= 0.9,
+              let app = sample.oneMinute.cpuPercent, (0..<20).contains(app),
+              let host = sample.systemFiveSecondCPUPercent, (0..<50).contains(host) else { return nil }
+        return sample.sampleUptime
+    }
+
     private var quietReviewSample: TimeInterval? {
         guard !closed, !processNow, quietWindowAvailable, let started = scheduledWindowStarted,
               (0...15).contains(monotonicNow() - started), !originalSpoolUnderPressure,
               !environment.lowPowerMode, environment.pressureAllowsProcessing, !environment.heldBackByHeat,
-              resourcePolicy.reason == nil, let sample = environment.resourceUsage, sample.isCurrent,
-              let stamp = sample.sampleUptime, stamp.isFinite,
-              (0...ResourceProcessingPolicy.maximumSampleGap).contains(reviewSampleTime() - stamp),
-              sample.oneMinute.sampledSeconds >= 45, sample.oneMinute.coverage >= 0.9,
-              let app = sample.oneMinute.cpuPercent, (0..<20).contains(app),
-              let host = sample.systemFiveSecondCPUPercent, (0..<50).contains(host),
               !waiters.contains(where: { $0.kind.isFirstPass || $0.kind.isFresh || $0.explicitRequest }),
               reviewOnMains() else { return nil }
-        return stamp
+        return reviewHeadroomSample
+    }
+
+    private var shortReviewDeferralAge: TimeInterval? {
+        guard let deferral = shortReviewDeferral else { return nil }
+        let age = reviewSampleTime() - deferral.startedAt
+        return (0..<Self.shortReviewRetryInterval).contains(age) ? age : nil
+    }
+
+    private func takesPriorityOverShortReviewRecovery(_ waiter: Waiter) -> Bool {
+        guard !waiter.cancellation.isCancelled else { return false }
+        if waiter.explicitRequest { return true }
+        if waiter.kind == .livePreview { return mayProcess(kind: .livePreview, explicitRequest: false) }
+        // During a catch-up the first-pass worker keeps an old batch queued
+        // throughout its pacing rest. It has no live deadline and gets the
+        // slot back after this one turn. New and recent speech still preempt.
+        return waiter.kind == .freshTranscription || waiter.kind == .recentTranscription ||
+            waiter.kind == .freshOCR || waiter.kind == .conversationOverlap
+    }
+
+    private func canRecoverShortReview(deferralAge: TimeInterval, standalone: NativeMutationFence?) -> Bool {
+        guard let deferral = shortReviewDeferral else { return false }
+        if deferral.usedRecovery {
+            guard let standalone, deferral.remainderOwner === standalone,
+                  (try? standalone.withAdmission { true }) == true else { return false }
+        }
+        let budget = deferral.usedRecovery ? Self.shortReviewRecoveryBudget / 2 : Self.shortReviewRecoveryBudget
+        return deferralAge <= Self.shortReviewRetryInterval - budget &&
+            environment.idleSeconds >= Self.shortReviewRecoveryIdle &&
+            reviewOnMains() && reviewHeadroomSample != nil &&
+            !waiters.contains(where: takesPriorityOverShortReviewRecovery)
     }
 
     private var canUseShortReviewRest: Bool {
@@ -748,7 +918,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         return abs(wall - (monotonicNow() - followUp.releasedAt)) < 0.25
     }
 
-    private var automaticReviewWaitReason: AutomaticReviewWaitReason? {
+    private func automaticReviewWaitReason(standalone: NativeMutationFence?) -> AutomaticReviewWaitReason? {
         if !environment.pressureAllowsProcessing {
             if environment.seriousThermalPressure { return .temperature }
             if environment.memoryUnderPressure { return .memory }
@@ -771,8 +941,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         if environment.idleSeconds < 300 {
             if environment.lowPowerMode { return .lowPowerMode }
             if environment.idleSeconds < 5 { return .activeInput }
-            if let at = shortReviewDeferredAt,
-               (0..<Self.shortReviewRetryInterval).contains(reviewSampleTime() - at) { return .longerPause }
+            if let age = shortReviewDeferralAge, !canRecoverShortReview(deferralAge: age, standalone: standalone) { return .longerPause }
             return nil
         }
         return quietWindowAvailable ? nil : .macOS
@@ -802,7 +971,7 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         if active == nil && isRestingAfterFreshTranscription {
             let pending = waiters.lazy.filter { !$0.cancellation.isCancelled }
             if pending.contains(where: { $0.kind.isFirstPass }) &&
-                !pending.contains(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }) {
+                !pending.contains(where: { mayProcess($0) }) {
                 return .audioPacing
             }
         }
@@ -832,11 +1001,15 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
     }
 
-    private func activate(_ permit: BackgroundProcessingPermit, kind: BackgroundProcessingKind, explicitRequest: Bool) {
+    private func activate(_ permit: BackgroundProcessingPermit, kind: BackgroundProcessingKind, explicitRequest: Bool,
+                          standalone: NativeMutationFence? = nil) {
         active = permit
         activeKind = kind
         activeSince = monotonicNow()
         activeExplicitRequest = explicitRequest
+        if kind == .dashboardRefresh {
+            permit.cancellation.expire(at: reviewSampleTime() + 60, now: reviewSampleTime)
+        }
         activeMeasuresOverdueCost = kind == .overdueTranscription && !explicitRequest && !processNow && isInteracting
         activeMeasuresFreshTranscriptionCost = kind == .freshTranscription && !explicitRequest && !processNow
         beginScheduledWindowIfNeeded(kind: kind, explicitRequest: explicitRequest)
@@ -845,21 +1018,47 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         }
         if kind == .localAudioRefinement && !explicitRequest {
             let admission: AutomaticReviewTurn.Admission
-            if processNow { admission = .processNow }
-            else { admission = environment.idleSeconds < 300 ? .shortPause : .quietWindow }
+            let recoveryDeadline: TimeInterval?
+            var recoveryStart: TimeInterval?
+            if processNow {
+                admission = .processNow
+                recoveryDeadline = nil
+            } else if environment.idleSeconds >= 300 {
+                admission = .quietWindow
+                recoveryDeadline = nil
+            } else if let deferral = shortReviewDeferral, shortReviewDeferralAge != nil {
+                admission = .shortPauseRecovery
+                let now = reviewSampleTime()
+                let budget = deferral.usedRecovery ? Self.shortReviewRecoveryBudget / 2 : Self.shortReviewRecoveryBudget
+                // Consume the remainder before returning any permit. Even an
+                // empty selection cannot spend it twice or earn another.
+                if !deferral.usedRecovery { recoveryStart = now }
+                recoveryDeadline = min(now + budget, deferral.startedAt + Self.shortReviewRetryInterval)
+                shortReviewDeferral?.usedRecovery = true
+                shortReviewDeferral?.remainderOwner = nil
+            } else {
+                admission = .shortPause
+                recoveryDeadline = nil
+            }
             let shortRest = !processNow && activeSince < nextLocalRefinementAdmission
             let recovering = admission == .quietWindow && activeUsesScheduledWindow && !shortRest &&
                 interruptedReview.map { $0.servedFresh && (0..<300).contains(reviewSampleTime() - $0.at) } == true &&
                 reviewOnMains()
             if !recovering { interruptedReview = nil }
             automaticReview = .init(startedAt: activeSince, admission: admission,
-                                    usedShortRest: shortRest, recoveringQuietTurn: recovering)
+                                    usedShortRest: shortRest, recoveringQuietTurn: recovering,
+                                    shortPauseRecoveryDeadline: recoveryDeadline,
+                                    recoveryStartedAt: recoveryStart, standalone: standalone)
             reviewLog(.started)
+            if let recoveryDeadline {
+                permit.cancellation.expire(at: recoveryDeadline, now: reviewSampleTime)
+            }
         }
     }
 
     private var reviewDeadlineReached: Bool {
         guard let review = automaticReview else { return false }
+        if let deadline = review.shortPauseRecoveryDeadline { return reviewSampleTime() >= deadline }
         let budget = review.recoveringQuietTurn ? Self.quietCatchUpBudget : Self.reviewTurnBudget
         guard monotonicNow() - review.startedAt >= budget else { return false }
         return review.recoveringQuietTurn || review.admission == .shortPause ||
@@ -871,6 +1070,18 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
         if !environment.pressureAllowsProcessing || (environment.heldBackByHeat && !processNow) { return .thermalOrMemory }
         if originalSpoolUnderPressure { return .spool }
         guard let review = automaticReview else { return nil }
+        if review.admission == .shortPauseRecovery {
+            if reviewDeadlineReached { return .timeout }
+            if environment.lowPowerMode || !reviewOnMains() { return .deferral }
+            if !environment.idleSeconds.isFinite || environment.idleSeconds < Self.shortReviewRecoveryIdle { return .input }
+            if resourcePolicy.reason == .measurementsUnavailable || currentReviewResourceSample == nil { return .measurement }
+            if resourcePolicy.reason == .systemBusy { return .systemBusy }
+            if waiters.contains(where: { $0.kind == .livePreview && takesPriorityOverShortReviewRecovery($0) }) {
+                return .liveSpeech
+            }
+            if waiters.contains(where: takesPriorityOverShortReviewRecovery) { return .deferral }
+            return nil
+        }
         if review.usedShortRest && (environment.lowPowerMode || !reviewOnMains()) { return .deferral }
         if (review.needsMainsForContext || review.recoveringQuietTurn) && !reviewOnMains() { return .deferral }
         if !processNow || review.admission == .quietWindow {
@@ -888,7 +1099,8 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
 
     private func revokeActive(reason: AutomaticReviewEndReason) {
         guard let active else { return }
-        let firstReason = active.cancellation.isCancelled ? .caller : reason
+        let firstReason = active.cancellation.isCancelled
+            ? (active.cancellation.didExpire ? .timeout : .caller) : reason
         active.cancellation.cancel()
         recordRevocation(firstReason)
     }
@@ -964,44 +1176,44 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
                 index = extraction
             } else if let visible = readyConversationOverlap() {
                 index = waiters.firstIndex(where: {
-                    $0.kind == .livePreview && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                    $0.kind == .livePreview && mayProcess($0)
                 }) ?? visible
             } else if let review = readyLocalReview() {
                 index = review
             } else if consecutivePreferred >= 3, let other = waiters.firstIndex(where: {
                 !$0.kind.isFresh && $0.kind != .ambientSpeech && $0.kind != .localAudioRefinement &&
-                    mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                    mayProcess($0)
             }) {
                 // Alternating preferred kinds must not reset one another's
                 // budget and starve historical OCR or other queued work.
                 index = other
             } else if let fresh = waiters.firstIndex(where: {
-                $0.kind.isFreshAudio && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                $0.kind.isFreshAudio && mayProcess($0)
             }), consecutiveSpeech < 3 || !waiters.contains(where: {
-                $0.kind == .freshOCR && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                $0.kind == .freshOCR && mayProcess($0)
             }) {
                 index = fresh
             } else if let fresh = waiters.firstIndex(where: { $0.kind == .freshOCR && mayProcess(kind: .freshOCR, explicitRequest: false) }),
                       consecutiveFreshOCR < 3 || !waiters.contains(where: {
-                          $0.kind != .freshOCR && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                          $0.kind != .freshOCR && mayProcess($0)
                       }) {
                 index = fresh
             } else if let paced = waiters.firstIndex(where: {
-                $0.kind.isPacedTranscription && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                $0.kind.isPacedTranscription && mayProcess($0)
             }) {
                 index = paced
             } else if !mayProcess {
                 logDenialIfDue()
                 return
             } else if consecutiveSpeech >= 3, let other = waiters.firstIndex(where: {
-                $0.kind != .ambientSpeech && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                $0.kind != .ambientSpeech && mayProcess($0)
             }) {
                 index = other
             } else if consecutiveSpeech < 3, let speech = waiters.firstIndex(where: {
-                $0.kind == .ambientSpeech && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                $0.kind == .ambientSpeech && mayProcess($0)
             }) {
                 index = speech
-            } else if let eligible = waiters.firstIndex(where: { mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest) }) {
+            } else if let eligible = waiters.firstIndex(where: { mayProcess($0) }) {
                 index = eligible
             } else {
                 logDenialIfDue()
@@ -1019,32 +1231,33 @@ public actor BackgroundProcessingGovernor: LivePreviewSpeechScheduling, FreshTra
             if waiter.kind == .freshOCR { nextFreshOCRAdmission = monotonicNow() + freshOCRPaceSeconds }
             let permit = BackgroundProcessingPermit(id: waiter.id, threadCount: Self.nativeThreads,
                                                     cancellation: waiter.cancellation)
-            activate(permit, kind: waiter.kind, explicitRequest: waiter.explicitRequest)
+            activate(permit, kind: waiter.kind, explicitRequest: waiter.explicitRequest, standalone: waiter.standalone)
             waiter.continuation.resume(returning: permit)
             return
         }
     }
 
     private func readyLocalReview() -> Int? {
-        guard let review = waiters.firstIndex(where: { $0.kind == .localAudioRefinement }),
-              mayProcess(kind: .localAudioRefinement, explicitRequest: false) else { return nil }
+        guard let review = waiters.firstIndex(where: {
+            $0.kind == .localAudioRefinement && !$0.explicitRequest && mayProcess($0)
+        }) else { return nil }
         // Allow up to three ordinary fresh jobs first, but never defer an
         // actual live request to satisfy this fairness rule.
         if waiters.contains(where: {
             ($0.kind == .livePreview || (consecutivePreferred < 3 && $0.kind.isFresh)) &&
-                mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+                mayProcess($0)
         }) { return nil }
         return review
     }
 
     private func readyConversationOverlap() -> Int? {
         guard let visible = waiters.firstIndex(where: {
-            $0.kind == .conversationOverlap && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+            $0.kind == .conversationOverlap && mayProcess($0)
         }) else { return nil }
         // Yield to up to three ordinary capture jobs, then give the paragraph
         // the next safe turn. Live speech and explicit work stay ahead of it.
         let captureWaiting = waiters.contains(where: {
-            ($0.kind.isFirstPass || $0.kind == .freshOCR) && mayProcess(kind: $0.kind, explicitRequest: $0.explicitRequest)
+            ($0.kind.isFirstPass || $0.kind == .freshOCR) && mayProcess($0)
         })
         return !captureWaiting || consecutivePreferred >= 3 ? visible : nil
     }

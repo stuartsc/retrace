@@ -1,8 +1,15 @@
 # Updates and changelog
 
-Last updated 31 December 2026.
+Last updated 2 January 2027.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 2 January 2027
+
+- Dashboard refresh starts with recent recordings that still need words. You can stop it, and it yields to new speech or dictation. Earlier recordings keep their own place in background processing.
+- Audio Recordings shows how many loaded recordings have words, how many are awaiting text and how many may be quiet. All originals remain available.
+- Check missed speech and uncertain wording in short turns. When two timed readings agree on a missing word, keep the saved punctuation. Leave the original draft in place when the readings disagree.
+- Reuse the first analysis in scheduled CPU reviews with the verified Turbo model when hardware acceleration is unavailable. Other models retain their existing behaviour.
 
 ## Unreleased · 31 December 2026
 

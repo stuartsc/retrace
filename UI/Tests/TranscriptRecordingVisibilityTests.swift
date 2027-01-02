@@ -12,6 +12,70 @@ import Storage
 final class TranscriptRecordingVisibilityTests: XCTestCase {
     private let base = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testEightPendingRecordingsKeepQuietAudioDistinctAndExcludeNoOriginal() throws {
+        let saved: [AudioTranscription] = (0..<8).map { step in
+            let start = base.addingTimeInterval(10 * Double(step))
+            return .init(id: Int64(step + 1), sessionID: nil, text: "", startTime: start,
+                endTime: start.addingTimeInterval(15), source: .microphone, confidence: nil, createdAt: start,
+                audioPath: "audio/batch_\(step)_microphone_test.m4a", transcriptStatus: "pending",
+                qualityFlags: [0, 5, 6, 7].contains(step) ? AudioPreparationMetadata.lowEnergyPending : nil)
+        }
+        let counts = try RecordingCounts(saved)
+        XCTAssertEqual(TranscriptPresentationPolicy.recordingSummary(counts),
+                       "0 with words · 4 awaiting first text · 4 likely quiet")
+        XCTAssertEqual(TranscriptPresentationPolicy.presentationRows(from: saved).map(\.id),
+                       saved.map(\.id))
+    }
+
+    func testRecordingSummaryGroupsBySourceAndOriginalPath() throws {
+        func row(_ id: Int64, path: String?, batchPath: String? = nil, source: AudioSource = .microphone,
+                 text: String = "", status: String = "pending", flags: String? = nil) -> AudioTranscription {
+            .init(id: id, sessionID: nil, text: text, startTime: base, endTime: base.addingTimeInterval(3),
+                  source: source, confidence: nil, createdAt: base, audioPath: path, batchAudioPath: batchPath,
+                  transcriptStatus: status, qualityFlags: flags)
+        }
+
+        let batch = "audio/batch.m4a"
+        let left = row(1, path: "audio/sentence1.m4a", batchPath: batch, text: "First sentence", status: "transcribed")
+        let right = row(2, path: "audio/sentence2.m4a", batchPath: batch, text: "Second sentence", status: "transcribed")
+        let queued = row(3, path: batch, source: .system)
+        let stalePending = row(4, path: batch)
+        let quiet = row(5, path: "audio/quiet.m4a", flags: AudioPreparationMetadata.lowEnergyPending)
+        let probable = row(6, path: "audio/probable.m4a", text: "[silence]", status: "probable_silence")
+        let blank = row(7, path: "audio/blank.m4a", status: "transcribed", flags: AudioPreparationMetadata.verifiedBlank)
+        let malformed = row(8, path: "audio/../malformed.m4a")
+        let unknown = row(9, path: "audio/unknown.m4a", status: "unknown")
+        let failed = row(10, path: "audio/failed.m4a", text: "[decode_error]", status: "probable_silence")
+
+        let repair = row(11, path: "audio/repair.m4a", status: "needs_repair")
+        let reviewed = row(12, path: "audio/other.m4a", status: "needs_review")
+        let counts = try RecordingCounts([left, right, queued, queued, stalePending,
+            quiet, probable, blank, malformed, unknown, failed, repair, reviewed])
+        XCTAssertEqual(counts.blank, 1)
+        XCTAssertEqual(counts.noWords, 2)
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(repair), "Needs another pass")
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(reviewed), "No words saved")
+        XCTAssertEqual(counts.withWords, 1)
+        XCTAssertEqual(counts.awaiting, 1)
+        XCTAssertEqual(counts.likelyQuiet, 2)
+        XCTAssertEqual(TranscriptPresentationPolicy.recordingSummary(counts),
+                       "1 with words · 1 awaiting first text · 2 likely quiet · 2 with no words saved · 1 verified blank")
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(queued), "Awaiting first text")
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(quiet), "Likely quiet · awaiting text")
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(probable), "Likely quiet")
+        XCTAssertEqual(TranscriptPreparation.recordingWindowLabel(blank), "Verified blank")
+        XCTAssertNil(TranscriptPreparation.recordingWindowLabel(unknown))
+        XCTAssertNil(TranscriptPreparation.recordingWindowLabel(failed))
+    }
+
+    func testSpeakerCoverageDoesNotClaimMissingResultsWithoutACursor() {
+        XCTAssertNil(TranscriptPresentationPolicy.enrichmentNotice(hasCursor: false, isIncomplete: false))
+        XCTAssertEqual(TranscriptPresentationPolicy.enrichmentNotice(hasCursor: false, isIncomplete: true),
+                       "Speaker and quality coverage is unconfirmed.")
+        XCTAssertEqual(TranscriptPresentationPolicy.enrichmentNotice(hasCursor: true, isIncomplete: true),
+                       "More speaker and quality entries are available to check.")
+    }
+
     func testIntactDraftShowsWhatWasCheckedWithoutPromotingItsRevision() throws {
         let word = AudioPreparationMetadata.wordReview
         let request = AudioPreparationMetadata.contextRequested
@@ -91,7 +155,7 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         XCTAssertEqual(row.transcriptStatus, "pending")
         XCTAssertEqual(row.text, "")
         XCTAssertEqual(TranscriptPresentationPolicy.presentationRows(from: [row]).first?.textPreparationLabel,
-            "Text not ready — waiting for background processing")
+            "Awaiting first text")
         let request = TranscriptAudioRequest(transcription: row)
         let clip = try await TranscriptAudioFileResolver.resolve(request: request, storageRoot: fixture.root)
         XCTAssertEqual(clip.startTime, 0, accuracy: 0.002)
@@ -105,6 +169,7 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         await controller.open(at: base)
         let content = try XCTUnwrap(controller.window?.contentView as? FirstMouseHostingView<TranscriptContentView>)
         XCTAssertEqual(content.rootView.transcriptions.map(\.id), [id])
+        XCTAssertEqual(content.rootView.recordingSummary, "0 with words · 1 awaiting first text")
         XCTAssertEqual(playback.state.phase, .idle, "Opening recordings must not start playback")
         XCTAssertNil(playback.player)
         let pendingCount = try await queries.getUntranscribedBatchCount()
@@ -170,7 +235,7 @@ final class TranscriptRecordingVisibilityTests: XCTestCase {
         XCTAssertEqual(page.transcriptions.first(where: { $0.id == newest })?.text, "Stuart’s amount: $3,210.50 ✅")
         let presented = TranscriptPresentationPolicy.presentationRows(from: page.transcriptions)
         XCTAssertEqual(presented.first(where: { $0.id == repair })?.textPreparationLabel,
-            "Text needs another processing pass")
+            "Needs another pass")
         XCTAssertNil(presented.first(where: { $0.id == newest })?.textPreparationLabel)
         try await database.close()
     }

@@ -524,11 +524,12 @@ public actor AppCoordinator {
         public let totalSentencesAffected: Int
     }
 
-    /// A bounded explicit request still shares native admission with live work.
+    /// The dashboard first fills in current speech, then gives nearby drafts a brief review.
     public func triggerRefinementNow() async -> RefinementRunStatus {
         do {
-            return try await services.manualAudioWork.run(preserveCompletedResultOnCancellation: true) { [self] in
-                await performRefinementNow()
+            return try await services.manualAudioWork.run(preserveCompletedResultOnCancellation: true,
+                                                          dashboardGovernor: services.backgroundProcessing) { [self] in
+                await refreshRecentTranscripts()
             }
         } catch ManualAudioWorkError.busy {
             return .init(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
@@ -537,6 +538,25 @@ public actor AppCoordinator {
             return .init(backfillProcessed: 0, pass2Refined: 0, pass3Refined: 0,
                          totalSentencesAffected: 0, interrupted: true)
         }
+    }
+
+    private func refreshRecentTranscripts() async -> RefinementRunStatus {
+        let now = Date()
+        let backfill = await services.audioBackfill?.processRecentSpeechBatches(now: now)
+        let reviews = await ManualTranscriptReviews(quality: services.audioRefinement,
+            context: services.audioContextualRefinement,
+            recentSince: now.addingTimeInterval(-Self.recentSpeechWindow),
+            qualityLimit: 2, contextLimit: 1, recentOnly: true)
+        if !Task.isCancelled, BackgroundProcessingContext.permit?.cancellation.isCancelled != true,
+           (backfill?.deferredCount ?? 0) == 0 {
+            // Old recovery receipts have a separate maintenance owner. Never
+            // register history as a side effect of checking recent speech.
+            await reviews.runTurns(upTo: 3)
+        }
+        let result = await reviews.result(backfill: backfill)
+        Log.info("[AppCoordinator] Dashboard transcript refresh: \(result.reviewAttempted) attempted, " +
+            "\(result.failed) failed, \(result.deferred) deferred", category: .app)
+        return result
     }
 
     private func performRefinementNow() async -> RefinementRunStatus {
@@ -1812,9 +1832,11 @@ public actor AppCoordinator {
                       !Task.isCancelled, !permit.cancellation.isCancelled else { return }
                 let recentSince = now().addingTimeInterval(-recentSpeechWindow)
                 let recentOnly = await governor.reviewIsRecentOnly(permit)
+                let missedRetry = await governor.shortReviewOpportunity(permit) == .recovery
+                    ? authority.missedRetry(for: permit) : nil
                 await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(authority.admission) {
                     await AudioTranscriptionQueries.$automaticRecoveryOnly.withValue(authority.route == .recoveryOnly) {
-                        await priority.runAutomaticTurn(recentOnly: recentOnly) { lane in
+                        await priority.runAutomaticTurn(recentOnly: recentOnly, recoveringMissed: missedRetry) { lane in
                             let offer = await authority.earlier?.offer(lane)
                             guard !permit.cancellation.isCancelled, !Task.isCancelled else { return .interrupted }
                             return await AudioTranscriptionQueries.$earlierReview.withValue(offer?.target) {
@@ -1825,16 +1847,32 @@ public actor AppCoordinator {
                                 let committed: Bool
                                 switch lane {
                                 case .recentQuality, .missedQuality, .historicalQuality:
-                                    let result = await quality.processAllPendingRefinements(maxBatches: 1,
-                                        recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before)
+                                    let captionCheck: (@Sendable (String) -> Bool)?
+                                    let captionPower = lane == .missedQuality && authority.route == .standalone
+                                        ? await governor.olderCaptionPowerCheck(permit) : nil
+                                    if captionPower != nil {
+                                        captionCheck = { AudioTranscriptQualityPolicy.canRecheckOlderCaption($0) }
+                                    } else {
+                                        captionCheck = nil
+                                    }
+                                    let result = await AudioTranscriptionQueries.$olderCaptionReview.withValue(captionCheck) {
+                                        await quality.processAllPendingRefinements(maxBatches: 1,
+                                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                                            olderCaptionPower: captionPower)
+                                    }
                                     dispatch = result.automaticDispatch
                                     empty = result.emptySelection
                                     committed = result.refinedCount > 0 || result.keptCount > 0
                                 case .recentContext, .missedContext, .historicalContext:
                                     let lowPowerGrant = await governor.idleLowPowerContextPermitID(permit)
-                                    let result = await context.processAllPendingRefinements(maxBatches: 1,
-                                        recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
-                                        idleLowPowerPermitID: lowPowerGrant)
+                                    // A paired review and a Low Power grant each own one file.
+                                    // Additional media checks require an ordinary standalone catch-up turn.
+                                    let savedNeighbour = !fresh && lowPowerGrant == nil && authority.route == .standalone
+                                    let result = await AudioTranscriptionQueries.$allowSavedFollowingContext.withValue(savedNeighbour) {
+                                        await context.processAllPendingRefinements(maxBatches: 1,
+                                            recentSince: bounds.since, freshOnly: fresh, historicalBefore: bounds.before,
+                                            idleLowPowerPermitID: lowPowerGrant)
+                                    }
                                     dispatch = result.automaticDispatch
                                     empty = result.emptySelection
                                     committed = result.refinedCount > 0 || result.keptCount > 0
@@ -1842,8 +1880,15 @@ public actor AppCoordinator {
                                 let submitted = dispatch == .submitted
                                 if submitted {
                                     await governor.noteAutomaticReviewSubmitted(permit)
+                                    if committed { await governor.noteDurableReviewCommitted(permit) }
                                 } else {
                                     await governor.noteAutomaticReviewLookup(permit, empty: empty)
+                                }
+                                if lane == .missedQuality || lane == .missedContext {
+                                    let shortDeadline = await governor.shortReviewOpportunity(permit) == .timedOut
+                                    authority.recordMissedCheck(lane, permit: permit, committed: committed,
+                                        shortDeadline: submitted && shortDeadline,
+                                        retrySubmitted: submitted && missedRetry == lane)
                                 }
                                 let interrupted = dispatch.shouldRetryPreparedRecording || permit.cancellation.isCancelled || Task.isCancelled
                                 if let offer, submitted || !interrupted {

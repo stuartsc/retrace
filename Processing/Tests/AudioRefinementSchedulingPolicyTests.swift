@@ -219,6 +219,67 @@ final class AudioRefinementSchedulingPolicyTests: XCTestCase {
         }
     }
 
+    func testMissedSpeechCanUseExistingLongTurnsWithoutMovingRecentOrHistoricalReservations() async {
+        typealias Lane = AudioReviewPriority.Lane
+        var policy = AudioReviewPriority()
+        var retry: Lane?
+        var paid: [Lane] = []
+        var completed: [Lane] = []
+        for slot in 1...54 {
+            let long = slot.isMultiple(of: 3)
+            let probe = ReviewTurnProbe()
+            await policy.runAutomaticTurn(recoveringMissed: long ? retry : nil) { lane in
+                await probe.attempt(lane) ? .submitted : .noRequest
+            }
+            let attempts = await probe.turns
+            XCTAssertEqual(attempts.count, 1)
+            guard let lane = attempts.first else { return XCTFail("No work at slot \(slot)") }
+            switch slot % 4 {
+            case 1: XCTAssertEqual(lane, .recentQuality)
+            case 3: XCTAssertEqual(lane, .recentContext)
+            case 0: XCTAssertEqual(lane, slot % 8 == 4 ? .historicalQuality : .historicalContext)
+            default: break
+            }
+            if lane == .missedQuality || lane == .missedContext {
+                paid.append(lane)
+                retry = long ? nil : lane
+                if long { completed.append(lane) }
+            }
+        }
+        XCTAssertEqual(paid.prefix(2), [.missedQuality, .missedQuality])
+        XCTAssertEqual(completed.prefix(3), [.missedQuality, .missedQuality, .missedContext])
+    }
+
+    func testRecoveryIsOneEligibilityCheckAndCannotDuplicateOrBypassARevokedSelection() async {
+        for blocked in [false, true] {
+            var policy = AudioReviewPriority()
+            for _ in 0..<17 { await policy.runTurn { _ in true } }
+            let permit = BackgroundProcessingPermit(threadCount: 1)
+            let empty = ReviewTurnProbe(eligible: [.historicalQuality])
+            await BackgroundProcessingContext.$permit.withValue(permit) {
+                await policy.runAutomaticTurn(recoveringMissed: .missedQuality) { lane in
+                    if blocked { permit.cancellation.cancel() }
+                    return await empty.attempt(lane) ? .submitted : .noRequest
+                }
+            }
+            let attempted = await empty.turns
+            XCTAssertEqual(attempted, blocked ? [.missedQuality] :
+                [.missedQuality, .recentQuality, .recentContext, .missedContext, .historicalQuality])
+            XCTAssertEqual(attempted.filter { $0 == .missedQuality }.count, 1)
+        }
+    }
+
+    func testRecoveryOfInterruptedQualityCannotDisplaceAnAlreadyDueMissedContext() async {
+        var policy = AudioReviewPriority()
+        for _ in 0..<33 { await policy.runTurn { _ in true } }
+        let probe = ReviewTurnProbe()
+        await policy.runAutomaticTurn(recoveringMissed: .missedQuality) { lane in
+            await probe.attempt(lane) ? .submitted : .noRequest
+        }
+        let attempts = await probe.turns
+        XCTAssertEqual(attempts, [.missedContext])
+    }
+
     func testEmptyReservedRecoveryOffersFreshSpeechOnceAndHonoursRevocation() async {
         var policy = AudioReviewPriority()
         for _ in 0..<9 { await policy.runTurn { _ in true } }

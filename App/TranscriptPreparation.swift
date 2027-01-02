@@ -82,13 +82,40 @@ public enum TranscriptPreparation {
 
     public static func recordingWindowLabel(_ row: AudioTranscription) -> String? {
         if row.qualityFlags != nil, let label = checkedWordingLabel(row, revision: revision(row)) { return label }
+        if let state = recordingQueueState(row) {
+            switch state {
+            case .queued: return "Awaiting first text"
+            case .quietQueued: return "Likely quiet · awaiting text"
+            case .quiet: return "Likely quiet"
+            }
+        }
         switch row.transcriptStatus.lowercased() {
         case "pending": return "Text not ready — waiting for background processing"
         case "needs_repair", "needs_review":
-            return row.text.isEmpty ? "Text needs another processing pass" : "Draft · improving text"
+            if row.text.isEmpty { return row.transcriptStatus == "needs_repair" ? "Needs another pass" : "No words saved" }
+            return "Draft · improving text"
         case "transcribed" where row.transcriptionPass <= 1: return "Draft"
         default: return nil
         }
+    }
+
+    package enum RecordingQueueState {
+        case queued, quietQueued, quiet
+    }
+
+    package static func recordingQueueState(_ row: AudioTranscription) -> RecordingQueueState? {
+        guard row.transcriptionPass == 1, row.source.isNativeCaptureTrack,
+              row.qualityFlags != AudioPreparationMetadata.verifiedBlank else { return nil }
+        if row.transcriptStatus == "pending", row.text.isEmpty {
+            return row.qualityFlags == AudioPreparationMetadata.lowEnergyPending ? .quietQueued : .queued
+        }
+        if row.transcriptStatus == "probable_silence", row.text.utf8.count <= 32 {
+            switch row.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "", "[silence]", "[blank_audio]", "[no audio]": return .quiet
+            default: break
+            }
+        }
+        return nil
     }
 
     private static func checkedWordingLabel(_ row: AudioTranscription, revision: AudioTranscriptRevision?) -> String? {

@@ -588,6 +588,66 @@ final class AudioProcessingFreshnessTests: XCTestCase {
         queries = AudioTranscriptionQueries(db: try XCTUnwrap(connection))
     }
 
+    func testMixedStockRepairKeepsOriginalEligibleForLocalReviewOnlyAcrossRestart() async throws {
+        let databasePath = root.appendingPathComponent("stock-repair.sqlite").path
+        try await reopenDatabase(at: databasePath)
+        let speech = "We finalised the budget and emailed the amended agreement to Morgan."
+        let mixed = speech + " Thanks for watching."
+        let now = Date()
+        let id = try await seed(at: now.addingTimeInterval(-30))
+        for texts in [[mixed], [speech, speech]] {
+            let governor = FreshnessTestGovernor()
+            let manager = start(service: FreshnessTestTranscriber(texts: texts), governor: governor)
+            await governor.grantOne()
+            let finished = await eventually { await governor.releaseCount == 1 }
+            await stop(manager)
+            XCTAssertTrue(finished)
+            try await reopenDatabase(at: databasePath)
+        }
+        let entry = try await queries.getRetainedFirstPassEntry(id: id)
+        let row = try XCTUnwrap(entry)
+        let path = try XCTUnwrap(row.audioPath)
+        XCTAssertEqual(row.text, mixed)
+        XCTAssertEqual(row.transcriptStatus, "needs_review")
+        XCTAssertTrue(AudioPreparationMetadata.hasMixedCaption(row.qualityFlags))
+        let outstanding = try await queries.getUntranscribedBatchCount()
+        XCTAssertEqual(outstanding, 0)
+        let selection = try await queries.automaticRefinementCandidate(inputPass: 1,
+            recentSince: now.addingTimeInterval(-60), before: nil, excluding: [])
+        XCTAssertEqual(selection?.path, path)
+        let recording = try await queries.recordingForRefinement(batchAudioPath: path, inputPass: 1)
+        XCTAssertTrue(recording?.requiresRegisteredMedia == true)
+        let context = try await queries.getContextBatchEntries(batchAudioPath: path)
+        XCTAssertTrue(context.isEmpty)
+        do {
+            let companion = try await queries.getCompanionFirstPassEntries(batchAudioPath: path)
+            XCTAssertTrue(companion.isEmpty)
+        } catch EvidenceUnavailableReason.notPermitted {}
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(path)), fixture)
+    }
+
+    func testUnmarkedOrContradictoryStockRowsCannotEnterLocalReview() async throws {
+        let marker = AudioPreparationMetadata.speechWithCaption
+        let pending = AudioPreparationMetadata.firstPassRepairPending
+        let text = "We finalised the budget and emailed the amended agreement to Morgan. Thanks for watching."
+        let valid = "\(marker),variant:raw,language_hint:en,attempts:1,\(pending)"
+        for (language, flags) in [
+            ("en", pending), ("en", "junk_pattern," + valid), ("fr", valid),
+            ("en", valid.replacingOccurrences(of: "attempts:1", with: "attempts:2"))
+        ] {
+            let id = try await seed(at: Date().addingTimeInterval(-30))
+            try await queries.updateBatchOutcome(id: id, text: text, transcriptStatus: "needs_repair",
+                detectedLanguage: language, audioVariant: "raw", qualityFlags: flags)
+            let pendingBatch = try await queries.getOldestRepairBatch()
+            let row = try XCTUnwrap(pendingBatch)
+            XCTAssertEqual(row.id, id)
+            let finished = try await preserveFirstPassDraft(row, queries: queries, media: nil)
+            XCTAssertTrue(finished)
+            let review = try await queries.recordingForRefinement(batchAudioPath: row.audioPath, inputPass: 1)
+            XCTAssertNil(review)
+        }
+    }
+
     func testOnlyRetainedSpokenRawDraftsBecomeReviewCandidates() async throws {
         let cases = [("(fire crackling)", false), ("[silence]", false), ("(door closes)", false),
                      ("[footsteps]", false), ("*keyboard typing*", false), ("[door slams]", false),

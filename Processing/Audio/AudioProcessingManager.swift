@@ -194,12 +194,21 @@ func preserveFirstPassDraft(_ batch: UntranscribedBatch, queries: AudioTranscrip
         guard let draft = batch.retainedFirstPass else { return false }
         // Do the lexical work before acquiring the writer. The transaction
         // verifies the same words and uses only the current flags and variant.
-        let reviewable = TranscriptDisplayText.spokenWords(draft.text).map {
-            AudioTranscriptQualityPolicy.canReviewRetainedWords($0, flags: [])
-        } ?? false
+        let words = TranscriptDisplayText.spokenWords(draft.text)
+        let reviewable = words.map { AudioTranscriptQualityPolicy.canReviewRetainedWords($0, flags: []) } ?? false
+        // Only a first reading classified from active English speech can
+        // keep a suspected stock phrase for a local check. Recheck the
+        // actual marker on the current row, never on a stale repair copy.
+        let needsMixedEvidence = !reviewable && draft.language == "en" && words.map {
+            AudioTranscriptQualityPolicy.canReviewRetainedWords($0, flags: [AudioPreparationMetadata.speechWithCaption])
+        } == true
         committed = try await queries.finishRetainedRepair(batch, cancellation: cancellation, media: media) { retained in
             var flags = retained.qualityFlags?.split(separator: ",").map(String.init) ?? []
-            if reviewable, retained.audioVariant == "raw",
+            let marked = needsMixedEvidence && flags == [
+                AudioPreparationMetadata.speechWithCaption, "variant:raw", "language_hint:en",
+                "attempts:1", AudioPreparationMetadata.firstPassRepairPending
+            ]
+            if reviewable || marked, retained.audioVariant == "raw",
                flags.contains(AudioPreparationMetadata.firstPassRepairPending),
                !flags.contains(AudioPreparationMetadata.nativeFirstPassPending),
                !flags.contains(AudioPreparationMetadata.retainedLocalDraft),

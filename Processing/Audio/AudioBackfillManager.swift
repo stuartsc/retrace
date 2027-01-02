@@ -43,6 +43,16 @@ public actor AudioBackfillManager {
     /// Process all saved batch audio files that haven't been transcribed
     /// Returns a summary of what was processed
     public func processAllPendingBatches(maxBatches: Int? = nil) async -> BackfillResult {
+        await processPendingBatches(maxBatches: maxBatches, recentSpeechAt: nil)
+    }
+
+    /// Refresh current drafts only. Each recording gets one reading, with
+    /// enhancement left in the durable repair queue if still needed.
+    public func processRecentSpeechBatches(now: Date = Date()) async -> BackfillResult {
+        await processPendingBatches(maxBatches: 3, recentSpeechAt: now)
+    }
+
+    private func processPendingBatches(maxBatches: Int?, recentSpeechAt: Date?) async -> BackfillResult {
         guard !isRunning else {
             Log.warning("[AudioBackfill] Already running, skipping", category: .processing)
             return BackfillResult(attemptedCount: 0, processedCount: 0, silenceCount: 0,
@@ -65,7 +75,8 @@ public actor AudioBackfillManager {
         var totalDeferred = 0
         var totalSentences = 0
         var attemptedBatches = 0
-        var cursor = resumeAfterUnreadable
+        var cursor = recentSpeechAt == nil ? resumeAfterUnreadable : nil
+        var recentAttemptedIDs: [Int64] = []
 
         // Process in pages of 10 to avoid loading too many at once
         let pageSize = 10
@@ -78,7 +89,13 @@ public actor AudioBackfillManager {
             let batches: [UntranscribedBatch]
             do {
                 try BackgroundProcessingContext.checkCancellation()
-                batches = try await transcriptionQueries.getUntranscribedBatches(limit: fetchLimit, after: cursor)
+                if let recentSpeechAt {
+                    let batch = try await transcriptionQueries.getNewestSpeechPendingBatchWithoutText(
+                        now: recentSpeechAt, excluding: recentAttemptedIDs)
+                    batches = batch.map { [$0] } ?? []
+                } else {
+                    batches = try await transcriptionQueries.getUntranscribedBatches(limit: fetchLimit, after: cursor)
+                }
             } catch is CancellationError {
                 totalDeferred += 1
                 break
@@ -91,7 +108,7 @@ public actor AudioBackfillManager {
             if batches.isEmpty {
                 // A paced run can start after a previously unreadable original.
                 // Once it reaches the end, give that older original another turn.
-                if cursor != nil, attemptedBatches == 0 {
+                if recentSpeechAt == nil, cursor != nil, attemptedBatches == 0 {
                     cursor = nil
                     resumeAfterUnreadable = nil
                     continue
@@ -105,15 +122,17 @@ public actor AudioBackfillManager {
                 if Task.isCancelled { break processingLoop }
                 if let batchLimit, attemptedBatches >= batchLimit { break }
                 attemptedBatches += 1
-                cursor = (batch.startTimeMilliseconds, batch.id)
-                let result = await processSingleBatch(batch)
+                if recentSpeechAt == nil { cursor = (batch.startTimeMilliseconds, batch.id) }
+                else { recentAttemptedIDs.append(batch.id) }
+                let result = await processSingleBatch(batch,
+                    profile: recentSpeechAt == nil ? .exhaustiveRepair : .dashboardFirstPass)
                 switch result {
                 case .deferred:
                     totalDeferred += 1
                     break processingLoop
                 case .unreadableVerifiedMedia:
                     totalFailed += 1
-                    resumeAfterUnreadable = cursor
+                    if recentSpeechAt == nil { resumeAfterUnreadable = cursor }
                 case .transcribed(let sentenceCount):
                     totalProcessed += 1
                     totalSentences += sentenceCount
@@ -121,6 +140,8 @@ public actor AudioBackfillManager {
                     totalSilence += 1
                 case .retainedDraft:
                     totalKept += 1
+                case .queuedRepair:
+                    break
                 case .failed:
                     totalFailed += 1
                 }
@@ -153,11 +174,12 @@ public actor AudioBackfillManager {
         case unreadableVerifiedMedia
         case transcribed(sentenceCount: Int)
         case retainedDraft
+        case queuedRepair
         case silence
         case failed
     }
 
-    private func processSingleBatch(_ batch: UntranscribedBatch) async -> BatchResult {
+    private func processSingleBatch(_ batch: UntranscribedBatch, profile: AudioTranscriptionProfile) async -> BatchResult {
         do { try BackgroundProcessingContext.checkCancellation() } catch { return .deferred }
         // 1. Resolve audio path to full URL
         let fileURL = storageRoot.appendingPathComponent(batch.audioPath)
@@ -209,6 +231,7 @@ public actor AudioBackfillManager {
                 transcriptionService: transcriptionService,
                 wordLevel: true,
                 initialPrompt: nil,
+                profile: profile,
                 retainedFirstPass: batch.retainedFirstPass
             )
             try BackgroundProcessingContext.checkCancellation()
@@ -231,6 +254,25 @@ public actor AudioBackfillManager {
                 return .retainedDraft
             } catch is CancellationError { return .deferred }
             catch { return .failed }
+        }
+
+        if profile == .dashboardFirstPass, batch.windowedExcerpt == nil,
+           AudioTranscriptionRetryPipeline.needsDeferredFirstPassRepair(decision) {
+            if let retained = await retainDraftIfNeeded(transcription.text) { return retained }
+            do {
+                guard try await transcriptionQueries.updatePendingRawBatchOutcome(batch,
+                    text: transcription.text, transcriptStatus: "needs_repair", detectedLanguage: transcription.language,
+                    audioVariant: decision.audioVariant.rawValue,
+                    qualityFlags: Self.qualityFlags(decision, appending: [AudioPreparationMetadata.firstPassRepairPending]),
+                    cancellation: BackgroundProcessingContext.permit?.cancellation, verifiedExcerptMedia: verifiedMedia
+                ) else { return lostSelection() }
+            } catch is CancellationError { return .deferred }
+            catch { return .failed }
+            if TranscriptDisplayText.spokenWords(transcription.text) != nil, decision.status != .probableJunk {
+                NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+                return .transcribed(sentenceCount: 0)
+            }
+            return .queuedRepair
         }
 
         guard decision.shouldStoreText else {
@@ -345,6 +387,9 @@ public actor AudioBackfillManager {
             return .failed
         }
 
+        if profile == .dashboardFirstPass {
+            NotificationCenter.default.post(name: .retraceAudioTextCommitted, object: nil)
+        }
         Log.debug("[AudioBackfill] Transcribed batch \(batch.id): \(sentences.count) sentences status=\(decision.status.rawValue) variant=\(decision.audioVariant.rawValue) language=\(transcription.language ?? "unknown") attempts=\(decision.attempts)", category: .processing)
         return .transcribed(sentenceCount: sentences.count)
     }

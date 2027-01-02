@@ -580,7 +580,7 @@ public struct DashboardView: View {
 
                 // Action buttons
                 openTimelineButton
-                refreshTranscriptsButton
+                checkTranscriptsButton
                 monitorButton
                 if updaterManager.shouldShowWhatsNew {
                     changelogButton
@@ -665,24 +665,24 @@ public struct DashboardView: View {
         MonitorButton(isProcessing: viewModel.ocrQueueDepth > 0)
     }
 
-    // MARK: - Refresh Transcripts Button
+    // MARK: - Transcript Check Button
 
-    @State private var refreshRotation: Double = 0
-    @State private var refreshSpinTask: Task<Void, Never>?
-
-    private var refreshTranscriptsButton: some View {
-        Button(action: {
-            Task { await coordinatorWrapper.refineNow() }
+    private var checkTranscriptsButton: some View {
+        let state = coordinatorWrapper.refinementState
+        let isChecking = state == .running || state == .stopping
+        return Button(action: {
+            switch state {
+            case .ready: coordinatorWrapper.refineNow()
+            case .running: coordinatorWrapper.stopRefinement()
+            case .stopping: break
+            }
         }) {
             HStack(spacing: 6) {
-                Image(systemName: "arrow.clockwise")
+                Image(systemName: isChecking ? "stop.fill" : "arrow.clockwise")
                     .font(.retraceCalloutMedium)
-                    .rotationEffect(.degrees(refreshRotation))
-                if let message = coordinatorWrapper.lastRefinementMessage {
-                    Text(message)
-                        .font(.retraceCaption2Medium)
-                        .transition(.opacity)
-                }
+                Text(state.buttonText ?? state.controlLabel)
+                    .font(.retraceCaption2Medium)
+                    .lineLimit(1)
             }
             .foregroundColor(.retraceSecondary)
             .padding(.horizontal, 10)
@@ -693,28 +693,10 @@ public struct DashboardView: View {
             )
         }
         .buttonStyle(.plain)
-        .disabled(coordinatorWrapper.isRefining)
-        .help("Refresh transcripts — runs pass-2 and pass-3 refinement on any pending audio")
-        .onChange(of: coordinatorWrapper.isRefining) { isRefining in
-            refreshSpinTask?.cancel()
-            if isRefining {
-                // Drive the spin from a loop we can cancel cleanly
-                refreshSpinTask = Task { @MainActor in
-                    while !Task.isCancelled {
-                        withAnimation(.linear(duration: 1.0)) {
-                            refreshRotation += 360
-                        }
-                        try? await Task.sleep(for: .seconds(1), clock: .continuous)
-                    }
-                }
-            } else {
-                // Snap back to 0 with a short settle animation
-                refreshSpinTask = nil
-                withAnimation(.easeOut(duration: 0.2)) {
-                    refreshRotation = 0
-                }
-            }
-        }
+        .disabled(!state.canActivate)
+        .accessibilityLabel(Text(state.controlLabel))
+        .accessibilityValue(Text(isChecking ? "" : state.buttonText ?? ""))
+        .help(state.controlLabel)
     }
 
     // MARK: - Changelog Button

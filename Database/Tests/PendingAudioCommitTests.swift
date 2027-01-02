@@ -82,6 +82,37 @@ final class PendingAudioCommitTests: XCTestCase {
         XCTAssertEqual(published.map(\.text), [record(batch).text])
     }
 
+    func testReviewExpiredDuringFinalPrivacyReservationCannotPublishAReceipt() async throws {
+        let raw = try await makePending()
+        try await queries.updateBatchOutcome(id: raw.id, text: "Before the overnight pause.",
+            transcriptStatus: "needs_review", detectedLanguage: nil, audioVariant: "raw",
+            qualityFlags: AudioPreparationMetadata.reviewedWindowedExcerpt)
+        let loaded = try await queries.recordingForRefinement(batchAudioPath: raw.audioPath, inputPass: 1)
+        let original = try XCTUnwrap(loaded)
+        let afterWake = PendingAudioCompletionFlag()
+        let permit = BackgroundProcessingPermit(threadCount: 1)
+        permit.cancellation.expire(at: 60, now: { afterWake.value ? 61 : 4 })
+        let privacy = NativeMutationFence(expiresAt: .distantFuture, clock: {
+            // The permit was current when we entered the final privacy reservation.
+            afterWake.set()
+            return .distantPast
+        })
+        let wrote = try await BackgroundProcessingContext.$permit.withValue(permit) {
+            try await AudioTranscriptionQueries.$automaticReviewAdmission.withValue(NativeMutationFence()) {
+                try await queries.markWordingReviewed(batchAudioPath: raw.audioPath, expected: original,
+                    privacyFence: privacy, mediaIsCurrent: { true })
+            }
+        }
+        XCTAssertTrue(afterWake.value)
+        XCTAssertTrue(permit.cancellation.didExpire)
+        XCTAssertFalse(wrote)
+        let retained = try await queries.recordingForRefinement(batchAudioPath: raw.audioPath, inputPass: 1)
+        XCTAssertEqual(retained, original)
+        let retry = try await queries.markWordingReviewed(batchAudioPath: raw.audioPath, expected: original,
+            mediaIsCurrent: { true })
+        XCTAssertTrue(retry)
+    }
+
     func testRevokedExcerptPrivacyAtVersionedCommitKeepsOriginalDraftAndWordingMetadata() async throws {
         let raw = try await makePending()
         try await queries.updateBatchOutcome(id: raw.id, text: "The original invoice draft.",

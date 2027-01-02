@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Shared
 import Database
@@ -18,6 +19,267 @@ public actor AudioContextualRefinementManager {
     private let power: @Sendable () -> (onAC: Bool, lowPower: Bool)
     private var isRunning = false
     private var automaticProgress = AutomaticRefinementProgression()
+
+    /// A following sentence is useful after restart, but the words it
+    /// suggests must also be heard in the target alone. Keep no text,
+    /// filenames or audio while waiting for the next admitted opportunity.
+    private struct PendingConfirmation: Sendable {
+        typealias Digest = HashedAuthenticationCode<SHA256>
+        let input: Digest
+        let wording: Digest
+        let support: SavedFollowingSupport
+        let privacy: NativeMutationFence
+        let authority: NativeMutationFence
+        let expiry = ContinuousClock.now.advanced(by: .seconds(900))
+
+        var current: Bool {
+            ContinuousClock.now < expiry &&
+                AudioRefinementMediaReader.accessIsCurrent(privacy) &&
+                AudioRefinementMediaReader.accessIsCurrent(authority)
+        }
+    }
+
+    private var confirmations: [PendingConfirmation] = []
+    private let confirmationKey = SymmetricKey(size: .bits256)
+
+    private func confirmationInput(recording: AudioTranscriptionQueries.RefinementRecording,
+                                   cue: AudioTranscriptionQueries.SavedFollowing,
+                                   files: AudioRefinementMediaReader.FollowingFiles) throws -> PendingConfirmation.Digest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        func versionFields(_ version: SavedAACVersion) -> [String] {
+            [String(version.device), String(version.inode), String(version.size),
+             String(version.changedSeconds), String(version.changedNanos)]
+        }
+        let versions = [versionFields(files.targetVersion), versionFields(files.neighbourVersion)]
+        var mac = HMAC<SHA256>(key: confirmationKey)
+        mac.update(data: try recording.followingRevision(for: cue))
+        mac.update(data: try encoder.encode([files.target, files.neighbour]))
+        mac.update(data: try encoder.encode(versions))
+        return mac.finalize()
+    }
+
+    static func reliableSavedFollowing(_ reading: DetailedTranscriptionResult, saved: String, text: String,
+                                       duration: TimeInterval) -> Bool {
+        guard let validation = validateSavedFollowing(reading, text: text, duration: duration) else { return false }
+        return reliableSavedFollowing(saved: saved, text: text, validation: validation)
+    }
+
+    private struct FollowingFields {
+        let proposed: [Substring]
+        let scores: [Double]
+        let exact: Bool
+
+        var mean: Double { scores.reduce(0, +) / Double(scores.count) }
+    }
+
+    private static func validateSavedFollowing(_ reading: DetailedTranscriptionResult, text: String,
+                                               duration: TimeInterval) -> FollowingFields? {
+        guard reading.wordTimingCoverage == .complete, reading.language == "en",
+              reading.text.utf8.elementsEqual(text.utf8), !reading.words.isEmpty,
+              reading.words.count <= 256 else { return nil }
+        var edge = 0.0
+        var scores: [Double] = []
+        for word in reading.words {
+            guard edge <= word.start, word.start < word.end, word.end <= duration,
+                  let probability = word.confidence, (0...1).contains(probability) else { return nil }
+            scores.append(probability)
+            edge = word.end
+        }
+        let proposed = reading.text.split(whereSeparator: \.isWhitespace)
+        let heard = reading.words.map { $0.word.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard proposed.map(String.init) == heard else { return nil }
+        return .init(proposed: proposed, scores: scores,
+                     exact: zip(proposed, heard).allSatisfy { $0.0.utf8.elementsEqual($0.1.utf8) })
+    }
+
+    private static func reliableSavedFollowing(saved: String, text: String, validation: FollowingFields) -> Bool {
+        let weak = validation.scores.indices.filter { validation.scores[$0] < 0.90 }
+        guard let weakIndex = weak.first else { return true }
+        guard weak.count == 1, validation.scores[weakIndex] >= 0.70, validation.mean >= 0.90, validation.exact,
+              let insertion = followingInsertion(saved: saved, proposed: validation.proposed, minimumSavedFields: 8),
+              abs(weakIndex - insertion) > 1 else { return false }
+        return TranscriptRevisionQuality.admitsWeakFollowingSupport(validation.proposed[weakIndex], in: text)
+    }
+
+    private static func followingInsertion(saved: String, proposed: [Substring], minimumSavedFields: Int) -> Int? {
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        guard original.count >= minimumSavedFields, proposed.count == original.count + 1 else { return nil }
+        let insertion = zip(original, proposed).prefix { $0.0.utf8.elementsEqual($0.1.utf8) }.count
+        guard insertion > 0, insertion < original.count,
+              zip(original.dropFirst(insertion), proposed.dropFirst(insertion + 1)).allSatisfy({
+                  $0.0.utf8.elementsEqual($0.1.utf8)
+              }), TranscriptRevisionQuality.admitsPlainInsertion(proposed[insertion]),
+              !original.contains(where: { followingWordKey($0) == String(proposed[insertion]) }) else { return nil }
+        return insertion
+    }
+
+    private static func followingWordKey(_ word: Substring) -> String {
+        word.trimmingCharacters(in: .punctuationCharacters.union(.symbols)).lowercased()
+    }
+
+    fileprivate struct FollowingInsertion: Sendable {
+        let position: Int
+        let weakFields: Set<Int>
+        let locations: [Range<TimeInterval>]
+
+        func corroborates(_ other: Self) -> Bool {
+            position == other.position && weakFields.isDisjoint(with: other.weakFields) &&
+                zip(locations, other.locations).allSatisfy { a, b in
+                    let aMiddle = a.lowerBound + (a.upperBound - a.lowerBound) / 2
+                    let bMiddle = b.lowerBound + (b.upperBound - b.lowerBound) / 2
+                    return a.overlaps(b) && abs(aMiddle - bMiddle) <= 0.15
+                }
+        }
+    }
+
+    struct SavedFollowingSupport: Sendable {
+        fileprivate let standard: Bool
+        fileprivate let insertion: FollowingInsertion?
+
+        func admitsIndependent(_ other: Self, wordingMatches: Bool) -> Bool {
+            guard wordingMatches else { return false }
+            if standard && other.standard { return true }
+            guard let insertion, let confirmed = other.insertion else { return false }
+            return insertion.corroborates(confirmed)
+        }
+    }
+
+    struct SavedFollowingReading {
+        let transcription: DetailedTranscriptionResult
+        let support: SavedFollowingSupport
+        let preservesSavedComma: Bool
+    }
+
+    static func savedFollowingReading(_ reading: DetailedTranscriptionResult, saved: String, text: String,
+                                      duration: TimeInterval) -> SavedFollowingReading? {
+        guard let validation = validateSavedFollowing(reading, text: text, duration: duration) else { return nil }
+        if let projected = projectFollowingComma(reading, saved: saved, validation: validation),
+           let fields = validateSavedFollowing(projected, text: projected.text, duration: duration),
+           let insertion = corroboratableFollowingInsertion(projected, saved: saved, text: projected.text,
+                                                              duration: duration, validation: fields) {
+            // Even if every confidence is high, the exact other reading must
+            // meet the joint timing and field-evidence checks.
+            return .init(transcription: projected, support: .init(standard: false, insertion: insertion),
+                         preservesSavedComma: true)
+        }
+        // A changed comma or other retained punctuation in a single-word
+        // insertion must never fall back to the general high-score rule.
+        guard !isFollowingInsertionWithChangedFields(saved: saved, proposed: validation.proposed) else { return nil }
+        let standard = reliableSavedFollowing(saved: saved, text: text, validation: validation)
+        let insertion = corroboratableFollowingInsertion(reading, saved: saved, text: text, duration: duration,
+                                                         validation: validation)
+        guard standard || insertion != nil else { return nil }
+        return .init(transcription: reading, support: .init(standard: standard, insertion: insertion),
+                     preservesSavedComma: false)
+    }
+
+    private static func isFollowingInsertionWithChangedFields(saved: String, proposed: [Substring]) -> Bool {
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        // A recogniser can split a comma into its own field. Count lexical
+        // units before comparing the retained bytes, including punctuation.
+        // Existing opener and sentence-end checks remain independent.
+        let before = original.map(followingWordKey).filter { !$0.isEmpty }
+        let heard = proposed.map(followingWordKey).filter { !$0.isEmpty }
+        let index = zip(before, heard).prefix { $0.0 == $0.1 }.count
+        guard index > 0, index < before.count, heard.count > before.count else { return false }
+        // A second unrelated edit must not make a rejected projection
+        // eligible again via the all-high-confidence fallback.
+        guard heard.count == before.count + 1,
+              zip(before.dropFirst(index), heard.dropFirst(index + 1)).allSatisfy({ $0.0 == $0.1 })
+        else {
+            let originalCommas = saved.lazy.filter { $0 == "," }.count
+            let heardCommas = proposed.reduce(0) { $0 + $1.lazy.filter { $0 == "," }.count }
+            return originalCommas != heardCommas
+        }
+        // This looser comparison only detects changes to reject. It never
+        // qualifies a word or punctuation for publication.
+        guard original.count + 1 == proposed.count else { return true }
+        return !original.indices.allSatisfy { i in
+            original[i].utf8.elementsEqual(proposed[i + (i < index ? 0 : 1)].utf8)
+        }
+    }
+
+    private static func projectFollowingComma(_ reading: DetailedTranscriptionResult, saved: String,
+                                              validation: FollowingFields) -> DetailedTranscriptionResult? {
+        func differsByComma(_ a: Substring, _ b: Substring) -> Bool {
+            (a.last == "," && a.dropLast().utf8.elementsEqual(b.utf8)) ||
+                (b.last == "," && b.dropLast().utf8.elementsEqual(a.utf8))
+        }
+        let original = saved.split(whereSeparator: \.isWhitespace)
+        let proposed = validation.proposed
+        guard validation.exact, (6...255).contains(original.count), saved.utf8.count <= 4_096,
+              reading.text.utf8.count <= 4_096, proposed.count == original.count + 1 else { return nil }
+        let index = zip(original, proposed).prefix {
+            $0.0.utf8.elementsEqual($0.1.utf8) || differsByComma($0.0, $0.1)
+        }.count
+        guard index > 0, index < original.count,
+              TranscriptRevisionQuality.admitsPlainInsertion(proposed[index]),
+              TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(proposed[index], in: reading.text) else { return nil }
+        var commaIndex: Int?
+        var words = reading.words
+        for i in original.indices {
+            let heardIndex = i + (i < index ? 0 : 1)
+            let before = original[i]
+            let heard = proposed[heardIndex]
+            if before.utf8.elementsEqual(heard.utf8) { continue }
+            guard commaIndex == nil, i > 0, i < original.count - 1, abs(heardIndex - index) > 1,
+                  differsByComma(before, heard) else { return nil }
+            let (bare, context) = before.last == "," ? (heard, reading.text) : (before, saved)
+            guard TranscriptRevisionQuality.admitsPlainInsertion(bare),
+                  TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(bare, in: context) else { return nil }
+            commaIndex = heardIndex
+            let word = words[heardIndex]
+            words[heardIndex] = .init(word: String(before), start: word.start, end: word.end,
+                                     confidence: word.confidence)
+        }
+        guard commaIndex != nil else { return nil }
+
+        // Insert into the exact saved bytes; only the new word and its
+        // separating space are new. Projection leaves all word times intact.
+        let split = original[index].startIndex
+        let text = String(saved[..<split]) + String(proposed[index]) + " " + String(saved[split...])
+        return .init(text: text, words: words, language: reading.language, duration: reading.duration,
+                     wordTimingCoverage: reading.wordTimingCoverage, whisperArchitecture: reading.whisperArchitecture)
+    }
+
+    private static func corroboratableFollowingInsertion(_ reading: DetailedTranscriptionResult, saved: String,
+                                                          text: String, duration: TimeInterval,
+                                                          validation: FollowingFields) -> FollowingInsertion? {
+        guard duration.isFinite, saved.utf8.count <= 4_096, text.utf8.count <= 4_096, validation.exact,
+              let lexicalMean = LocalAudioRefinementDecode.revisionConfidence(reading.words), lexicalMean >= 0.90,
+              validation.scores.allSatisfy({ $0 >= 0.35 }),
+              let i = followingInsertion(saved: saved, proposed: validation.proposed, minimumSavedFields: 6),
+              TranscriptRevisionQuality.admitsCorroboratedFollowingInsertion(validation.proposed[i], in: text),
+              validation.proposed[i - 1].last.map({ !".!?。！？".contains($0) }) == true else { return nil }
+        let anchors = (i - 1)...(i + 1)
+        let weakFields = Set(validation.scores.indices.filter { validation.scores[$0] < 0.90 })
+        guard weakFields.isDisjoint(with: anchors) else { return nil }
+
+        // Use the same splits as the history writer. A quoted stop, long
+        // pause or forced split can put an apparent interior word in a
+        // different sentence. An untimed fallback is never supporting evidence.
+        let left = reading.words[i - 1]
+        let right = reading.words[i + 1]
+        let segments = SentenceSegmenter.segment(words: reading.words, fullText: text,
+            fallbackDuration: duration, wordTimingCoverage: reading.wordTimingCoverage)
+        guard segments.contains(where: { !$0.words.isEmpty && $0.startTime <= left.start && $0.endTime >= right.end })
+        else { return nil }
+
+        // The adjacent pair must identify one location even when case or
+        // outer punctuation varies elsewhere in the saved text.
+        let before = followingWordKey(validation.proposed[i - 1])
+        let after = followingWordKey(validation.proposed[i + 1])
+        let original = saved.split(whereSeparator: \.isWhitespace).map(followingWordKey).filter { !$0.isEmpty }
+        guard !before.isEmpty, !after.isEmpty,
+              zip(original, original.dropFirst()).filter({ $0.0 == before && $0.1 == after }).count == 1 else { return nil }
+
+        // Store only the field positions still needing support and the three
+        // local intervals. The caller binds those fields to the exact wording.
+        return .init(position: i, weakFields: weakFields, locations: anchors.map {
+            reading.words[$0].start..<reading.words[$0].end
+        })
+    }
 
     // Throttling — more conservative than pass-2 since this is idle-only
     private let batchesPerCycle = 3
@@ -188,9 +450,14 @@ public actor AudioContextualRefinementManager {
                 screening.select()
                 var committed = false
                 var retryUnattempted = false
+                var confirmWithoutHint = false
                 // Release the turn even when a read or inference is interrupted.
                 defer {
-                    if let retryPoint, dispatch != .submitted,
+                    if let retryPoint, confirmWithoutHint {
+                        // One submission per turn. The next normal selection
+                        // must pass the fresh-work and power gates again.
+                        automaticProgress = retryPoint
+                    } else if let retryPoint, dispatch != .submitted,
                        BackgroundProcessingContext.isCancelled || dispatch.shouldRetryPreparedRecording {
                         // No speech ran. Retry the prepared row without
                         // classifying it as a media failure.
@@ -271,6 +538,7 @@ public actor AudioContextualRefinementManager {
                     if phase == .commit, BackgroundProcessingContext.explicitRequest { totalDeferred += 1 }
                     else { totalFailed += 1 }
                 case .deferred(let phase, let reason):
+                    confirmWithoutHint = phase == .context && reason == "confirm_without_hint"
                     retryUnattempted = phase == .context && reason == "read_budget_exceeded"
                     totalDeferred += 1
                     break processingLoop
@@ -301,7 +569,8 @@ public actor AudioContextualRefinementManager {
                     }
                 case .skipped(let reason):
                     totalSkipped += 1
-                    if automaticCandidate != nil, requireNearbyContext, reason == "overlap_only" {
+                    if automaticCandidate != nil, requireNearbyContext,
+                       reason == "overlap_only" || reason == "unverified_following" {
                         // Keep the old words untouched. The existing defer advances
                         // the cursor and cools this path before the next selection.
                         screening.skipBeforeInference()
@@ -377,8 +646,8 @@ public actor AudioContextualRefinementManager {
                                     runMode: RunMode, lookupDeadline: ContinuousClock.Instant?, idleLowPowerPermitID: UUID?) async -> AudioRefinementBatchResult {
         guard !BackgroundProcessingContext.isCancelled else { return .deferred(phase: .recording) }
         // 1. Get neighboring batch text for context
-        let prompt: String
-        let contextSnapshot: AudioTranscriptionQueries.RefinementContext?
+        var prompt: String
+        let selectedContext: AudioTranscriptionQueries.RefinementContext
         do {
             // Manual and automatic reads need the same track, origin and
             // freshness checks. A closer row can belong to another conversation.
@@ -394,7 +663,7 @@ public actor AudioContextualRefinementManager {
             guard let nearby else { return .skipped(reason: "no_context") }
             guard !nearby.usesFollowingWords || (scoped && runMode == .automatic && mediaReader != nil)
             else { return .skipped(reason: "no_context") }
-            contextSnapshot = nearby
+            selectedContext = nearby
             // Prompting with the five seconds shared by adjacent files can
             // make Whisper skip the opening.
             prompt = Self.independentContext(nearby.text, saved: recording.inputText)
@@ -447,16 +716,83 @@ public actor AudioContextualRefinementManager {
             return .mediaFailure(error, automatic: automatic, requiresManifest: requiresManifest, privacy: privacyFence)
         }
 
+        let contextSnapshot: AudioTranscriptionQueries.RefinementContext?
+        let files: AudioRefinementMediaReader.FollowingFiles?
+        let input: PendingConfirmation.Digest?
+        let confirmation: PendingConfirmation?
+        if selectedContext.savedFollowing != nil {
+            do {
+                guard automatic, idleLowPowerPermitID == nil, let privacyFence, let mediaReader, let originalManifest,
+                      let authority = AudioTranscriptionQueries.automaticReviewAdmission
+                else { return .skipped(reason: "unverified_following") }
+                // At most three separate files in the 30-second window. One
+                // overlapping or unavailable file must not mask a usable one.
+                var chosen: (AudioTranscriptionQueries.SavedFollowing, AudioRefinementMediaReader.FollowingFiles)?
+                for choice in selectedContext.savedCandidates {
+                    try BackgroundProcessingContext.checkCancellation()
+                    try privacyFence.withAdmission {}
+                    try authority.withAdmission {}
+                    do {
+                        if let pair = try await mediaReader.followingFiles(for: choice, recording: recording,
+                            original: originalManifest, root: storageRoot, version: fileVersion, privacy: privacyFence) {
+                            chosen = (choice, pair)
+                            break
+                        }
+                    } catch {
+                        if error is CancellationError || AutomaticRefinementProgression.deferralReason(error) != nil {
+                            throw error
+                        }
+                    }
+                }
+                guard let (cue, pair) = chosen, let verified = selectedContext.selecting(cue) else {
+                    return .skipped(reason: "unverified_following")
+                }
+                prompt = Self.independentContext(verified.text, saved: recording.inputText)
+                guard !prompt.isEmpty else { return .skipped(reason: "overlap_only") }
+                let fingerprint = try confirmationInput(recording: recording, cue: cue, files: pair)
+                confirmations.removeAll { !$0.current }
+                let prior = confirmations.first { $0.privacy === privacyFence && $0.authority === authority &&
+                    $0.input == fingerprint }
+                let matches: (@Sendable (String) -> Bool)?
+                if let prior {
+                    matches = { [confirmationKey] wording in
+                        prior.current && HMAC<SHA256>.isValidAuthenticationCode(prior.wording,
+                            authenticating: Data(wording.utf8), using: confirmationKey)
+                    }
+                } else {
+                    matches = nil
+                }
+                guard let context = verified.verifyingSavedFollowing(media: {
+                    pair.current() && (prior?.current ?? true)
+                }, matches: matches) else { return .deferred(phase: .context) }
+                input = fingerprint
+                confirmation = prior
+                files = pair
+                contextSnapshot = context
+            } catch {
+                if error is CancellationError || BackgroundProcessingContext.isCancelled ||
+                    !AudioRefinementMediaReader.accessIsCurrent(privacyFence) {
+                    return .deferred(phase: .context)
+                }
+                return .skipped(reason: "unverified_following")
+            }
+        } else {
+            files = nil
+            input = nil
+            confirmation = nil
+            contextSnapshot = selectedContext
+        }
+
         let windows = LocalAudioRefinementDecode.excerptWindows(for: recording, manifest: originalManifest,
                                                                 queries: transcriptionQueries)
         // Decoding releases the actor. A neighbour can change or lose access
         // before inference. Recheck here and under the final write transaction.
-        if scoped, recording.isRetainedWindowedExcerpt {
+        if scoped, recording.isRetainedWindowedExcerpt || files != nil {
             do {
                 guard let contextSnapshot,
                       let stillAvailable = try await automaticReader().automaticRefinementContext(
                         forBatchPath: batchPath, recording: recording),
-                      stillAvailable == contextSnapshot
+                      stillAvailable.selecting(contextSnapshot.savedFollowing) == contextSnapshot
                 else { return .deferred(phase: .context, reason: "context_changed") }
             } catch {
                 return .deferred(phase: .context, reason: "context_unavailable")
@@ -480,7 +816,8 @@ public actor AudioContextualRefinementManager {
                 decision = try await LocalAudioRefinementDecode.$promptSource.withValue(contextSnapshot) {
                     try LocalAudioRefinementDecode.checkPromptSource()
                     return try await LocalAudioRefinementDecode.run(decoded, service: transcriptionService,
-                        prompt: prompt, dispatch: &dispatch, automatic: automatic, admitted: stillAdmitted)
+                        prompt: confirmation == nil ? prompt : nil, dispatch: &dispatch,
+                        automatic: automatic, admitted: stillAdmitted)
                 }
             } else {
                 decision = try await AudioTranscriptionRetryPipeline.transcribeBest(
@@ -495,9 +832,18 @@ public actor AudioContextualRefinementManager {
             if error is CancellationError || BackgroundProcessingContext.isCancelled { return .deferred(phase: .inference) }
             return .failed(phase: .inference, reason: "transcription_failed")
         }
+        if let files {
+            do {
+                guard let mediaReader, try await mediaReader.confirmFollowingFiles(files) else {
+                    return .deferred(phase: .context, reason: "context_changed")
+                }
+            } catch {
+                return .deferred(phase: .context, reason: "context_unavailable")
+            }
+        }
         let saved = recording.inputText
         let completion: ExcerptReadingAgreement.Completion?
-        if automatic, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+        if automatic, files == nil, decision.status == .transcribed, decision.qualityFlags.isEmpty,
            decision.audioVariant == .raw, decision.attempts == 1, let privacyFence, let originalManifest,
            let rowID = recording.retainedWindowedExcerptID, let agreement = mediaReader?.agreement {
             completion = agreement.completingTiming(rowID: rowID, start: recording.startTime, saved: saved,
@@ -506,16 +852,23 @@ public actor AudioContextualRefinementManager {
         } else {
             completion = nil
         }
-        let transcription = completion?.reading ?? decision.transcription
-
-        // 7. Segment into sentences
-        let sentences = SentenceSegmenter.segment(
-            words: transcription.words,
-            fullText: transcription.text,
-            fallbackDuration: decoded.duration,
-            wordTimingCoverage: transcription.wordTimingCoverage
-        )
-
+        func segment(_ reading: DetailedTranscriptionResult) -> [SentenceSegmenter.Sentence] {
+            SentenceSegmenter.segment(words: reading.words, fullText: reading.text, fallbackDuration: decoded.duration,
+                                      wordTimingCoverage: reading.wordTimingCoverage)
+        }
+        let decodedReading = completion?.reading ?? decision.transcription
+        let decodedSentences = segment(decodedReading)
+        let decodedText = decision.shouldStoreText ? decodedSentences.map(\.text).joined(separator: " ") : ""
+        let following: SavedFollowingReading?
+        if input != nil, decision.status == .transcribed, decision.qualityFlags.isEmpty,
+           decision.audioVariant == .raw, decision.attempts == 1 {
+            following = Self.savedFollowingReading(decodedReading, saved: saved, text: decodedText,
+                                                   duration: decoded.duration)
+        } else {
+            following = nil
+        }
+        let transcription = following?.transcription ?? decodedReading
+        let sentences = following?.preservesSavedComma == true ? segment(transcription) : decodedSentences
         let candidate = decision.shouldStoreText ? sentences.map(\.text).joined(separator: " ") : ""
         let quality = TranscriptRevisionQuality.evaluateRecording(stage: .context, saved: saved, candidate: candidate,
             result: transcription, candidateIsClean: decision.status == .transcribed,
@@ -538,13 +891,45 @@ public actor AudioContextualRefinementManager {
         }
         let selected = repair.map(TranscriptRevisionQuality.spellingMeasurement) ?? quality
         Log.info("[AudioRevision] " + selected.diagnostic, category: .processing)
-        guard selected.accept, !recording.isUnmarkedShortReply,
-              contextSnapshot?.supportsWording(candidate) != false else {
+        guard selected.accept, !recording.isUnmarkedShortReply else {
             return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
         guard Self.acceptsContextualRevision(saved: saved, candidate: repair?.text ?? candidate,
                                             prompt: prompt, originalHint: contextSnapshot?.text, allowsUnchanged: !scoped) else {
             return .keptExisting(reason: "no_contextual_improvement", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
+        }
+
+        var writerContext = contextSnapshot
+        if let input, let privacyFence, let authority = AudioTranscriptionQueries.automaticReviewAdmission {
+            guard let following, let contextSnapshot,
+                  candidate.utf8.elementsEqual(following.transcription.text.utf8) else {
+                return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
+            }
+            if let confirmation {
+                let matches: @Sendable (String) -> Bool = { [support = following.support] wording in
+                    confirmation.support.admitsIndependent(support,
+                        wordingMatches: contextSnapshot.supportsWording(wording))
+                }
+                guard matches(candidate),
+                      let confirmedContext = contextSnapshot.verifyingSavedFollowing(media: {
+                          contextSnapshot.admitsMedia()
+                      }, matches: matches) else {
+                    return .keptExisting(reason: "uncertain_following", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
+                }
+                writerContext = confirmedContext
+            } else {
+                guard !BackgroundProcessingContext.isCancelled, contextSnapshot.admitsMedia(),
+                      AudioRefinementMediaReader.accessIsCurrent(authority) else { return .deferred(phase: .context) }
+                confirmations.removeAll { !$0.current || $0.input == input }
+                if confirmations.count >= 8 { confirmations.removeFirst() }
+                let wording = HMAC<SHA256>.authenticationCode(for: Data(candidate.utf8), using: confirmationKey)
+                confirmations.append(.init(input: input, wording: wording, support: following.support,
+                    privacy: privacyFence, authority: authority))
+                return .deferred(phase: .context, reason: "confirm_without_hint")
+            }
+        }
+        guard writerContext?.supportsWording(candidate) != false else {
+            return .keptExisting(reason: "revision_quality", contextSnapshot: contextSnapshot, legacyFence: legacyFence)
         }
 
         // Contextual refinement shares the immutable raw batch with earlier passes.
@@ -585,7 +970,7 @@ public actor AudioContextualRefinementManager {
                 guard !records.isEmpty else { return .skipped(reason: "empty_replacement_batch") }
                 inserted = try await transcriptionQueries.replacePass2RecordsForBatch(
                     batchAudioPath: batchPath, with: records, expectedRecording: recording,
-                    expectedContext: contextSnapshot?.text, contextProof: contextSnapshot,
+                    expectedContext: writerContext?.text, contextProof: writerContext,
                     privacyFence: privacyFence ?? legacyFence, mediaIsCurrent: mediaIsCurrent)
             }
             guard !inserted.isEmpty else {

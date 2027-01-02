@@ -4,6 +4,22 @@ import XCTest
 
 @MainActor
 final class ManualRefinementPresentationTests: XCTestCase {
+    func testRecentSpeechCheckOffersStopUntilCancellationIsRequested() {
+        let ready = AppCoordinatorWrapper.RefinementState.ready(nil)
+        XCTAssertTrue(ready.canActivate)
+        XCTAssertEqual(ready.controlLabel, "Check recent speech")
+
+        let running = AppCoordinatorWrapper.RefinementState.running
+        XCTAssertTrue(running.canActivate)
+        XCTAssertEqual(running.buttonText, "Stop")
+        XCTAssertEqual(running.controlLabel, "Stop checking recent speech")
+
+        let stopping = AppCoordinatorWrapper.RefinementState.stopping
+        XCTAssertFalse(stopping.canActivate)
+        XCTAssertEqual(stopping.buttonText, "Stopping…")
+        XCTAssertEqual(stopping.controlLabel, "Stopping transcript check")
+    }
+
     func testZeroSummaryDoesNotClaimTheQueueIsClear() {
         XCTAssertEqual(AppCoordinatorWrapper.refinementMessage(for: status()), "No transcript changes")
         XCTAssertEqual(AppCoordinatorWrapper.refinementMessage(for: status(reviewAttempted: 1)), "No transcript changes")
