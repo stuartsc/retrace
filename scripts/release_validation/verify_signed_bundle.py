@@ -522,13 +522,13 @@ SMALLER_SCREENSHOTS_SUPPORT = {
     "docs/smaller-screenshots-20261229.md",
 }
 
-VERIFIED_TRANSCRIPTION_BUILD = "2612.31.17"
+VERIFIED_TRANSCRIPTION_BUILD = "2701.2.1"
 # This published commit has the same tree as de03915, without claiming its history.
 VERIFIED_TRANSCRIPTION_BASE = "af578fee14e3a474dae009d2111536a2bd07ce45"
 VERIFIED_TRANSCRIPTION_BASE_TREE = "486d504c0f96329f764c84da958a92cb6885acde"
 # Pin the exact production and test bytes independently of the command-line
 # commit. The release helper itself is deliberately outside its own digest.
-VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "19be52d5b326773e4d208663da0fd83c215be6bd46f46919f87f0712e5f336bb"
+VERIFIED_TRANSCRIPTION_SWIFT_SHA256 = "312cf41621f2109c1494da34896ac861438262673d328bdfcd13b75c5926b66f"
 VERIFIED_TRANSCRIPTION_WHISPER_LIBRARY = "libwhisper.1.dylib"
 _REVIEWED_WHISPER_DYLIB_SHA256 = "ad9745629c9063c89af1320b2cf45cbf73df739aabcaba775b75b2d6cf8fadc6"
 # Each entry pins the change status, Git mode and bytes independently of Swift.
@@ -545,6 +545,12 @@ VERIFIED_TRANSCRIPTION_WHISPER_SHA256 = {
     path: digest for path, (_, _, digest) in VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()
 }
 VERIFIED_TRANSCRIPTION_SOURCES = {
+    "Processing/Audio/OlderCaptionReview.swift",
+    "Processing/Audio/ReviewModelLoader.swift",
+    "Shared/Models/RecordedCaption.swift",
+    "UI/Views/Audio/TranscriptRecordingLoader.swift",
+    "UI/Views/Audio/TranscriptWindowController.swift",
+    "UI/Views/Dashboard/DashboardView.swift",
     "App/AppCoordinator.swift",
     "App/AudioPrivacyManagedStores.swift",
     "App/AudioPrivacyOutput.swift",
@@ -655,6 +661,10 @@ VERIFIED_TRANSCRIPTION_SOURCES = {
     "UI/Views/Dashboard/LiveContextWorkspaceView.swift",
 }
 VERIFIED_TRANSCRIPTION_TESTS = {
+    "Processing/Tests/MixedStockPhraseTests.swift",
+    "Processing/Tests/OlderCaptionReviewTests.swift",
+    "Processing/Tests/ReviewModelLoaderTests.swift",
+    "Processing/Tests/SavedFollowingConfidenceTests.swift",
     "App/Tests/AuthoredSpellingBenchmark.swift",
     "App/Tests/AutomaticReviewBacklogTests.swift",
     "App/Tests/BackgroundProcessingGovernorTests.swift",
@@ -747,6 +757,13 @@ VERIFIED_TRANSCRIPTION_TESTS = {
     "UI/Tests/WindowedExcerptPlaybackTests.swift",
 }
 VERIFIED_TRANSCRIPTION_NEW_FILES = {
+    "Processing/Audio/OlderCaptionReview.swift",
+    "Processing/Audio/ReviewModelLoader.swift",
+    "Processing/Tests/MixedStockPhraseTests.swift",
+    "Processing/Tests/OlderCaptionReviewTests.swift",
+    "Processing/Tests/ReviewModelLoaderTests.swift",
+    "Processing/Tests/SavedFollowingConfidenceTests.swift",
+    "Shared/Models/RecordedCaption.swift",
     "App/Companion/CompanionTranscriptSelection.swift",
     "App/Companion/EarlierRecordingReview.swift",
     "App/LocalWordingReview.swift",

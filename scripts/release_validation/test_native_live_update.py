@@ -115,7 +115,16 @@ class NativeLiveUpdateTests(unittest.TestCase):
         self.assertIn("Database/Context/CompanionCandidatePersistence.swift", bundle.VERIFIED_TRANSCRIPTION_SOURCES)
         self.assertIn("Database/Tests/CompanionEligibilityTests.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
         self.assertIn("UI/Tests/LiveContextRecordingFixture.swift", bundle.VERIFIED_TRANSCRIPTION_TESTS)
-        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2612.31.17")
+        self.assertEqual(bundle.VERIFIED_TRANSCRIPTION_BUILD, "2701.2.1")
+        for path in ("UI/Views/Dashboard/DashboardView.swift", "UI/Views/Audio/TranscriptRecordingLoader.swift",
+                     "UI/Views/Audio/TranscriptWindowController.swift", "Processing/Audio/ReviewModelLoader.swift",
+                     "Processing/Audio/OlderCaptionReview.swift", "Shared/Models/RecordedCaption.swift"):
+            self.assertIn(path, bundle.VERIFIED_TRANSCRIPTION_SOURCES)
+        for name in ("MixedStockPhraseTests", "OlderCaptionReviewTests", "ReviewModelLoaderTests",
+                     "SavedFollowingConfidenceTests"):
+            path = f"Processing/Tests/{name}.swift"
+            self.assertIn(path, bundle.VERIFIED_TRANSCRIPTION_NEW_FILES)
+            self.assertIn(path, bundle.VERIFIED_TRANSCRIPTION_TESTS)
         required = bundle.VERIFIED_TRANSCRIPTION_SOURCES | bundle.VERIFIED_TRANSCRIPTION_TESTS
         changes = {path: "A" if path in bundle.VERIFIED_TRANSCRIPTION_NEW_FILES else "M" for path in required}
         changes.update({path: status for path, (status, _, _) in bundle.VERIFIED_TRANSCRIPTION_WHISPER_FILES.items()})
