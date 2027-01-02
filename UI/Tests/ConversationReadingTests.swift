@@ -472,6 +472,7 @@ final class ConversationReadingTests: XCTestCase {
                 XCTAssertEqual(preceding.earlierDraftReadings, [old])
                 XCTAssertEqual(preceding.earlierDraftFragment, old)
                 XCTAssertEqual(preceding.originalRecordingWording, a.row.text)
+                XCTAssertFalse(preceding.compactEarlierDraft)
                 let restored = try XCTUnwrap(readWindows([a], previous: reading).rows(live: []).only)
                 XCTAssertEqual(restored.text, a.row.text)
                 XCTAssertNil(restored.earlierDraftFragment)
@@ -565,6 +566,112 @@ final class ConversationReadingTests: XCTestCase {
                 XCTAssertEqual(rows.map(\.text), [new, earlier.row.text], new)
                 XCTAssertNil(rows.last?.earlierDraftFragment, new)
             }
+        }
+    }
+
+    func testLinkedShortInputWithChangedOpeningKeepsFullDraftAndBothPlaybacks() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let earlierLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let laterLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: earlierLink.lastInputID)
+        let lead = "We crossed over."
+        let tail = "Indeed, strong winds move a sail."
+        let opening = "Indeed, strong wind moves a sand dune near campus. Birds gather."
+        func older(_ words: String? = nil, lead otherLead: String? = nil,
+                   input: Range<Int64> = 216_000..<240_000) throws -> Window {
+            let text = words ?? tail, initial = otherLead ?? lead
+            return try window(607, at: 0, text: initial + " " + text,
+                excerpts: [70_000..<124_000, input], grant: grant,
+                lengths: [initial.utf8.count, text.utf8.count], link: earlierLink)
+        }
+        func newer(_ words: String? = nil, input: Range<Int64> = 216_000..<264_000,
+                   link: ConversationExcerptLink? = nil, otherGrant: ConversationExcerptGrant? = nil,
+                   exactText: Bool = true) throws -> Window {
+            let text = words ?? opening
+            return try window(608, at: 160_080, text: text, excerpts: [input], grant: otherGrant ?? grant,
+                lengths: [text.utf8.count - (exactText ? 0 : 1)], link: link)
+        }
+        let earlier = try older()
+        let later = try newer(link: laterLink)
+        let page = readWindows([later, earlier])
+        let rows = page.rows(live: [])
+        XCTAssertEqual(rows.map(\.text), [opening, lead])
+        XCTAssertEqual(rows.last?.earlierDraftReadings, [tail])
+        XCTAssertEqual(rows.last?.earlierDraftFragment, tail)
+        XCTAssertEqual(rows.last?.originalRecordingWording, earlier.row.text)
+        XCTAssertEqual(rows.last?.compactEarlierDraft, true)
+        for (passage, original) in zip(rows, [later, earlier]) {
+            let playback = try XCTUnwrap(passage.actionItem?.recording)
+            XCTAssertEqual(playback, original.row)
+            XCTAssertEqual(TranscriptAudioRequest(transcription: playback).excerpt?.path, original.row.audioPath)
+        }
+        XCTAssertEqual(readWindows([earlier], previous: page).rows(live: []).only?.text, earlier.row.text)
+        XCTAssertEqual(readWindows([later, try older(lead: tail)]).rows(live: []).map(\.text), [opening, tail])
+
+        let independent = [
+            (earlier, try newer()),
+            (earlier, try newer(link: .init(lastInputID: UUID(), extendsInputID: UUID()))),
+            (earlier, try newer(link: laterLink, otherGrant: .init(lane: NativeMutationFence(), output: nil, feature: nil))),
+            (earlier, try newer(link: laterLink, exactText: false)),
+            (earlier, try newer(input: 216_001..<264_000, link: laterLink)),
+            (earlier, try newer(input: 216_000..<263_999, link: laterLink)),
+            (try older(input: 215_999..<240_000), try newer(input: 215_999..<264_001, link: laterLink)),
+            (earlier, try newer(opening + " Indeed the wind moves a sand dune.", link: laterLink)),
+            (earlier, try newer(opening + " Strong gusts followed.", link: laterLink)),
+            (earlier, try newer("Indeed, strong gusts moves a sand dune near campus.", link: laterLink)),
+            (earlier, try newer("Indeed strong wind moves a sand dune near campus.", link: laterLink)),
+            (earlier, try newer("indeed, strong wind moves a sand dune near campus.", link: laterLink)),
+            (earlier, try newer("Indeed, strong Wind moves a sand dune near campus.", link: laterLink)),
+            (earlier, try newer("Indeed, strong wind moves a sand dune\tnear campus.", link: laterLink)),
+            (earlier, try newer("Indeed, strong wind moves a sand dune near $5.", link: laterLink)),
+            (try older("Indeed, the winds move a sail."),
+             try newer("Indeed, the wind moves a sand dune near campus.", link: laterLink)),
+            (try older("Indeed, tenants draft a long treaty."),
+             try newer("Indeed, tenants drain a long trench near campus.", link: laterLink)),
+            (try older("Indeed, strong fours move a sail."),
+             try newer("Indeed, strong four moves a sand dune near campus.", link: laterLink)),
+            (try older("Indeed, strong approves move a sail."),
+             try newer("Indeed, strong approve moves a sand dune near campus.", link: laterLink)),
+            (try older("Indeed, strong nor move a sail."),
+             try newer("Indeed, strong for moves a sand dune near campus.", link: laterLink)),
+            (try older("Indeed, strong winds move a paid."),
+             try newer("Indeed, strong wind moves a pair near campus.", link: laterLink))
+        ]
+        for (first, second) in independent {
+            let rows = readWindows([second, first], previous: page).rows(live: [])
+            XCTAssertEqual(rows.map(\.text), [second.row.text, first.row.text], second.row.text)
+            XCTAssertTrue(rows.allSatisfy { $0.earlierDraftFragment == nil }, second.row.text)
+            XCTAssertTrue(rows.allSatisfy { !$0.compactEarlierDraft }, second.row.text)
+        }
+    }
+
+    func testTwoEarlierInputsStayReadableWithAConfirmedShortPrefixRevision() throws {
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let earlierLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: nil)
+        let laterLink = ConversationExcerptLink(lastInputID: UUID(), extendsInputID: earlierLink.lastInputID)
+        let lead = ["The hall was empty.", "Someone opened a window."]
+        let tail = "Notice, the drum is a trap."
+        let earlierFragments = lead + [tail]
+        let laterFragments = ["Notice, they drum as a tram pulls into town. Birds scatter.", "A bell rings."]
+        let earlier = try window(609, at: 1_282_240, text: earlierFragments.joined(separator: " "),
+            excerpts: [1_282_240..<1_369_600, 1_389_600..<1_470_000, 1_497_600..<1_516_800],
+            grant: grant, lengths: earlierFragments.map { $0.utf8.count }, sampleCount: 240_320, link: earlierLink)
+        let later = try window(610, at: 1_442_560, text: laterFragments.joined(separator: " "),
+            excerpts: [1_497_600..<1_577_600, 1_577_600..<1_630_000],
+            grant: grant, lengths: laterFragments.map { $0.utf8.count }, sampleCount: 240_320, link: laterLink)
+
+        let rows = readWindows([later, earlier]).rows(live: [])
+        XCTAssertEqual(rows.map(\.text), [later.row.text, lead.joined(separator: " ")])
+        XCTAssertEqual(rows.last?.earlierDraftReadings, [tail])
+        XCTAssertEqual(rows.last?.earlierDraftFragment, tail)
+        XCTAssertEqual(rows.last?.originalRecordingWording, earlier.row.text)
+        XCTAssertEqual(rows.last?.compactEarlierDraft, true)
+        XCTAssertEqual(rows.first?.compactEarlierDraft, false)
+        for (passage, original) in zip(rows, [later, earlier]) {
+            let retained = try XCTUnwrap(passage.actionItem?.recording)
+            let request = TranscriptAudioRequest(transcription: retained)
+            XCTAssertEqual(retained, original.row)
+            XCTAssertTrue(request.requiresVerifiedExcerpt)
+            XCTAssertEqual(request.excerpt?.path, original.row.audioPath)
         }
     }
 

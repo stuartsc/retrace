@@ -159,6 +159,7 @@ enum ConversationRecordingOverlap {
         var earlierEnding: String? = nil
         var earlierFragment: String? = nil
         var earlierReadings: [String] = []
+        var compactEarlierDraft = false
     }
 
     /// Same-start, same-grant model-input growth is a revision of one decoder input.
@@ -234,33 +235,44 @@ enum ConversationRecordingOverlap {
                 result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail, earlierFragment: tail,
                                                   earlierReadings: readings)
             } else if linkedInput,
-                      confirmedRevision(shorter, longer, longerInput: match.samples, tail: tail) {
+                      let revision = confirmedRevision(shorter, longer, earlierInput: range,
+                                                       longerInput: match.samples, tail: tail) {
                 // The additional audio can change both the wording and the
                 // number of words. Keep the whole first reading visible. Never
                 // assign a time to an inferred word or substitute it in storage.
                 result.tails[shorter.index] = Tail(next: longer.index, suffix: " " + tail,
-                                                  earlierFragment: tail, earlierReadings: [tail])
+                                                  earlierFragment: tail, earlierReadings: [tail],
+                                                  compactEarlierDraft: revision == .compact)
             }
         }
         return result
     }
 
+    private enum ConfirmedRevision {
+        case standard, compact
+    }
+
     /// The recorder compared the shorter decoder input with the first samples
     /// of the longer one. Only the shorter input has to fit both recordings.
-    /// Require one shared phrase too, so a completely different interpretation
-    /// or a repeated phrase stays as two independent readings.
+    /// Require distinctive shared wording so unrelated or repeated phrases
+    /// stay as separate readings.
     private static func confirmedRevision(_ earlier: Excerpt, _ later: Excerpt,
-                                          longerInput: Range<Int64>, tail: String) -> Bool {
+                                          earlierInput: Range<Int64>, longerInput: Range<Int64>,
+                                          tail: String) -> ConfirmedRevision? {
         let a = earlier.anchor.identity, b = later.anchor.identity
         let end = a.startSample + a.sampleCount
         guard a.sampleRate == 16_000, end - b.startSample == 80_000, end < b.startSample + b.sampleCount,
               longerInput.count <= 80_000, tail.utf8.count <= 256,
               let next = later.anchor.recognisedText(at: 0, in: later.row.text), next.utf8.count <= 512
-        else { return false }
+        else { return nil }
         let before = tail.split(whereSeparator: \.isWhitespace)
         let after = next.split(whereSeparator: \.isWhitespace)
         guard (3...32).contains(before.count), (3...32).contains(after.count),
-              !after.starts(with: before) else { return false }
+              !after.starts(with: before) else { return nil }
+        if !later.row.isSpellingRevision, earlierInput.count <= 24_000,
+           longerInput.count >= 2 * earlierInput.count,
+           revisedVeryShortPrefix(tail, next) { return .compact }
+
         // Longest common contiguous run. Count occurrences on both sides.
         // Backwards iteration keeps the previous row in one bounded array.
         var lengths = Array(repeating: 0, count: after.count + 1)
@@ -278,11 +290,77 @@ enum ConversationRecordingOverlap {
                 }
             }
         }
-        guard ties == 1 else { return false }
+        guard ties == 1 else { return nil }
         if best >= 3 {
-            return before[(bestEnd - best)..<bestEnd].contains { $0.count >= 5 && $0.allSatisfy(\.isLetter) }
+            let shared = before[(bestEnd - best)..<bestEnd].contains { $0.count >= 5 && $0.allSatisfy(\.isLetter) }
+            return shared ? .standard : nil
         }
-        return best == 2 && revisedShortOpening(before, after, shorterText: tail, longerText: next)
+        guard best == 2, revisedShortOpening(before, after, shorterText: tail, longerText: next) else { return nil }
+        return .standard
+    }
+
+    /// A short, linked PCM prefix can gain context without retaining a long
+    /// exact phrase. Only consider small changes in place around unique words.
+    private static func revisedVeryShortPrefix(_ shorterText: String, _ longerText: String) -> Bool {
+        let before = shorterText.dropLast().split(separator: " ", omittingEmptySubsequences: false)
+        let after = longerText.split(separator: " ", omittingEmptySubsequences: false)
+        guard shorterText.hasSuffix("."), (6...10).contains(before.count),
+              ((before.count + 2)...32).contains(after.count),
+              let first = before.first, after.first == first else { return false }
+        let opening = first.hasSuffix(",") ? first.dropLast() : first
+        guard opening.utf8.count >= 4, asciiDraftWord(opening, allowsInitialCapital: true),
+              before.dropFirst().allSatisfy({ asciiDraftWord($0) }),
+              after.prefix(before.count).dropFirst().allSatisfy({ asciiDraftWord($0) }) else { return false }
+        var startsSentence = false
+        for token in after.dropFirst(before.count) {
+            let endsSentence = token.last.map { ".?!".contains($0) } == true
+            let letters = endsSentence ? token.dropLast() : token
+            guard asciiDraftWord(letters, allowsInitialCapital: startsSentence),
+                  !startsSentence || letters.utf8.first.map({ (65...90).contains($0) }) == true else { return false }
+            startsSentence = endsSentence
+        }
+
+        let oldWords = draftWords(shorterText), newWords = draftWords(longerText)
+        let aligned = zip(oldWords, newWords)
+        let changes = aligned.enumerated().filter { $0.element.0 != $0.element.1 }
+        guard (2...3).contains(changes.count), let firstChange = changes.first, firstChange.offset < 4,
+              aligned.allSatisfy({ old, new in
+                  !isProtectedOpeningWord(old, additionalWords: protectedPrefixWords) &&
+                      !isProtectedOpeningWord(new, additionalWords: protectedPrefixWords)
+              }),
+              changes.allSatisfy({ index, pair in
+                  let (old, new) = pair
+                  return index == oldWords.count - 1 ? similarPrefixWords(old, new) : similarInteriorWords(old, new)
+              }) else { return false }
+
+        let anchors = aligned.filter { $0.0 == $0.1 && $0.0.utf8.count >= 3 }.map(\.0)
+        return anchors.dropFirst().contains { !weakPrefixAnchors.contains($0) } && anchors.allSatisfy { word in
+            oldWords.filter { $0 == word }.count == 1 && newWords.filter { $0 == word }.count == 1
+        }
+    }
+
+    private static let weakPrefixAnchors: Set<String> = [
+        "and", "are", "but", "for", "from", "had", "has", "have", "her", "him", "his", "its", "our", "she",
+        "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "was", "were",
+        "when", "where", "which", "who", "with", "you", "your"
+    ]
+
+    private static let protectedPrefixWords: Set<String> = ["bought", "lost", "paid", "sent", "sold", "spent", "won"]
+
+    private static func similarInteriorWords(_ old: String, _ new: String) -> Bool {
+        let a = old.utf8, b = new.utf8
+        if a.count == b.count {
+            return a.count <= 3 && zip(a, b).filter { $0 != $1 }.count == 1
+        }
+        if a.count == b.count + 1 { return a.dropLast().elementsEqual(b) }
+        return b.count == a.count + 1 && b.dropLast().elementsEqual(a)
+    }
+
+    private static func similarPrefixWords(_ old: String, _ new: String) -> Bool {
+        let a = old.utf8, b = new.utf8
+        guard abs(a.count - b.count) <= 1 else { return false }
+        if a.count <= 3, b.count <= 3 { return a.first == b.first || a.last == b.last }
+        return a.prefix(2).elementsEqual(b.prefix(2))
     }
 
     /// Both inputs contain a four-word clause at the same sample. A distinctive
@@ -328,9 +406,9 @@ enum ConversationRecordingOverlap {
         "can", "could", "may", "might", "must", "ought", "shall", "should", "will", "would"
     ]
 
-    private static func isProtectedOpeningWord(_ word: String) -> Bool {
+    private static func isProtectedOpeningWord(_ word: String, additionalWords: Set<String> = []) -> Bool {
         func protected(_ stem: String) -> Bool {
-            protectedDraftWords.contains(stem) || protectedOpeningWords.contains(stem)
+            protectedDraftWords.contains(stem) || protectedOpeningWords.contains(stem) || additionalWords.contains(stem)
         }
 
         if protected(word) { return true }

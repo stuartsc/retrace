@@ -18,7 +18,8 @@ from paced_report import (
     PacedReference, ReferenceClip, SavedRow, Span, display_gate, estimate_onset, evaluate, load_reference, main,
     first_text_timing, minimum_edit_matches, onset_timing,
     passage_texts, preview_openings, preview_timing,
-    reconstruct_live, replay_records, review_reading, review_report, score_layers, verified_reading,
+    reconstruct_live, replay_records, review_reading, review_report, revised_growing_sentence, score_layers,
+    unique_shared_word_run, verified_reading,
     validate_recordings, verify_linkage, verify_test_receipts, verify_xctest, wire,
 )
 
@@ -877,6 +878,108 @@ class PacedPrefixReceiptTests(unittest.TestCase):
                         passage_texts(shown, sources, {}, live_allowed=False, growth=growth)
                 with self.assertRaisesRegex(InputError, "draft_growth_not_visible"):
                     passage_texts(shown[:1], saved, {}, live_allowed=False, growth=growth)
+
+    def growing_sentence_receipt(self, earlier, later, *, old_duration=24_000, new_duration=48_000):
+        original = "Opening. " + earlier
+        old = replace(self.old, end=self.old.start + old_duration, text=earlier)
+        new = replace(self.new, end=self.new.start + new_duration, text=later)
+        rows = [
+            self.recording(1, 0, 160_000, ("Opening.", earlier),
+                           [[100, 2_000], [old.start, old.end]], {"lastInput": 0}),
+            self.recording(2, 80_000, self.limit, (later,),
+                           [[new.start, new.end]], {"lastInput": 1, "extendsInput": 0}),
+        ]
+        _, saved, _ = validate_recordings(rows, [Span(100, old.end, original), new], self.limit)
+        shown = [
+            {**self.shown[0], "originalRecordingWording": original,
+             "earlierDraftFragment": earlier, "earlierDraftReadings": [earlier]},
+            {**self.shown[1], "text": later},
+        ]
+        return shown, saved, self.growth(old, new)
+
+    def test_growing_sentence_discloses_the_full_edit_with_both_recordings(self):
+        for earlier, later in (
+            ("Look, this pale tree is brighter.", "Look, this paler tree as brightest among the branches. Leaves stir."),
+            ("Well the map is a plan.", "Well they map as a plant takes root nearby. The plant spreads."),
+            ("Well the map is a plan.", "Well they map as a plan takes root nearby."),
+        ):
+            with self.subTest(earlier=earlier):
+                shown, saved, growth = self.growing_sentence_receipt(earlier, later)
+                reading = passage_texts(shown, saved, {}, live_allowed=False, growth=growth)
+                self.assertEqual(reading.texts, ["Opening.", later])
+                self.assertEqual(reading.disclosed_fragments, 1)
+                self.assertEqual(reading.pcm_prefix_fragments, 1)
+                partial = {**shown[0], "earlierDraftReadings": [earlier.split()[-1]]}
+                for passages, sources, observed, category in (
+                    (shown, saved, None, "draft_growth_not_observed"),
+                    (shown, {**saved, 2: replace(saved[2], link=None)}, growth, "draft_growth_excerpt_link"),
+                    (shown[:1], saved, growth, "draft_growth_not_visible"),
+                    ([partial, shown[1]], saved, growth, "draft_growth_range"),
+                ):
+                    with self.assertRaisesRegex(InputError, category):
+                        passage_texts(passages, sources, {}, live_allowed=False, growth=observed)
+
+    def test_growing_sentence_rejects_ambiguous_or_unbounded_edits(self):
+        earlier = "Well, the map is a plan."
+        later = "Well, they map as a plant takes root nearby."
+        for old, new, timing in (
+            (earlier, later, {"old_duration": 24_001, "new_duration": 48_002}),
+            (earlier, later, {"new_duration": 47_999}),
+            (earlier.replace(" a ", " "), later.replace(" a ", " "), {}),
+            (earlier, "Well, they map as a plant nearby.", {}),
+            (earlier, later + " " + " ".join(["quietly"] * 24), {}),
+            (earlier, later.replace("Well,", "Well"), {}),
+            (earlier, later.replace("Well,", "well,"), {}),
+            (earlier.replace("Well", "Yes"), later.replace("Well", "Yes"), {}),
+            (earlier.replace("plan.", "plan?"), later, {}),
+            (earlier, later.replace(" map ", " Map "), {}),
+            (earlier, later.replace(" map ", "  map "), {}),
+            (earlier, later.replace(" map ", "\x1cmap "), {}),
+            (earlier, later.replace(" plant ", " p1ant "), {}),
+            (earlier, later.replace(" plant ", " +plant "), {}),
+            (earlier, later.replace(" plant ", " plane!? "), {}),
+            (earlier, later.replace(" plant ", " plankton "), {}),
+            (earlier, later.replace(" plant ", " stream "), {}),
+            (earlier.replace("the", "locks"), later.replace("they", "looks"), {}),
+            (earlier.replace("the", "brake"), later.replace("they", "brave"), {}),
+            (earlier, later.replace("they", "too"), {}),
+            (earlier.replace("plan", "paid"), later.replace("plant", "pair"), {}),
+            (earlier.replace("plan", "paids"), later.replace("plant", "pairs"), {}),
+            ("Well, the map is a plan near reeds.", "Well, they map as a plan nears reed beds.", {}),
+            (earlier, later.replace(" a plant ", " at plant "), {}),
+            (earlier, later.replace("they map as a plant", "the map as ago plant"), {}),
+            (earlier, later.replace(" map ", " mat "), {}),
+            (earlier, later.replace("they map", "the mat"), {}),
+            (earlier, later + " They trace a map.", {}),
+            (earlier, later + " Well, it spreads.", {}),
+            (earlier.replace(" a ", " map "), later.replace(" a ", " map "), {}),
+        ):
+            with self.subTest(old=old, new=new, timing=timing):
+                shown, saved, growth = self.growing_sentence_receipt(old, new, **timing)
+                with self.assertRaisesRegex(InputError, "draft_growth_changed_words"):
+                    passage_texts(shown, saved, {}, live_allowed=False, growth=growth)
+
+    def test_growing_sentence_cannot_credit_isolated_late_changes(self):
+        for earlier, later, legacy_matches in (
+            ("Look, the red fox saw llama.", "Look, the red fox saw lllama near camp.", False),
+            ("Look, bright robins quietly train gently amidst hazel garden flowers.",
+             "Look, bright robins quietly traain gently amidst hazel garden flowers bloom nearby.", False),
+            ("Look, bold stars glow is a plan.", "Look, bold stars glow as a plant takes root nearby.", True),
+        ):
+            with self.subTest(earlier=earlier):
+                shown, saved, growth = self.growing_sentence_receipt(earlier, later, old_duration=12_000,
+                                                                    new_duration=24_000)
+                old_window = saved[1].windows[-1]
+                new_window = saved[2].windows[0]
+                self.assertFalse(revised_growing_sentence(old_window, new_window))
+                self.assertEqual(unique_shared_word_run(old_window.words, new_window.words,
+                                                        old_raw=earlier, new_raw=later), legacy_matches)
+                if legacy_matches:
+                    reading = passage_texts(shown, saved, {}, live_allowed=False, growth=growth)
+                    self.assertEqual(reading.texts, ["Opening.", later])
+                else:
+                    with self.assertRaisesRegex(InputError, "draft_growth_changed_words"):
+                        passage_texts(shown, saved, {}, live_allowed=False, growth=growth)
 
     def test_prefix_aliases_are_bounded_well_formed_and_require_digest_linkage(self):
         for link, category in (

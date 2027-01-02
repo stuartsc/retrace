@@ -17,6 +17,9 @@ struct ConversationPassage: Identifiable {
     /// The original disputed decoder fragment, available through the draft disclosure.
     var earlierDraftFragment: String? = nil
     var earlierDraftReadings: [String] = []
+    /// Only a confirmed expansion of the same short preview can use a compact label.
+    /// Its complete first reading remains attached to the earlier recording.
+    var compactEarlierDraft = false
     /// A growing draft can still play a verified original that contains all its samples.
     var liveOriginal: AudioTranscription?
     /// A speaker result has its own turn playback and can retain the earlier whole recording.
@@ -42,6 +45,7 @@ struct ConversationPassage: Identifiable {
               speaker: speaker, item: item, traceID: traceID, alternatives: alternatives,
               originalRecordingWording: originalRecordingWording, earlierDraftEnding: earlierDraftEnding,
               earlierDraftFragment: earlierDraftFragment, earlierDraftReadings: earlierDraftReadings,
+              compactEarlierDraft: compactEarlierDraft,
               liveOriginal: liveOriginal, retainedExcerpt: retainedExcerpt)
     }
 }
@@ -307,6 +311,7 @@ final class ConversationReading {
             rows[index].passage.earlierDraftEnding = end.earlierEnding
             rows[index].passage.earlierDraftFragment = end.earlierFragment
             rows[index].passage.earlierDraftReadings = end.earlierReadings
+            rows[index].passage.compactEarlierDraft = end.compactEarlierDraft
         }
         return (rows.indices.compactMap { folded.contains($0) ? nil : rows[$0] }, overlap)
     }

@@ -411,7 +411,10 @@ struct LiveConversationView<HeaderActions: View, Feedback: View, RowActions: Vie
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } label: {
-                    if !passage.earlierDraftReadings.isEmpty {
+                    if passage.compactEarlierDraft {
+                        Text("Compare earlier draft")
+                            .help("Show the earlier recording’s wording with the revised phrase in bold.")
+                    } else if !passage.earlierDraftReadings.isEmpty {
                         let words = passage.earlierDraftReadings.map { "“\($0)”" }.joined(separator: " … ")
                         Text("Earlier draft · \(words)")
                             .fixedSize(horizontal: false, vertical: true)

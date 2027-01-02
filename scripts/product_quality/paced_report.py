@@ -885,6 +885,13 @@ PROTECTED_OPENING_WORDS = frozenset("""
     can could may might must ought shall should will would
 """.split())
 
+WEAK_SENTENCE_ANCHORS = frozenset("""
+    and are but for from had has have her him his its our she that the their them
+    then there these they this those was were when where which who with you your
+""".split())
+
+PROTECTED_GROWING_SENTENCE_WORDS = PROTECTED_OPENING_WORDS | frozenset("paid sent sold bought spent lost won".split())
+
 
 def revised_short_opening(old, new, old_raw, new_raw):
     if not (
@@ -905,21 +912,21 @@ def revised_short_opening(old, new, old_raw, new_raw):
     )
 
 
-def protected_opening_word(word):
-    if word in PROTECTED_OPENING_WORDS:
+def protected_opening_word(word, *, protected=PROTECTED_OPENING_WORDS):
+    if word in protected:
         return True
     for suffix in ("s", "es", "d", "ed", "ing", "ies", "ied", "ward", "wards"):
         if not word.endswith(suffix):
             continue
         stem = word[:-len(suffix)]
-        if stem in PROTECTED_OPENING_WORDS:
+        if stem in protected:
             return True
-        if suffix in ("ies", "ied") and stem + "y" in PROTECTED_OPENING_WORDS:
+        if suffix in ("ies", "ied") and stem + "y" in protected:
             return True
         if suffix in ("ed", "ing"):
-            if stem + "e" in PROTECTED_OPENING_WORDS:
+            if stem + "e" in protected:
                 return True
-            if stem[-1:] == stem[-2:-1] and stem[:-1] in PROTECTED_OPENING_WORDS:
+            if stem[-1:] == stem[-2:-1] and stem[:-1] in protected:
                 return True
     return False
 
@@ -936,6 +943,52 @@ def similar_opening_words(old, new):
             diagonal = above
     kept = longest[-1]
     return kept >= 3 and kept * 2 >= max(len(old), len(new)) and len(old) + len(new) - kept * 2 <= 5
+
+
+def short_same_position_edit(old, new):
+    return (abs(len(old) - len(new)) <= 1
+            and ((len(old) >= 2 and old[:2] == new[:2])
+                 or (len(old) <= 3 and len(new) <= 3 and (old[0] == new[0] or old[-1] == new[-1]))))
+
+
+def nonfinal_sentence_edit(old, new):
+    if len(old) == len(new):
+        return len(old) <= 3 and sum(before != after for before, after in zip(old, new)) == 1
+    return old[:-1] == new or new[:-1] == old
+
+
+def revised_growing_sentence(old, new):
+    duration = old.end - old.start
+    if not (0 < duration <= 24_000 and new.end - new.start >= 2 * duration
+            and re.fullmatch(r"[A-Za-z][a-z]*,?(?: [a-z]+){5,9}\.", old.raw)):
+        return False
+    old_parts = old.raw.split(" ")
+    new_parts = new.raw.split(" ")
+    if not (len(old_parts) + 2 <= len(new_parts) <= 32 and old_parts[0] == new_parts[0]
+            and all(re.fullmatch(r"[a-z]+", word) for word in new_parts[1:len(old_parts)])):
+        return False
+    for previous, word in zip(new_parts[len(old_parts) - 1:], new_parts[len(old_parts):]):
+        pattern = r"[A-Z][a-z]*[.?!]?" if previous.endswith((".", "?", "!")) else r"[a-z]+[.?!]?"
+        if not re.fullmatch(pattern, word):
+            return False
+
+    earlier = equivalent_words(old_parts)
+    later = equivalent_words(new_parts)
+    opening = later[:len(earlier)]
+    if len(earlier[0]) < 4 or any(
+        protected_opening_word(word, protected=PROTECTED_GROWING_SENTENCE_WORDS) for word in earlier + opening
+    ):
+        return False
+    matches = [before for before, after in zip(earlier, opening) if before == after]
+    anchors = [word for word in matches if len(word) >= 3]
+    changes = [(index, before, after) for index, (before, after) in enumerate(zip(earlier, opening))
+               if before != after]
+    return (any(word not in WEAK_SENTENCE_ANCHORS for word in anchors[1:])
+            and 2 * len(matches) >= len(earlier)
+            and all(earlier.count(word) == later.count(word) == 1 for word in anchors)
+            and 2 <= len(changes) <= 3 and changes[0][0] < 4
+            and all(short_same_position_edit(before, after) if index == len(earlier) - 1
+                    else nonfinal_sentence_edit(before, after) for index, before, after in changes))
 
 
 def verify_pcm_prefix_growth(row, old, peer, new, saved_rows, growth):
@@ -958,7 +1011,9 @@ def verify_pcm_prefix_growth(row, old, peer, new, saved_rows, growth):
     earlier_words, later_words = equivalent_words(old.words), equivalent_words(new.words)
     unchanged_prefix = later_words[:len(earlier_words)] == earlier_words and occurrences(later_words, earlier_words) == 1
     require(len(old.raw.encode()) <= 256 and len(new.raw.encode()) <= 512
-            and not unchanged_prefix and unique_shared_word_run(old.words, new.words, old_raw=old.raw, new_raw=new.raw),
+            and not unchanged_prefix
+            and (unique_shared_word_run(old.words, new.words, old_raw=old.raw, new_raw=new.raw)
+                 or revised_growing_sentence(old, new)),
             "draft_growth_changed_words")
 
 
