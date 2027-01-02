@@ -1424,18 +1424,28 @@ final class AudioProcessingFreshnessTests: XCTestCase {
     }
 
     func testRestartAfterLongGapFinishesPreviousSessionWhileOldestBacklogKeepsItsTurns() async throws {
+        try await verifyRestartOrder(now: Date())
+    }
+
+    func testRestartWithNativeAACFinishesPreviousSessionWhileOldestBacklogKeepsItsTurns() async throws {
         let now = Date()
-        let sessionStart = now.addingTimeInterval(-36 * 3_600)
         if fixtureExtension != "m4a" {
             let audio = try await AudioSegmentWriter(storageRoot: root).writeFullBatch(
-                audioData: fixturePCM, timestamp: sessionStart, source: .microphone)
-            XCTAssertTrue(audio.filePath.hasSuffix(".m4a"), "The restart fixture must contain genuine AAC")
+                audioData: fixturePCM, timestamp: now.addingTimeInterval(-36 * 3_600), source: .microphone)
+            guard audio.filePath.hasSuffix(".m4a") else {
+                // Never copy recovery WAV bytes into files ending in .m4a.
+                return XCTFail("The native restart check requires the AAC encoder")
+            }
             let url = root.appendingPathComponent(audio.filePath)
             fixture = try Data(contentsOf: url)
             fixtureDuration = try AudioFileDecoder.decodeToPCM(fileURL: url).duration
             fixtureExtension = "m4a"
         }
+        try await verifyRestartOrder(now: now)
+    }
 
+    private func verifyRestartOrder(now: Date) async throws {
+        let sessionStart = now.addingTimeInterval(-36 * 3_600)
         // Apply the retained quiet hint to some copies of the same authored
         // speech. The hint can be wrong and must never prevent transcription.
         var sessionSpeech: [Int64] = []
