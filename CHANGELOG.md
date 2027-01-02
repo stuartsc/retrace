@@ -6,6 +6,7 @@ This file records meaningful Retrace bug fixes and improvements. Dates under **U
 
 ## Unreleased · 3 January 2027
 
+- In the offscreen public replay, check the original visible ending against the separate acoustic request using the same current-permission and recording comparison as Live. Keep the independent wording, playback and unassisted quality checks.
 - Report a busy reader, expired read budget, privacy check and failed verification separately from an unreadable audio file. The new categories contain no audio, text or paths and leave fallback behaviour unchanged.
 - Search while a recording is being saved with 500 waiting rows and an unavailable quality worker. Test registered AAC, recovery PCM and plain AAC, with explicit holds before media registration and playback checks on both sources.
 - Use the pending queue’s read connection to check saved audio before and after reading its bytes. This avoids losing fresh words when a Timeline search reaches the busy recording connection. The writer still checks permission and recording identity before publishing.

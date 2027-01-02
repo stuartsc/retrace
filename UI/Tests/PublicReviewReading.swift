@@ -226,7 +226,12 @@ final class PublicReviewReading {
         XCTAssertEqual(actions(in: rendered), actions(in: fresh))
         let checkedIndices = reading.overlapCandidates.indices.filter {
             let item = reading.overlapCandidates[$0]
-            return checked[item.laterRowID]?.checkedEnding?.candidate == item
+            // The page authenticates its own receipt. Acoustic requests carry
+            // a separate, revocable grant. Require both to be live, then
+            // compare the exact recording, ranges and words as the UI does.
+            guard item.shortReading != nil, item.allowsCurrentComparison,
+                  let saved = checked[item.laterRowID]?.checkedEnding?.candidate else { return false }
+            return item.matchesPageEnding(saved)
         }
         let immediate = Receipt(sequence: sequence, stage: stage, recordings: verified.count,
             indexed: indexed, checkedAnchors: anchors.count, overlapsToVerify: reading.overlapCandidates.count,
