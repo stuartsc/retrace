@@ -176,10 +176,9 @@ final class RollingLiveSpeechRecognizerTests: XCTestCase {
         // Both recordings include the five-second overlap. The new analyser
         // is healthy from the start of the second window. The first window
         // still lacks complete coverage and cannot publish a guessed draft.
-        // Allow half a sample for the sum of fractional packet durations.
         let manager = AudioProcessingManager(transcriptionService: MockTranscriptionService(),
             transcriptionQueries: queries, audioWriter: AudioSegmentWriter(storageRoot: root),
-            governor: PreviewStallRecordingGovernor(), config: .init(maxBufferDuration: (Double(batchFrames) - 0.5) / 16_000),
+            governor: PreviewStallRecordingGovernor(), config: .init(),
             onPersistedBatch: { _ = receipts.continuation.yield($0) })
         let registered = await manager.setNativeFirstPassProvider { proof in
             let result = try await live.firstPass(for: proof)

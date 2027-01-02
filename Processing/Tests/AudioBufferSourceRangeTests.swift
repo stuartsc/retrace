@@ -36,6 +36,43 @@ final class AudioBufferSourceRangeTests: XCTestCase {
         XCTAssertEqual(first?.audioData.suffix(160_000), second?.audioData.prefix(160_000))
     }
 
+    func testCompleteNativeWindowsPublishAtTheExactFrameWithoutWaitingForAnotherPacket() async throws {
+        let buffer = AudioBufferManager(maxBufferDuration: 15)
+        var batches: [AudioSource: [AudioBatch]] = [:]
+        // Stop exactly at the end of the second window. Requiring another
+        // callback leaves the final draft waiting until capture resumes.
+        for tick in 0..<2_500 {
+            let mic = packet(startSample: Int64(tick * 160), count: 160)
+            if let batch = await buffer.addSample(mic) { batches[.microphone, default: []].append(batch) }
+            if tick.isMultiple(of: 2) {
+                let system = packet(startSample: Int64(tick * 160), count: 320, source: .system)
+                if let batch = await buffer.addSample(system) { batches[.system, default: []].append(batch) }
+            }
+        }
+        for source in [AudioSource.microphone, .system] {
+            let windows = try XCTUnwrap(batches[source])
+            XCTAssertEqual(windows.map(\.duration), [15, 15])
+            XCTAssertEqual(windows.map { $0.audioData.count }, [480_000, 480_000])
+            XCTAssertEqual(windows.flatMap(\.sourceRanges).map(\.source.startSample), [0, 160_000])
+            XCTAssertEqual(windows.flatMap(\.sourceRanges).map(\.source.sampleCount), [240_000, 240_000])
+            XCTAssertEqual(windows.last?.endTimestamp.timeIntervalSince(origin) ?? 0, 25, accuracy: 0.000_001)
+        }
+        let tail = await buffer.flush()
+        XCTAssertTrue(tail.isEmpty, "An overlap alone must not be written again")
+    }
+
+    func testCompleteNativeWindowKeepsTheWholePacketThatCrossesTheEnd() async throws {
+        let buffer = AudioBufferManager(maxBufferDuration: 15)
+        let almostFull = await buffer.addSample(packet(startSample: 0, count: 239_999))
+        XCTAssertNil(almostFull)
+        let first = await buffer.addSample(packet(startSample: 239_999, count: 171))
+        XCTAssertEqual(first?.sourceRanges.first?.source.sampleCount, 240_170)
+        XCTAssertEqual(first?.duration, 240_170.0 / 16_000)
+        let second = await buffer.addSample(packet(startSample: 240_170, count: 160_000))
+        XCTAssertEqual(second?.sourceRanges.first?.source.startSample, 160_170)
+        XCTAssertEqual(second?.sourceRanges.first?.source.sampleCount, 240_000)
+    }
+
     func testInterleavedMacAndMicRetainSeparateRangesThroughOverlap() async throws {
         let buffer = AudioBufferManager(maxBufferDuration: 6)
         let mac = UUID()
