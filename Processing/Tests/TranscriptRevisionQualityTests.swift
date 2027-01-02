@@ -27,6 +27,33 @@ final class TranscriptRevisionProtectionTests: XCTestCase {
         }
     }
 
+    func testRetainedSpeechRequiresOneWordClearOfTheOtherRecordings() {
+        let saved = "soft rain fell across the garden"
+        let words = saved.split(separator: " ").enumerated().map { i, field in
+            let start = 0.25 + Double(i) * 0.25
+            return TranscriptionWord(word: String(field), start: start, end: start + 0.125, confidence: 0.99)
+        }
+        let reading = DetailedTranscriptionResult(text: saved, words: words, language: "en",
+                                                  wordTimingCoverage: .complete)
+        let base = TranscriptRevisionQuality.evaluate(stage: .firstPass, saved: saved,
+            candidate: saved, confidence: 0.99, candidateIsClean: true)
+        XCTAssertTrue(base.accept)
+        // "fell" is at 12000..<14000. Crossing a seam, or having only a
+        // sliver clear, cannot prove the phrase belongs to this recording.
+        for (leftEnd, rightStart, available) in [(13000, 13000, false), (13500, 12500, false),
+                                                (13000, 13001, false), (12000, 14000, true)] {
+            let windows: [Range<Int64>] = [Int64(rightStart)..<26000, 4000..<Int64(leftEnd)]
+            for earlier in [true, false] {
+                let edges = NeighbouringSpeech(sampleRate: 16000, sampleCount: 80000,
+                    opening: earlier ? windows : [], ending: earlier ? [] : windows)
+                let result = base.checkingSharedAudio(edges, stage: .firstPass, saved: saved,
+                                                      candidate: saved, reading: reading, timed: true)
+                XCTAssertEqual(result.accept, available, "\(windows), earlier=\(earlier)")
+                if !available { XCTAssertTrue(result.requiresIndependentReading) }
+            }
+        }
+    }
+
     func testRepeatedFirstWordCannotMoveTheRetainedSpanAcrossSharedAudio() {
         let saved = "soft rain fell across the garden"
         let candidate = "soft breezes brought soft rain fell across the garden"

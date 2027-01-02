@@ -316,10 +316,12 @@ public struct TranscriptRevisionQuality: Sendable {
             for token in Self.tokens(word.word) {
                 guard index < new.count, new[index].value == token.value else { return hold() }
                 if span.contains(index) {
-                    // Permit slight boundary jitter on already retained words.
-                    if !hasLocalAnchor && !shared.contains(where: {
-                        $0.lowerBound <= lower && upper <= $0.upperBound
-                    }) { hasLocalAnchor = true }
+                    // Allow edge jitter elsewhere, but require one whole
+                    // retained word clear of all neighbours. A seam between
+                    // decoder windows cannot identify a new utterance.
+                    if !hasLocalAnchor && !shared.contains(where: { $0.overlaps(range) }) {
+                        hasLocalAnchor = true
+                    }
                 } else if shared.contains(where: { $0.overlaps(range) }) {
                     return hold()
                 }
