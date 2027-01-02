@@ -1484,6 +1484,212 @@ final class ConversationReadingTests: XCTestCase {
         XCTAssertEqual(mismatch.rows(live: []).map(\.text), [later.row.text, changed.row.text])
     }
 
+    func testRevokedShortEndingGrantRejectsOutstandingAndCachedAcousticProofs() throws {
+        for revoked in ["output", "feature", "saved comparison"] {
+            let lane = NativeMutationFence()
+            let output = NativeMutationFence()
+            let feature = NativeMutationFence()
+            let savedComparison = NativeMutationFence()
+            var grant = ConversationExcerptGrant(lane: lane, output: output, feature: feature)
+            grant.savedComparison = savedComparison
+            let earlier = try shortTailDraft(grant: grant)
+            let later = try shortTailSentence()
+            let originals = [later, earlier]
+            let pending = readWindows(originals)
+            let candidate = try XCTUnwrap(pending.overlapCandidates.only)
+            let pendingID = try XCTUnwrap(pending.recordingPassageIDs[earlier.row.id])
+            XCTAssertEqual(pending.overlapCandidates(forPassageID: pendingID), [candidate])
+            let checked = try proof(candidate)
+            let spoken = readWindows(originals, previous: pending, proofs: [checked])
+            XCTAssertEqual(spoken.rows(live: []).count, 1)
+
+            switch revoked {
+            case "output": output.invalidate()
+            case "feature": feature.invalidate()
+            default: savedComparison.invalidate()
+            }
+
+            // An already visible page and every later projection must restore
+            // the two saved texts and their independent recording actions.
+            XCTAssertTrue(pending.overlapCandidates.isEmpty, revoked)
+            XCTAssertTrue(pending.overlapCandidates(forPassageID: pendingID).isEmpty, revoked)
+            for reader in [spoken, readWindows(originals, proofs: [checked]),
+                           readWindows(originals, previous: pending, proofs: [checked])] {
+                let rows = reader.rows(live: [])
+                XCTAssertEqual(rows.map(\.text), originals.map(\.row.text), revoked)
+                XCTAssertEqual(rows.map { $0.actionItem?.recording?.id }, originals.map { Optional($0.row.id) }, revoked)
+                XCTAssertTrue(reader.overlapCandidates.isEmpty, revoked)
+            }
+        }
+    }
+
+    func testExpiredPageEndingCannotFallBackToAcousticProofAfterGrantRevocation() throws {
+        let feature = NativeMutationFence()
+        let earlier = try shortTailDraft(grant: .init(lane: NativeMutationFence(), output: nil, feature: feature))
+        let last = try shortTailSentence()
+        let pending = readWindows([last, earlier])
+        let checked = try proof(XCTUnwrap(pending.overlapCandidates.only))
+        let receipt = NativeMutationFence()
+        var verified = last
+        verified.anchor.checkedEnding = CheckedRecordingEnding(checked, identity: .init(earlier: UUID(), later: UUID())) {
+            (try? receipt.withAdmission { true }) == true
+        }
+        let shown = readWindows([verified, earlier], previous: pending, proofs: [checked])
+        XCTAssertEqual(shown.rows(live: []).count, 1)
+
+        receipt.invalidate()
+        feature.invalidate()
+        let expired = readWindows([verified, earlier], previous: shown, proofs: [checked])
+        for reader in [shown, expired] {
+            XCTAssertEqual(reader.rows(live: []).map(\.text), [last.row.text, earlier.row.text])
+            XCTAssertTrue(reader.overlapCandidates.isEmpty)
+        }
+    }
+
+    func testReplacementSavedEndingGrantNeedsItsOwnAcousticProof() throws {
+        let lane = NativeMutationFence()
+        let feature = NativeMutationFence()
+        let retired = NativeMutationFence()
+        var grant = ConversationExcerptGrant(lane: lane, output: nil, feature: feature)
+        grant.savedComparison = retired
+        let earlier = try shortTailDraft(grant: grant)
+        let later = try shortTailSentence()
+        let pending = readWindows([later, earlier])
+        let oldCandidate = try XCTUnwrap(pending.overlapCandidates.only)
+        let oldProof = try proof(oldCandidate)
+        retired.invalidate()
+
+        grant.savedComparison = NativeMutationFence()
+        let replacement = try shortTailDraft(grant: grant)
+        XCTAssertEqual(replacement.anchor, earlier.anchor, "Ordinary excerpt matching retains its original equality")
+        let reread = readWindows([later, replacement], previous: pending, proofs: [oldProof])
+        let current = try XCTUnwrap(reread.overlapCandidates.only)
+        XCTAssertNotEqual(current, oldCandidate)
+        XCTAssertEqual(reread.rows(live: []).map(\.text), [later.row.text, earlier.row.text])
+        let confirmed = readWindows([later, replacement], previous: reread, proofs: [try proof(current)])
+        XCTAssertEqual(confirmed.rows(live: []).count, 1)
+    }
+
+    func testRevokedEndingKeepsInheritedParagraphIDsAcrossTheReaderAndRefresh() throws {
+        for expiresPageReceipt in [true, false] {
+            let feature = NativeMutationFence()
+            let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: feature)
+            let earlier = try shortTailDraft(grant: grant)
+            let later = try shortTailSentence()
+            let unrelated = try window(630, at: 400_000, text: "Keep this separate recording visible.",
+                                       timed: 420_000..<440_000, sampleCount: 240_000)
+            let originals = [unrelated, later, earlier]
+            let precursor = ConversationReading()
+            let earlierTrace = UUID(), unrelatedTrace = UUID()
+            let live = precursor.rows(live: [
+                preview(unrelated.row.text, 420_000..<440_000, trace: unrelatedTrace, identity: unrelated.anchor.identity),
+                preview("We have the project estimate.", 111_600..<176_000, trace: earlierTrace,
+                        identity: earlier.anchor.identity, windowed: true, grant: grant)
+            ])
+            let pinned = try XCTUnwrap(live.first { $0.traceID == earlierTrace }?.id)
+            let unrelatedID = try XCTUnwrap(live.first { $0.traceID == unrelatedTrace }?.id)
+            let pending = readWindows(originals, previous: precursor, preferred: pinned)
+            let candidate = try XCTUnwrap(pending.overlapCandidates.only)
+            let checked = try proof(candidate)
+            XCTAssertEqual(pending.recordingPassageIDs[earlier.row.id], pinned)
+            XCTAssertEqual(pending.recordingPassageIDs[unrelated.row.id], unrelatedID)
+
+            let receipt = NativeMutationFence()
+            var withReceipt = later
+            withReceipt.anchor.checkedEnding = CheckedRecordingEnding(checked, identity: .init(earlier: UUID(), later: UUID())) {
+                (try? receipt.withAdmission { true }) == true
+            }
+            let shown = expiresPageReceipt
+                ? readWindows([unrelated, withReceipt, earlier], previous: pending, preferred: pinned)
+                : readWindows(originals, previous: pending, proofs: [checked], preferred: pinned)
+            XCTAssertEqual(shown.rows(live: []).map(\.id), [unrelatedID, pinned])
+            XCTAssertEqual(shown.recordingPassageIDs[later.row.id], pinned)
+            XCTAssertEqual(shown.savedCount, 2)
+
+            if expiresPageReceipt { receipt.invalidate() } else { feature.invalidate() }
+
+            let split = shown.rows(live: [])
+            let restoredClosingID = try XCTUnwrap(split.first { $0.actionItem?.recording?.id == later.row.id }?.id)
+            XCTAssertNotEqual(restoredClosingID, pinned)
+            XCTAssertEqual(split.map(\.id), [unrelatedID, restoredClosingID, pinned])
+            XCTAssertEqual(split.map(\.text), originals.map(\.row.text))
+            XCTAssertEqual(shown.savedCount, 3)
+            XCTAssertEqual(shown.lastSavedID, pinned)
+            XCTAssertEqual(shown.recordingPassageIDs[earlier.row.id], pinned)
+            XCTAssertEqual(shown.recordingPassageIDs[later.row.id], restoredClosingID)
+            XCTAssertEqual(shown.recordingPassageIDs[unrelated.row.id], unrelatedID)
+            let candidates = expiresPageReceipt ? [candidate] : []
+            XCTAssertEqual(shown.overlapCandidates(forPassageID: pinned), candidates)
+            XCTAssertEqual(shown.overlapCandidates(forPassageID: restoredClosingID), candidates)
+            XCTAssertTrue(shown.overlapCandidates(forPassageID: unrelatedID).isEmpty)
+
+            let refreshed = readWindows(originals, previous: shown, preferred: pinned)
+            XCTAssertEqual(refreshed.rows(live: []).map(\.id), [unrelatedID, restoredClosingID, pinned])
+        }
+    }
+
+    func testRefreshingOneExpiredEndingKeepsTheOtherTracksCurrentReceipt() async throws {
+        actor Reads {
+            private var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let microphone = try shortTailDraft()
+        let microphoneClosing = try shortTailSentence()
+        let output = NativeMutationFence()
+        let system = try shortTailDraft(grant: .init(lane: NativeMutationFence(), output: output, feature: nil),
+                                        id: 630, track: .system)
+        let systemClosing = try shortTailSentence(id: 631, track: .system)
+        let originals = [microphoneClosing, systemClosing, microphone, system]
+        let pending = readWindows(originals)
+        let micProof = try proof(XCTUnwrap(pending.overlapCandidates.first { $0.source == .microphone }))
+        let systemProof = try proof(XCTUnwrap(pending.overlapCandidates.first { $0.source == .system }))
+        let micReceipt = NativeMutationFence(), systemReceipt = NativeMutationFence()
+        var microphoneAnchor = microphoneClosing.anchor, systemAnchor = systemClosing.anchor
+        microphoneAnchor.checkedEnding = CheckedRecordingEnding(micProof, identity: .init(earlier: UUID(), later: UUID())) {
+            (try? micReceipt.withAdmission { true }) == true
+        }
+        systemAnchor.checkedEnding = CheckedRecordingEnding(systemProof, identity: .init(earlier: UUID(), later: UUID())) {
+            (try? systemReceipt.withAdmission { true }) == true
+        }
+        let anchors = [microphone.row.id: microphone.anchor, microphoneClosing.row.id: microphoneAnchor,
+                       system.row.id: system.anchor, systemClosing.row.id: systemAnchor]
+        let rows = originals.map(\.row)
+        let reads = Reads()
+        let started = expectation(description: "next audio page read is held")
+        let release = AsyncStream<Void>.makeStream()
+        let storeID = store
+        let model = LiveContextWorkspaceModel(loadAudio: { _, _, _ in
+            if await reads.next() > 1 {
+                started.fulfill()
+                for await _ in release.stream { break }
+            }
+            return .init(entries: rows, nextCursor: nil)
+        }, loadScreens: { _ in .init(rows: [], hasMore: false) }, readConversationSources: { _ in (storeID, anchors) })
+        model.setActive(true)
+        defer {
+            release.continuation.finish()
+            model.setActive(false)
+        }
+        let now = microphoneClosing.row.endTime.addingTimeInterval(1)
+        await model.refresh(now: now)
+        XCTAssertEqual(model.conversationReading.savedCount, 2)
+
+        micReceipt.invalidate()
+        let refresh = Task { await model.refresh(now: now) }
+        await fulfillment(of: [started], timeout: 3)
+        let duringRead = model.conversationReading.rows(live: [])
+        XCTAssertEqual(duringRead.filter { $0.source == .microphone }.map(\.text), [microphoneClosing.row.text, microphone.row.text])
+        let folded = try XCTUnwrap(duringRead.filter { $0.source == .system }.only)
+        XCTAssertEqual(folded.actionItem?.recording?.id, system.row.id)
+        XCTAssertEqual(folded.alternatives.only?.passage.actionItem?.recording?.id, systemClosing.row.id)
+        XCTAssertEqual(model.conversationReading.savedCount, 3)
+
+        release.continuation.finish()
+        await refresh.value
+        model.setActive(false)
+        XCTAssertEqual(model.conversationReading.savedCount, 4)
+    }
+
     func testShortUntimedFirstPassKeepsBothRowsWhenTheReadingOrCaptureEvidenceDiffers() throws {
         let earlier = try shortTailDraft()
         let later = try shortTailSentence()
@@ -1506,18 +1712,20 @@ final class ConversationReadingTests: XCTestCase {
     }
 
     private func shortTailDraft(opening: String = "View the summary.", amount: String = "2.5",
-                                proven: Bool = true, middleEnd: Int64 = 176_000) throws -> Window {
+                                proven: Bool = true, middleEnd: Int64 = 176_000,
+                                grant: ConversationExcerptGrant? = nil, id: Int64 = 627,
+                                track: AudioSource = .microphone) throws -> Window {
         let fragments = [opening, "We have the project estimate.", "\(amount) million units are due."]
-        let grant = proven ? ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil) : nil
-        return try window(627, at: 0, text: fragments.joined(separator: " "),
+        let permission = proven ? grant ?? ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil) : nil
+        return try window(id, at: 0, text: fragments.joined(separator: " "), track: track,
             excerpts: [37_120..<111_600, 111_600..<middleEnd, 188_800..<233_600],
-            grant: grant, lengths: fragments.map { $0.utf8.count }, sampleCount: 240_320)
+            grant: permission, lengths: fragments.map { $0.utf8.count }, sampleCount: 240_320)
     }
 
     private func shortTailSentence(_ text: String = "estimate. Two and a half million units are due.",
                                    id: Int64 = 628, start: Int64 = 160_320, path: String? = nil,
-                                   generation: UUID? = nil) throws -> Window {
-        try window(id, at: start, text: text, sampleCount: 118_615, path: path, generation: generation)
+                                   generation: UUID? = nil, track: AudioSource = .microphone) throws -> Window {
+        try window(id, at: start, text: text, track: track, sampleCount: 118_615, path: path, generation: generation)
     }
 
     func testCorrectedLiveExcerptUsesItsDecoderWindowForAdjacentAudioComparison() throws {

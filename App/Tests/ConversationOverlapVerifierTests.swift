@@ -89,7 +89,7 @@ final class ConversationOverlapVerifierTests: XCTestCase {
     }
 
     func testHeldPageReadIsCancelledAndJoinedForDictationPrivacyAndClose() async throws {
-        let candidate = try shortReading()
+        let candidate = try shortReading().bindingEndingGrant(.init(lane: NativeMutationFence(), output: nil, feature: nil))
         enum Transition: CaseIterable { case dictation, privacy, close }
         for transition in Transition.allCases {
             let verifier = ConversationOverlapVerifier()
@@ -181,8 +181,66 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testAcousticVerdictsCannotBeReusedAfterReplacingTheShortEndingGrant() throws {
+        let reading = try shortReading()
+        let fence = NativeMutationFence()
+        let retired = NativeMutationFence()
+        var grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: NativeMutationFence())
+        grant.savedComparison = retired
+        let candidate = reading.bindingEndingGrant(grant)
+        let original = evidence(candidate, language: "en")
+        let proof = try XCTUnwrap(ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+            checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
+        let accepted = ConversationOverlapVerifier.Verdict(candidate: candidate, evidence: original, proof: proof, fence: fence)
+        let rejected = ConversationOverlapVerifier.Verdict(candidate: candidate, evidence: original, proof: nil, fence: fence)
+        XCTAssertEqual(try accepted.reuse(for: candidate, evidence: original, fence: fence)?.proof, proof)
+        XCTAssertNotNil(try rejected.reuse(for: candidate, evidence: original, fence: fence))
+
+        retired.invalidate()
+        grant.savedComparison = NativeMutationFence()
+        let replacement = reading.bindingEndingGrant(grant)
+        for verdict in [accepted, rejected] {
+            XCTAssertNil(try verdict.reuse(for: candidate, evidence: original, fence: fence))
+            XCTAssertNil(try verdict.reuse(for: replacement, evidence: original, fence: fence))
+        }
+        XCTAssertFalse(accepted.matchesVerifiedShortReading(candidate, fence: fence))
+    }
+
+    func testShortAcousticRequestChecksItsGrantBeforeStartAndRejectsRevokedCompletion() async throws {
+        let feature = NativeMutationFence()
+        let candidate = try shortReading().bindingEndingGrant(.init(lane: NativeMutationFence(), output: nil, feature: feature))
+        let proof = try XCTUnwrap(ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
+            checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
+        let verifier = ConversationOverlapVerifier()
+        let privacy = NativeMutationFence()
+        let entered = expectation(description: "acoustic work started")
+        let release = AsyncStream<Void>.makeStream()
+        let held = Task {
+            try await verifier.withRequest(candidate, fence: privacy, page: nil) {
+                entered.fulfill()
+                for await _ in release.stream { break }
+                return proof
+            }
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        feature.invalidate()
+        release.continuation.finish()
+        do {
+            _ = try await held.value
+            XCTFail("An old grant returned a completed acoustic proof")
+        } catch is CancellationError {}
+        do {
+            _ = try await verifier.withRequest(candidate, fence: privacy, page: nil) {
+                XCTFail("Revoked acoustic work started")
+                return nil
+            }
+            XCTFail("A new acoustic request used the revoked grant")
+        } catch is CancellationError {}
+    }
+
     func testOnlyTheSameVerifiedShortReadingCanStartRevalidationImmediately() throws {
-        let candidate = try shortReading()
+        let grant = ConversationExcerptGrant(lane: NativeMutationFence(), output: nil, feature: nil)
+        let candidate = try shortReading().bindingEndingGrant(grant)
         let fence = NativeMutationFence()
         let proof = try XCTUnwrap(ConversationOverlapProof(candidate: candidate, recognisedSamples: candidate.samples,
             checkedEarlierExclusive: candidate.earlierExclusive, checkedLaterExclusive: candidate.laterExclusive))
@@ -191,7 +249,7 @@ final class ConversationOverlapVerifierTests: XCTestCase {
         XCTAssertTrue(verdict.matchesVerifiedShortReading(candidate, fence: fence))
         XCTAssertFalse(verdict.matchesVerifiedShortReading(candidate, fence: NativeMutationFence()))
 
-        let replacement = try shortReading(replacing: candidate, rowIDs: (1, 3))
+        let replacement = try shortReading(replacing: candidate, rowIDs: (1, 3)).bindingEndingGrant(grant)
         XCTAssertFalse(verdict.matchesVerifiedShortReading(replacement, fence: fence))
         let rejected = ConversationOverlapVerifier.Verdict(candidate: candidate, evidence: original, proof: nil, fence: fence)
         XCTAssertFalse(rejected.matchesVerifiedShortReading(candidate, fence: fence))

@@ -91,12 +91,12 @@ actor ConversationOverlapVerifier {
         }
 
         func matchesVerifiedShortReading(_ current: ConversationOverlapCandidate, fence: NativeMutationFence) -> Bool {
-            current.shortReading != nil && current == candidate && proof != nil && self.fence === fence
+            current.shortReading != nil && current == candidate && proof != nil && self.fence === fence && current.allowsCurrentComparison
         }
 
         func reuse(for current: ConversationOverlapCandidate, evidence: Evidence,
                    fence: NativeMutationFence) throws -> CachedResult? {
-            guard self.fence === fence,
+            guard self.fence === fence, current.sharesEndingGrant(with: candidate), current.allowsCurrentComparison,
                   current.storeID == candidate.storeID, current.source == candidate.source,
                   current.earlierFile == candidate.earlierFile, current.laterFile == candidate.laterFile,
                   current.earlierTextSHA256 == candidate.earlierTextSHA256, current.laterTextSHA256 == candidate.laterTextSHA256,
@@ -162,6 +162,7 @@ actor ConversationOverlapVerifier {
                      page: CheckedRecordingEnding.Identity?,
                      work: @escaping @Sendable () async throws -> ConversationOverlapProof?) async throws -> ConversationOverlapProof? {
         try Task.checkCancellation()
+        if page == nil { try Self.checkEndingGrant(candidate) }
         try fence.withAdmission {}
         guard !closed else { throw CancellationError() }
         let caller = UUID()
@@ -176,7 +177,10 @@ actor ConversationOverlapVerifier {
             active = current
             request = current
         } else {
-            let task = Task(priority: .utility) { try await work() }
+            let task = Task(priority: .utility) {
+                if page == nil { try Self.checkEndingGrant(candidate) }
+                return try await work()
+            }
             request = Request(candidate: candidate, fence: fence, page: page, task: task, waiters: [caller])
             active = request
         }
@@ -188,6 +192,7 @@ actor ConversationOverlapVerifier {
         }
         try Task.checkCancellation()
         guard generation == cacheGeneration, !request.task.isCancelled else { throw CancellationError() }
+        if page == nil { try Self.checkEndingGrant(candidate) }
         return try fence.withAdmission { proof }
     }
 
@@ -227,21 +232,27 @@ actor ConversationOverlapVerifier {
         // Leave first paint and scrolling room. A known closing reading can
         // promptly recheck its current rows and files without starting a decoder.
         try await start.wait(unlessRecheckingVerifiedEnding: revalidatingShortReading)
+        try Self.checkEndingGrant(candidate)
         try fence.withAdmission {}
         guard let current = try await evidence(for: candidate, services: services) else { return nil }
+        try Self.checkEndingGrant(candidate)
         try fence.withAdmission {}
         let media = try await services.registeredAudioReader()
         for verdict in cache.reversed() {
             guard let result = try verdict.reuse(for: candidate, evidence: current, fence: fence) else { continue }
             _ = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
+            try Self.checkEndingGrant(candidate)
             _ = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
+            try Self.checkEndingGrant(candidate)
             guard try await evidence(for: candidate, services: services) == current else { return nil }
+            try Self.checkEndingGrant(candidate)
             return try fence.withAdmission { result.proof }
         }
 
         // A matching candidate is only a reason to look in the cache sooner.
         // If its evidence changed, fresh decoding still waits its turn.
         try await start.wait()
+        try Self.checkEndingGrant(candidate)
         let governor = services.backgroundProcessing
         let permit = try await governor.acquire(.conversationOverlap)
         let proof: ConversationOverlapProof?
@@ -249,9 +260,12 @@ actor ConversationOverlapVerifier {
             proof = try await withTaskCancellationHandler {
                 try await BackgroundProcessingContext.$permit.withValue(permit) {
                     try BackgroundProcessingContext.checkCancellation()
+                    try Self.checkEndingGrant(candidate)
                     try fence.withAdmission {}
                     let earlier = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
+                    try Self.checkEndingGrant(candidate)
                     let later = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
+                    try Self.checkEndingGrant(candidate)
                     return try await verifyWithLocalModel(candidate, earlierAAC: earlier, laterAAC: later,
                         languageHint: Self.trustedLanguage(earlier: current.earlier, later: current.later),
                         services: services, fence: fence)
@@ -267,10 +281,14 @@ actor ConversationOverlapVerifier {
 
         // Reopen both exact named files and re-read both current rows. A cached certificate
         // cannot survive a replaced file, revised row, or changed privacy generation.
+        try Self.checkEndingGrant(candidate)
         _ = try await media.verifiedBytes(for: current.earlierMedia, recordMetrics: false)
+        try Self.checkEndingGrant(candidate)
         _ = try await media.verifiedBytes(for: current.laterMedia, recordMetrics: false)
+        try Self.checkEndingGrant(candidate)
         guard try await evidence(for: candidate, services: services) == current else { return nil }
         let verdict = Verdict(candidate: candidate, evidence: current, proof: proof, fence: fence)
+        try Self.checkEndingGrant(candidate)
         return try fence.withAdmission {
             if cache.count == 24 { cache.removeFirst() }
             cache.append(verdict)
@@ -407,6 +425,12 @@ actor ConversationOverlapVerifier {
             (bounds.contains(candidate.laterFile.sampleCount) || candidate.shortReading != nil)
     }
 
+    private static func checkEndingGrant(_ candidate: ConversationOverlapCandidate) throws {
+        // A grant can share the privacy fence. Check it without holding that
+        // fence, or holding any admission across native work.
+        guard candidate.allowsCurrentComparison else { throw CancellationError() }
+    }
+
     static func trustedLanguage(earlier: AudioTranscription, later: AudioTranscription) -> String? {
         guard let language = WhisperCppTranscriptionService.conversationLanguage(earlier.detectedLanguage),
               WhisperCppTranscriptionService.conversationLanguage(later.detectedLanguage) == language else { return nil }
@@ -434,11 +458,15 @@ actor ConversationOverlapVerifier {
             let metalAllowed = usesMetal && !(metalFailure?.url == url &&
                 metalFailure.map { $0.retryAfter > ContinuousClock.now } == true)
             for accelerated in metalAllowed ? [true, false] : [false] {
+                try Self.checkEndingGrant(candidate)
                 try fence.withAdmission {}
                 let service = await decoder(at: url, useMetal: accelerated, installed: installed)
                 do {
+                    try Self.checkEndingGrant(candidate)
                     try await service.prepareConversationModel()
+                    try Self.checkEndingGrant(candidate)
                     return try await Self.verifyRecordedAudio(candidate, earlierAAC: earlierAAC, laterAAC: laterAAC) { pcm in
+                        try Self.checkEndingGrant(candidate)
                         try fence.withAdmission {}
                         return try await service.recogniseConversationSegment(pcm, languageHint: languageHint,
                             locatingWords: candidate.verificationWindow != nil)

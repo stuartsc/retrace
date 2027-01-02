@@ -143,6 +143,10 @@ final class ConversationReading {
         let id: String
         let span: ConversationSpan
     }
+    private struct ReprojectionState {
+        let paragraphIDs: [String: String]
+        let recentPreviews: [Preview]
+    }
     private struct Bucket: Hashable {
         let clock: ConversationClock
         let number: Int64
@@ -151,8 +155,8 @@ final class ConversationReading {
     private var recentPreviews: [Preview] = []
     private var saved: [SavedPassage] = []
     private var paragraphs: [ConversationPassage] = []
-    var savedCount: Int { paragraphs.count }
-    var lastSavedID: String? { paragraphs.last?.id }
+    var savedCount: Int { currentProjection.paragraphs.count }
+    var lastSavedID: String? { currentProjection.paragraphs.last?.id }
 
     /// Only suppress exact, standalone decoder cues in the conversation.
     /// Mixed speech, deliberate repetition and all original records survive.
@@ -160,44 +164,59 @@ final class ConversationReading {
         TranscriptDisplayText.spokenWords(text)
     }
     private var paragraphIndices = [String: Int]()
-    private(set) var recordingPassageIDs = [Int64: String]()
+    private var passageIDsByRecording = [Int64: String]()
+    var recordingPassageIDs: [Int64: String] { currentProjection.passageIDsByRecording }
     private var byItem = [String: Int]()
     private var byRecording = [ConversationBounds: [Int]]()
     private var bySample = [Bucket: [Int]]()
-    private var currentEndings = [CheckedRecordingEnding]()
-    private var withoutEndingChecks: (() -> ConversationReading)?
+    private let currentEndings: [CheckedRecordingEnding]
+    private let appliedShortEndings: [ConversationOverlapCandidate]
+    private var reprojectEndings: ((ReprojectionState) -> ConversationReading)?
     private var fallback: ConversationReading?
 
     var hasPageEndings: Bool { !currentEndings.isEmpty }
-    var needsEndingRefresh: Bool { currentEndings.contains { $0.candidate == nil } }
+    var needsEndingRefresh: Bool {
+        currentEndings.contains { $0.candidate == nil } || appliedShortEndings.contains { !$0.allowsCurrentComparison }
+    }
 
     private let overlapCache: ConversationRecordingOverlap.Cache
-    let overlapCandidates: [ConversationOverlapCandidate]
+    private let projectedOverlapCandidates: [ConversationOverlapCandidate]
+    var overlapCandidates: [ConversationOverlapCandidate] {
+        currentProjection.projectedOverlapCandidates.filter(\.allowsCurrentComparison)
+    }
     private var candidatesByPassageID = [String: [ConversationOverlapCandidate]]()
 
-    init(feed: LiveTranscriptFeed = .init(), anchors: [Int64: ConversationAudioAnchor] = [:],
-         previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:],
-         overlapProofs: [ConversationOverlapProof] = [], preferredPassageID: String? = nil) {
+    convenience init(feed: LiveTranscriptFeed = .init(), anchors: [Int64: ConversationAudioAnchor] = [:],
+                     previous: ConversationReading? = nil, restoredPassageIDs: [Int64: String] = [:],
+                     overlapProofs: [ConversationOverlapProof] = [], preferredPassageID: String? = nil) {
+        self.init(feed: feed, anchors: anchors, previous: previous?.currentProjection, restoredPassageIDs: restoredPassageIDs,
+                  overlapProofs: overlapProofs, preferredPassageID: preferredPassageID, reprojection: nil)
+    }
+
+    private init(feed: LiveTranscriptFeed, anchors: [Int64: ConversationAudioAnchor], previous: ConversationReading?,
+                 restoredPassageIDs: [Int64: String], overlapProofs: [ConversationOverlapProof],
+                 preferredPassageID: String?, reprojection: ReprojectionState?) {
         currentEndings = anchors.values.compactMap(\.checkedEnding)
-        if !currentEndings.isEmpty {
-            // A pinned page can outlive its grant. Keep the same immutable
-            // input, not an unbounded chain of former readings.
-            withoutEndingChecks = {
-                let cleared = anchors.mapValues { anchor in
-                    var copy = anchor
-                    copy.checkedEnding = nil
-                    return copy
-                }
-                return ConversationReading(feed: feed, anchors: cleared, restoredPassageIDs: restoredPassageIDs,
-                    overlapProofs: overlapProofs, preferredPassageID: preferredPassageID)
-            }
-        }
-        recentPreviews = previous?.recentPreviews ?? []
+        recentPreviews = reprojection?.recentPreviews ?? previous?.recentPreviews ?? []
         let overlaps = Self.groupOverlappingRecordings(Self.highestRevisions(feed.items.compactMap { Self.passage($0, anchors: anchors) }),
             previous: previous?.overlapCache, proofs: overlapProofs)
         saved = overlaps.rows
         overlapCache = overlaps.projection.cache
-        overlapCandidates = overlaps.projection.candidates
+        projectedOverlapCandidates = overlaps.projection.candidates
+        appliedShortEndings = overlaps.projection.appliedShortEndings
+        if !currentEndings.isEmpty || !appliedShortEndings.isEmpty {
+            // A pinned page can outlive either way of verifying its closing.
+            // Reproject the originals with the checks that are still current.
+            reprojectEndings = { state in
+                let cleared = anchors.mapValues { anchor in
+                    var copy = anchor
+                    if copy.checkedEnding?.candidate == nil { copy.checkedEnding = nil }
+                    return copy
+                }
+                return ConversationReading(feed: feed, anchors: cleared, previous: nil, restoredPassageIDs: restoredPassageIDs,
+                    overlapProofs: overlapProofs, preferredPassageID: preferredPassageID, reprojection: state)
+            }
+        }
         for index in saved.indices {
             let item = saved[index]
             byItem[item.canonicalID] = index
@@ -218,9 +237,14 @@ final class ConversationReading {
         let earlier = Dictionary(grouping: recentPreviews.compactMap { entry in
             (uniqueSavedIndex(for: entry.span) ?? extendingExcerpt(for: entry.span)).map { ($0, entry) }
         }, by: { $0.0 })
+        let retainedIDs = Set(reprojection.map { Array($0.paragraphIDs.values) } ?? [])
         var proposed = [String?]()
         for index in saved.indices {
             let item = saved[index]
+            if let inherited = reprojection?.paragraphIDs[item.canonicalID] {
+                proposed.append(inherited)
+                continue
+            }
             var inherited = previous.flatMap { Self.predecessor(of: item, previous: $0, preferred: preferredPassageID) }
             if let row = item.passage.item?.recording ?? item.passage.retainedExcerpt, let restored = restoredPassageIDs[row.id],
                inherited == nil || inherited != preferredPassageID {
@@ -238,7 +262,9 @@ final class ConversationReading {
                     inherited = preview.id
                 }
             }
-            proposed.append(inherited)
+            // A restored alternate cannot compete with the paragraph that
+            // already owns this visible ID.
+            proposed.append(inherited.flatMap { retainedIDs.contains($0) ? nil : $0 })
         }
         let counts = Dictionary(proposed.compactMap { $0 }.map { ($0, 1) }, uniquingKeysWith: +)
         for index in saved.indices {
@@ -249,22 +275,34 @@ final class ConversationReading {
         paragraphs = saved.map(\.passage)
         paragraphIndices = Dictionary(uniqueKeysWithValues: paragraphs.indices.map { (paragraphs[$0].id, $0) })
         for passage in paragraphs {
-            if let row = passage.item?.recording ?? passage.retainedExcerpt { recordingPassageIDs[row.id] = passage.id }
+            if let row = passage.item?.recording ?? passage.retainedExcerpt { passageIDsByRecording[row.id] = passage.id }
             for alternative in passage.alternatives {
                 if let row = alternative.passage.item?.recording ?? alternative.passage.retainedExcerpt {
-                    recordingPassageIDs[row.id] = passage.id
+                    passageIDsByRecording[row.id] = passage.id
                 }
             }
         }
-        for candidate in overlapCandidates {
-            let earlier = recordingPassageIDs[candidate.earlierRowID]
-            let later = recordingPassageIDs[candidate.laterRowID]
+        for candidate in projectedOverlapCandidates {
+            let earlier = passageIDsByRecording[candidate.earlierRowID]
+            let later = passageIDsByRecording[candidate.laterRowID]
             if let earlier { candidatesByPassageID[earlier, default: []].append(candidate) }
             if let later, earlier != later { candidatesByPassageID[later, default: []].append(candidate) }
         }
     }
 
-    func overlapCandidates(forPassageID id: String) -> [ConversationOverlapCandidate] { candidatesByPassageID[id] ?? [] }
+    func overlapCandidates(forPassageID id: String) -> [ConversationOverlapCandidate] {
+        (currentProjection.candidatesByPassageID[id] ?? []).filter(\.allowsCurrentComparison)
+    }
+
+    private var currentProjection: ConversationReading {
+        guard needsEndingRefresh, let reprojectEndings else { return self }
+        if let fallback, !fallback.needsEndingRefresh { return fallback }
+        let shown = fallback ?? self
+        let ids = Dictionary(shown.saved.map { ($0.canonicalID, $0.passage.id) }, uniquingKeysWith: { current, _ in current })
+        let replacement = reprojectEndings(.init(paragraphIDs: ids, recentPreviews: shown.recentPreviews)).currentProjection
+        fallback = replacement
+        return replacement
+    }
 
     private struct LocatedPassage: Hashable {
         let recording: ConversationBounds
@@ -566,10 +604,8 @@ final class ConversationReading {
     }
 
     func rows(live: [LiveConversationLine], includeSaved: Bool = true) -> ConversationPassages {
-        if needsEndingRefresh, let makeReading = withoutEndingChecks {
-            if fallback == nil { fallback = makeReading() }
-            if let fallback { return fallback.rows(live: live, includeSaved: includeSaved) }
-        }
+        let projection = currentProjection
+        if projection !== self { return projection.rows(live: live, includeSaved: includeSaved) }
         var pending: [(passage: ConversationPassage, span: ConversationSpan?, covered: Int?, growing: Int?)] = []
         for line in live {
             let update = line.update, identity = update.source
