@@ -1,8 +1,14 @@
 # Updates and changelog
 
-Last updated 31 December 2026.
+Last updated 2 January 2027.
 
 This file records meaningful Retrace bug fixes and improvements. Dates under **Unreleased** identify when changes were documented. **Local trial** means a specific build has been installed and launched for assessment; it remains unreleased. Dated, versioned **Released** sections are added only after a verified release.
+
+## Unreleased · 2 January 2027
+
+- Keep recording during Live speech. When a recording closes, the recorder waits up to a second for matching words. A final answer can still arrive over the next four seconds while background transcription is available. A newer transcript or a manual edit takes precedence.
+- Give a recent recording without words a brief, single-threaded turn during sustained speech when resources permit. Dictation takes priority. Return to the waiting older recording when speech pauses.
+- Require the two readings to agree on where a missing word belongs in a sentence. On an untimed Live draft, unchanged grammar away from the correction can be less certain when the local words and their positions agree. Keep whole-recording playback and preserve the original wording around the change.
 
 ## Unreleased · 31 December 2026
 
